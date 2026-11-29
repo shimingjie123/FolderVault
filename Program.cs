@@ -272,7 +272,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            MessageBox.Show("打开失败：" + ex.Message, "FolderVault",
+            MessageBox.Show(ErrorGuide.Explain(ex, "打开"), "FolderVault",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
@@ -335,7 +335,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            MessageBox.Show("恢复失败：" + ex.Message, "FolderVault",
+            MessageBox.Show(ErrorGuide.Explain(ex, "恢复"), "FolderVault",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
@@ -563,9 +563,11 @@ internal static class Program
             string? error = null;
             int attempt = 0;
             int recoveryCancels = 0;
+            // 没设置密保时不显示“找回”按钮：点进去只会被告知“未设置”，等于把用户引到死路
+            bool hasSecurityQuestions = VaultService.TryGetSecurityQuestionIds(out _);
             while (attempt < 3)
             {
-                string? pwd = PasswordForm.AskUnlock(error, true, out bool recoveryRequested);
+                string? pwd = PasswordForm.AskUnlock(error, hasSecurityQuestions, out bool recoveryRequested);
                 if (recoveryRequested)
                 {
                     var recovered = SecurityQuestionsForm.TryRecoverPassword();

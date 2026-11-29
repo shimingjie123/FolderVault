@@ -926,7 +926,7 @@ internal sealed partial class VaultService
         {
             Audit.Log(protectInPlace ? "protect" : "hide",
                 Path.GetFileName(path) + "|lock-fail|" + ex.GetType().Name);
-            return new HideResult { Path = path, Ok = false, Message = ex.Message };
+            return new HideResult { Path = path, Ok = false, Message = ErrorGuide.Short(ex) };
         }
         return result!;
     }
@@ -1238,7 +1238,7 @@ internal sealed partial class VaultService
             {
                 Path = path,
                 Ok = false,
-                Message = (ex is OperationCanceledException ? "操作已取消。" : ex.Message) + note,
+                Message = ErrorGuide.Short(ex) + note,
                 Warnings = sourceWarnings
             };
         }
@@ -1272,6 +1272,11 @@ internal sealed partial class VaultService
         byte[] expected = ExpectedHash(item);
         string target = MakeUniquePath(item.OriginalPath, item.IsDirectory);
         string targetDir = Path.GetDirectoryName(target) ?? throw new IOException("目标路径无效。");
+        // 原盘没接回来时，CreateDirectory 只会抛一句英文“找不到路径”，用户不知道要接盘。
+        if (!IsVolumeReady(target))
+            throw new InvalidOperationException(
+                "原路径所在磁盘当前不可用：" + (Path.GetPathRoot(target) ?? target) +
+                "。请接回该磁盘后再恢复；也可以把 .fvlock 文件复制到有该磁盘的机器上恢复。");
         Directory.CreateDirectory(targetDir);
 
         // 工作目录必须与目标同卷，才能用改名完成落盘（跨卷 Move 会失败）
@@ -2247,6 +2252,17 @@ internal sealed partial class VaultService
         if (full.IndexOf(Path.DirectorySeparatorChar + AppPaths.VaultDirName, StringComparison.OrdinalIgnoreCase) >= 0 ||
             Path.GetFileName(full).Equals(AppPaths.VaultDirName, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("不能隐藏保险箱自身的数据目录。");
+
+        // 不能把程序自己所在的目录（或它的上级）藏起来：运行中的 exe 会被移走，
+        // 快捷方式、右键菜单和本次会话立刻失效，而且现场很难自救。
+        string exeDir = (AppContext.BaseDirectory ?? "").TrimEnd(Path.DirectorySeparatorChar,
+            Path.AltDirectorySeparatorChar);
+        if (exeDir.Length > 0 &&
+            (string.Equals(full, exeDir, StringComparison.OrdinalIgnoreCase) ||
+             exeDir.StartsWith(full + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException(
+                "不能隐藏 FolderVault 自己所在的目录（或它的上级目录）：" + exeDir +
+                "。请先把程序移到别的位置，或只隐藏该目录下的具体文件。");
 
         string leaf = Path.GetFileName(full);
         if (leaf.StartsWith("~fv~", StringComparison.OrdinalIgnoreCase) ||

@@ -71,8 +71,16 @@ internal static class UiSmoke
             using (var pfRecovery = (Form)lockCtor.Invoke(new object?[] { "标题", "提示", false, null, true })!)
             {
                 pfRecovery.CreateControl();
-                Check("解锁框提供密保找回按钮",
-                    pfRecovery.Controls.OfType<Button>().Any(b => b.Text.Contains("密保")));
+                var buttons = pfRecovery.Controls.OfType<Button>().ToList();
+                var recoverButton = buttons.FirstOrDefault(b => b.Text.Contains("密保"));
+                var okButton = buttons.FirstOrDefault(b => b.Text == "确定");
+                Check("解锁框提供密保找回按钮", recoverButton != null);
+                Check("密保按钮与确定不重叠",
+                    recoverButton != null && okButton != null &&
+                    !recoverButton.Bounds.IntersectsWith(okButton.Bounds));
+                Check("按钮都在客户区内",
+                    buttons.Count > 0 &&
+                    buttons.All(b => pfRecovery.ClientRectangle.Contains(b.Bounds)));
             }
 
             var sqType = typeof(SecurityQuestionsForm);

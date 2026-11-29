@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <Compile Include="..\Crypto.cs" />
+    <Compile Include="..\ErrorGuide.cs" />
     <Compile Include="..\Store.cs" />
     <Compile Include="..\Journal.cs" />
     <Compile Include="..\Container.cs" />

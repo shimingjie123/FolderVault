@@ -320,7 +320,8 @@ internal sealed class MainForm : Form
         _statusLabel.Text = "已锁定";
         _qaLink.Visible = false;
 
-        string? pwd = PasswordForm.AskUnlock("已闲置 5 分钟，请重新输入主密码。", true, out bool recoveryRequested);
+        string? pwd = PasswordForm.AskUnlock("已闲置 5 分钟，请重新输入主密码。",
+            VaultService.TryGetSecurityQuestionIds(out _), out bool recoveryRequested);
         if (recoveryRequested)
         {
             var recovered = SecurityQuestionsForm.TryRecoverPassword();
@@ -444,6 +445,7 @@ internal sealed class MainForm : Form
     {
         var item = Selected();
         if (item == null) { Info("请先选中一项。"); return; }
+        if (!EnsureContainerPresent(item, "打开")) return;
 
         string path = "";
         bool isDir = false;
@@ -460,7 +462,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            Error("打开失败：" + ex.Message);
+            Error(ErrorGuide.Explain(ex, "打开"));
         }
     }
 
@@ -468,6 +470,7 @@ internal sealed class MainForm : Form
     {
         var item = Selected();
         if (item == null) { Info("请先选中一项。"); return; }
+        if (!EnsureContainerPresent(item, "恢复")) return;
 
         if (MessageBox.Show(item.Protected
                     ? $"把「{item.Name}」解密恢复为原文件，并删除 .fvlock？\n\n{item.OriginalPath}"
@@ -495,7 +498,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            Error("恢复失败：" + ex.Message);
+            Error(ErrorGuide.Explain(ex, "恢复"));
         }
         finally
         {
@@ -507,6 +510,7 @@ internal sealed class MainForm : Form
     {
         var item = Selected();
         if (item == null) { Info("请先选中一项。"); return; }
+        if (!EnsureContainerPresent(item, "删除")) return;
 
         if (MessageBox.Show(item.Protected
                     ? $"确定彻底删除「{item.Name}」的密码保护文件？\n\n.fvlock 将进入回收站，数据不会恢复到原位置。"
@@ -523,8 +527,39 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            Error("删除失败：" + ex.Message);
+            Error(ErrorGuide.Explain(ex, "删除"));
         }
+    }
+
+    /// <summary>
+    /// 容器不在了就别等底层抛异常：先讲清原因，再给两个能执行的下一步。
+    /// 返回 false 表示本次操作不应继续。
+    /// </summary>
+    private bool EnsureContainerPresent(VaultItem item, string action)
+    {
+        if (File.Exists(item.ContainerPath)) return true;
+
+        var choice = MessageBox.Show(
+            $"{action}无法继续：这个项目的容器文件已经找不到了。\n\n{item.ContainerPath}\n\n" +
+            "常见原因：容器被移动/改名，或所在磁盘（移动硬盘、网络盘）当前没有接回。\n\n" +
+            "· 如果只是挪走了：放回原处后点「刷新」；\n" +
+            "· 如果确认丢失：可以移除这条失效记录（只删记录，不删任何文件）。\n\n" +
+            "现在要移除这条失效记录吗？",
+            "容器文件缺失", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (choice != DialogResult.Yes) return false;
+
+        try
+        {
+            RunBusy("正在移除失效记录…", () => _svc.PurgeMissing(item));
+            RefreshList();
+            _statusLabel.Text = "已移除失效记录：" + item.Name;
+        }
+        catch (Exception ex)
+        {
+            Error(ErrorGuide.Explain(ex, "移除失效记录"));
+        }
+        return false;
     }
 
     /// <summary>容器确认丢失时清除索引孤儿记录；不删除任何现有文件。</summary>
@@ -556,7 +591,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            Error("移除失败：" + ex.Message);
+            Error(ErrorGuide.Explain(ex, "移除失效记录"));
         }
     }
 
@@ -583,6 +618,17 @@ internal sealed class MainForm : Form
     {
         string? np = PasswordForm.AskSetPassword();
         if (np == null) return;
+
+        // 先把"有容器找不到"摆到台面上：改密不会修复它们，但用户往往以为改密能顺带救回来
+        int missing = _svc.Items.Count(x => !File.Exists(x.ContainerPath));
+        if (missing > 0 &&
+            MessageBox.Show(
+                $"有 {missing} 个容器文件当前找不到。\n\n" +
+                "改密只会轮换能找到的容器；这些记录会保留，但不会因此恢复。\n\n" +
+                "建议先接回相关磁盘（或移除失效记录）再改密。仍要继续吗？",
+                "有容器缺失", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
 
         if (MessageBox.Show(
                 "修改主密码会轮换数据密钥，并重加密所有磁盘上的保险箱容器。\n\n" +
@@ -616,7 +662,7 @@ internal sealed class MainForm : Form
             string extra = File.Exists(RotationManifest.FilePath)
                 ? "\n\n轮换尚未完成。程序将退出；请使用原主密码重新启动，程序会自动继续收尾。"
                 : "";
-            Error("修改失败：" + ex.Message + extra);
+            Error(ErrorGuide.Explain(ex, "修改主密码") + extra);
             if (File.Exists(RotationManifest.FilePath)) Close();
         }
     }
@@ -655,7 +701,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            Error("重建失败：" + ex.Message);
+            Error(ErrorGuide.Explain(ex, "重建索引"));
         }
     }
 
@@ -777,7 +823,8 @@ internal sealed class MainForm : Form
             "密保问题是父亲、母亲、自己的名字，答案支持中文。未设置时，可点击主界面底部状态栏的「未设置密保问题，点击设置」" +
             "或使用「工具 → 设置/更新密保问题」。密保答案可能被离线猜测，安全性低于主密码。\n\n" +
             "7) 加密保护（不隐藏）：右键文件/文件夹 →「加密保护（需要主密码）」。原位置会变成同名的 .fvlock 文件，" +
-            "双击后输入主密码即可临时打开；恢复时右键 .fvlock →「恢复原文件」，或在本窗口恢复。\n\n" +
+            "双击后输入主密码即可临时打开；恢复时右键 .fvlock →「恢复原文件」，或在本窗口恢复。" +
+            "「恢复原文件」就是取消加密：会写回原始路径并删除 .fvlock（同名已存在时自动改名，不覆盖）。\n\n" +
             "8) 防误删锁定：右键文件/文件夹 →「锁定防误删（FolderVault）」。锁定期间内容为只读且不会被删除；" +
             "需要修改时右键 →「解除防误删锁定（FolderVault）」。仅支持 NTFS 磁盘，文件夹内会出现一个隐藏锁标记。\n\n" +
             "注意：保险箱内数据是加密的；既忘记主密码又未设置密保问题时无法恢复。重要文件请额外备份。\n" +

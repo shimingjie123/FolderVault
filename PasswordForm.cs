@@ -76,29 +76,26 @@ internal sealed class PasswordForm : Form
         var ok = new Button
         {
             Text = "确定",
-            Left = 214,
-            Top = ClientSize.Height - 52,
-            Width = 80,
-            Height = 30,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(80, 30),
             DialogResult = DialogResult.None
         };
         var cancel = new Button
         {
             Text = "取消",
-            Left = 300,
-            Top = ClientSize.Height - 52,
-            Width = 80,
-            Height = 30,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(80, 30),
             DialogResult = DialogResult.Cancel
         };
 
+        Button? recover = null;
         if (!confirm && allowRecovery)
         {
-            var recover = new Button
+            recover = new Button
             {
                 Text = "使用密保问题找回",
-                Left = 20,
-                Top = ClientSize.Height - 52,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 MinimumSize = new Size(160, 30),
@@ -109,16 +106,102 @@ internal sealed class PasswordForm : Form
                 DialogResult = DialogResult.Abort;
                 Close();
             };
-            Controls.Add(recover);
         }
 
         ok.Click += OnOk;
+
+        // 布局全部按"实际首选尺寸"倒推：AutoSize 按钮配硬编码 Left，一旦用户开了
+        // Windows 的“文本大小”放大，密保按钮就会压住“确定”。这里先量宽高再排，
+        // 放不下就把窗体加宽/加高，永远不重叠。
+        Size okSize = ok.PreferredSize;
+        Size cancelSize = cancel.PreferredSize;
+        if (okSize.Width < 80) okSize.Width = 80;
+        if (okSize.Height < 30) okSize.Height = 30;
+        if (cancelSize.Width < 80) cancelSize.Width = 80;
+        if (cancelSize.Height < 30) cancelSize.Height = 30;
+
+        const int margin = 20;
+        const int gap = 8;
+
+        Size recoverSize = Size.Empty;
+        if (recover != null)
+        {
+            recoverSize = recover.PreferredSize;
+            if (recoverSize.Width < 160) recoverSize.Width = 160;
+            if (recoverSize.Height < 30) recoverSize.Height = 30;
+        }
+
+        int width = ClientSize.Width;
+        if (recover != null)
+        {
+            int needW = margin * 2 + recoverSize.Width + gap + okSize.Width + gap + cancelSize.Width;
+            if (needW > width) width = needW;
+        }
+
+        int needH = _err.Bottom + 12 + okSize.Height + 12;
+        if (recover != null) needH += recoverSize.Height + gap;
+        if (needH > ClientSize.Height || width > ClientSize.Width)
+            ClientSize = new Size(width, Math.Max(needH, ClientSize.Height));
+
+        int actionTop = ClientSize.Height - 12 - okSize.Height;
+        int cancelLeft = ClientSize.Width - margin - cancelSize.Width;
+        int okLeft = cancelLeft - gap - okSize.Width;
+
+        if (recover != null)
+        {
+            // 单独一行，横向不再和“确定/取消”抢位置
+            recover.Location = new Point(margin, actionTop - gap - recoverSize.Height);
+            Controls.Add(recover);
+        }
+
+        ok.Size = okSize;
+        ok.Location = new Point(okLeft, actionTop);
+        cancel.Size = cancelSize;
+        cancel.Location = new Point(cancelLeft, actionTop);
         Controls.Add(ok);
         Controls.Add(cancel);
         AcceptButton = ok;
         CancelButton = cancel;
 
-        Shown += (_, _) => _pwd.Focus();
+        Shown += (_, _) =>
+        {
+            _pwd.Focus();
+            UpdateCapsHint();
+        };
+        Activated += (_, _) => UpdateCapsHint();
+        _pwd.KeyUp += (_, _) => UpdateCapsHint();
+        _pwd2.KeyUp += (_, _) => UpdateCapsHint();
+    }
+
+    private bool _capsHint;
+
+    private void ShowError(string text)
+    {
+        _capsHint = false;
+        _err.ForeColor = Color.Firebrick;
+        _err.Text = text;
+    }
+
+    /// <summary>大写锁定是输错密码最常见的原因，直接提示，而不是等失败三次。</summary>
+    private void UpdateCapsHint()
+    {
+        bool on;
+        try { on = Console.CapsLock; }
+        catch (Exception) { return; }
+
+        if (on)
+        {
+            if (_err.Text.Length != 0 && !_capsHint) return; // 已有真正的错误提示，不覆盖
+            _capsHint = true;
+            _err.ForeColor = Color.FromArgb(150, 95, 0);
+            _err.Text = "提示：大写锁定（Caps Lock）已开启，密码区分大小写。";
+        }
+        else if (_capsHint)
+        {
+            _capsHint = false;
+            _err.ForeColor = Color.Firebrick;
+            _err.Text = "";
+        }
     }
 
     public string Password => _pwd.Text;
@@ -182,13 +265,13 @@ internal sealed class PasswordForm : Form
         {
             if (!ValidateNewPassword(p, _pwd2.Text, out string err))
             {
-                _err.Text = err;
+                ShowError(err);
                 return;
             }
         }
         else if (p.Length == 0)
         {
-            _err.Text = "请输入密码。";
+            ShowError("请输入密码。");
             return;
         }
 
