@@ -2,12 +2,12 @@
 
 本地文件夹/文件的“右键隐藏 + 密码门禁 + 防误删锁定”工具。隐藏时把项目**移出原位并加密**，输入主密码才能取回；也可以选择不隐藏，在原位置生成 `.fvlock` 加密文件，或仅使用 NTFS 权限防止误删。如果提前设置了密保问题，忘记主密码时也可用答案重置密码。
 
-当前版本 **2.4.0**：新增原位密码保护（.fvlock）、NTFS 防误删锁定、右键菜单图标与应用图标。
+当前版本 **2.4.0**：新增原位密码保护（.fvlock）、NTFS 防误删锁定、右键菜单图标与应用图标。本版同时修复了「改密时用内存快照覆盖索引、丢失其他实例（右键隐藏进程）刚新增记录」的高危缺陷，并把主密码下限提到 8 位；整改与复核见 [2.4.0 审查报告](docs/security/REVIEW_2.4.0_2026-11-29.md)。
 
 ## 快速开始
 
 1. 双击 `dist\FolderVault.exe`。
-2. 第一次运行会让你**设置主密码**（至少 6 位，可用纯数字；忘记且未设置密保问题时无法恢复）。
+2. 第一次运行会让你**设置主密码**（至少 8 位，可用纯数字；忘记且未设置密保问题时无法恢复）。
 3. 设置完自动注册右键菜单，之后在资源管理器里右键文件/文件夹，可选择「隐藏到保险箱」「加密保护」「锁定防误删」。`FolderVault.exe` 和右键菜单都会显示程序图标。
 
 > Windows 11 的经典右键菜单被收纳了：点 **"显示更多选项"**，或直接按 **Shift + F10** 呼出。
@@ -35,7 +35,7 @@
 
 1. 双击 `dist\FolderVault.exe`。程序是自包含单文件，不需要安装，也不需要目标机预装 .NET。
 2. 第一次运行会弹出「设置主密码」：
-   - 至少 6 位，可以使用纯数字；
+   - 至少 8 位，可以使用纯数字；
    - 不能是重复字符、常见弱口令或键盘连续串；
    - 需要输入两次确认。
 
@@ -408,35 +408,52 @@
 
 历史与当前报告统一放在 `docs/security/`：
 
-- [SECURITY_REVIEW_2.2.0_2026-11-29.md](docs/security/SECURITY_REVIEW_2.2.0_2026-11-29.md)：2.2.0 代码的复审（M1–M6 / L1–L10），2.3.0 的整改依据。
+- [REVIEW_2.4.0_2026-11-29.md](docs/security/REVIEW_2.4.0_2026-11-29.md)：2.4.0 审查与整改记录（R-01～R-14），含本轮未整改项与复核清单。
+- [SECURITY_REVIEW_2.2.0_2026-11-29.md](docs/security/SECURITY_REVIEW_2.2.0_2026-11-29.md)：2.2.0 代码的复审（M1–M6 / L1–L10），2.3.0 的整改依据。其中部分条目（L1/L3/L7/L8/L9）已在 2.4.0 修复，阅读时请以新报告为准。
 - [SECURITY_AUDIT_2026-11-29.md](docs/security/SECURITY_AUDIT_2026-11-29.md)：2.1.0 审计报告。
 - [SECURITY_REVIEW.md](docs/security/SECURITY_REVIEW.md)：1.0.0 时期的早期审查，仅作历史参考。
 
 ## 重新构建
 
-需要 .NET 10 SDK（版本基线由 `global.json` 固定为 10.0.404，允许 latestFeature 前滚）：
+需要 .NET 10 SDK。版本基线由 `global.json` 固定为 **10.0.100**（`rollForward: latestFeature`，所以 10.0.1xx 及更高 feature band 都能解析）；换机或上 CI 前先确认 `dotnet --list-sdks` 能列出 10.0.x。
+
+一键构建（脚本只用 `PATH` 里的 `dotnet`，不再依赖某台机器的绝对路径）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
+```
+
+只做发布等价于：
 
 ```
-D:\Develop\dotnet-sdk-10\dotnet.exe publish -c Release -r win-x64 ^
+dotnet publish FolderVault.csproj -c Release -r win-x64 ^
   --self-contained true -p:PublishSingleFile=true ^
   -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist
 ```
 
-产物 `dist\FolderVault.exe`（约 47 MB，自包含，不依赖目标机运行时）。`dist\app.ico` 是右键菜单和 `.fvlock` 文件类型使用的图标资源，请与 `FolderVault.exe` 放在同一目录，移动程序时一起移动。发布后请另行生成并发布 SHA256；程序目前未做 Authenticode 签名。
+`build.ps1 -Publish` 会在发布后自动写入 `dist\FolderVault.exe.sha256`。产物 `dist\FolderVault.exe`（约 49 MB，自包含，不依赖目标机运行时）。`dist\app.ico` 是右键菜单和 `.fvlock` 文件类型使用的图标资源，请与 `FolderVault.exe` 放在同一目录，移动程序时一起移动。发布后请另行生成并发布 SHA256；程序目前未做 Authenticode 签名。
 
 自包含产物**不会**随目标机的 .NET 运行时自动获得安全修复；请跟随 .NET 安全公告重新构建并发布，同时保留 `global.json` 的 SDK 基线。
 
 ## 测试
 
+在仓库根目录执行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 ```
-cd tests
-D:\Develop\dotnet-sdk-10\dotnet.exe run -c Release --project VaultTests.csproj   # 264 项核心逻辑
-D:\Develop\dotnet-sdk-10\dotnet.exe run -c Release --project UiSmoke.csproj     # 18 项 UI 冒烟
+
+也可以单独运行（两个工程使用独立的 `obj/bin`，可并行构建）：
+
+```
+dotnet run -c Release --project tests\VaultTests.csproj   # 270 项核心逻辑
+dotnet run -c Release --project tests\UiSmoke.csproj     # 18 项 UI 冒烟
 ```
 
 两个测试工程使用独立的 `obj/bin` 目录，可并行构建/运行。覆盖：
 
 - 并行首次初始化只成功一次、配置文件主备双读、损坏配置禁止误初始化；
+- 配置被独占占用时不回退旧备份、改密不丢其他实例新增的记录；
 - v3 → v4 KDF 升级、改密后旧密钥/旧配置副本无法解密新容器、旧实例停止写入；
 - 文件/大文件/文件夹（含空目录）往返、篡改检测、ACL 捕获与恢复；
 - 源文件/目录在隐藏期间变化、提交后变化均被撤销并还原；
@@ -470,11 +487,12 @@ ShellNative.cs    回收站 API（含中止与存在性复核）
 ShellMenu.cs      HKCU 右键菜单、.fvlock 文件关联、图标注册
 AppIcon.cs        应用图标加载
 app.ico           程序与右键菜单图标
-PasswordForm.cs   设置密码 / 解锁（≥6 位、可用纯数字与弱口令检查）
+PasswordForm.cs   设置密码 / 解锁（≥8 位、可用纯数字与弱口令检查）
 MainForm.cs       主界面、后台重建、配置导出
 BusyForm.cs       后台进度框（可取消）
 Program.cs        入口与 --hide / --register / --unregister
-tests/            264 项核心自测 + 18 项 UI 冒烟
+build.ps1         一键构建/测试/发布（-Test / -Publish）
+tests/            270 项核心自测 + 18 项 UI 冒烟
 docs/security/    历史与当前安全审查/审计报告
 ```
 
