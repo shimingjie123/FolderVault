@@ -423,6 +423,12 @@
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
 ```
 
+如果 `dotnet --list-sdks` 为空（只装了运行时、没装 SDK），脚本会直接报错；此时用 `-Dotnet` 指向真实的 SDK：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Dotnet D:\Develop\dotnet-sdk-10\dotnet.exe -Test -Publish
+```
+
 只做发布等价于：
 
 ```
