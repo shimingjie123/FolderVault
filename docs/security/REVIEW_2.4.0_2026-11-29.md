@@ -6,7 +6,7 @@
 | 审查日期 | 2026-11-29 |
 | 审查范围 | 18 个源文件（8,893 行）、2 个测试工程、构建/发布配置、README、`docs/security` 历史报告 |
 | 审查方法 | 全量逐行静态审查 + 发布物哈希/签名核对 + 既有测试用例与断言覆盖核对 |
-| 动态验证 | **已执行（静态审查后补做）**。SDK 位于 `D:\Develop\dotnet-sdk-10`（10.0.404），`PATH` 上的 `dotnet` 是仅运行时安装（`--list-sdks` 为空），这正是"装了 SDK 仍构建失败"的根因。用绝对路径 SDK 编译通过（0 错误 / 14 条分析器警告），核心测试 **271 通过 / 0 失败**，UI 冒烟 **23 通过**。未做掉电、磁盘满、杀软占用等故障注入 |
+| 动态验证 | **已执行（静态审查后补做）**。SDK 位于 `D:\Develop\dotnet-sdk-10`（10.0.404），`PATH` 上的 `dotnet` 是仅运行时安装（`--list-sdks` 为空），这正是"装了 SDK 仍构建失败"的根因。用绝对路径 SDK 编译通过（0 错误 / 14 条分析器警告），核心测试 **279 通过 / 0 失败**，UI 冒烟 **23 通过**。未做掉电、磁盘满、杀软占用等故障注入 |
 | 发布物核对 | 修复后已重新发布：`dist\FolderVault.exe`（约 49.5 MB，FileVersion 2.4.0），`Get-AuthenticodeSignature` = `NotSigned`（与 README 声明一致）；具体 SHA256 以同目录 `FolderVault.exe.sha256` 为准（每次重新发布都会变化）。同目录提供 `FolderVault.pdb` 供现场定位 |
 | 风险统计 | 高 1（已修）；中 5（3 修、1 缓解、1 保留）；低 8（4 修、1 部分、3 保留） |
 | 总体结论 | 加密容器、两阶段提交、崩溃恢复与轮换的设计明显高于同类个人项目，历史 H1–H8 整改基本到位。真正的缺口集中在**多实例协同的最后一公里**与**工程链路（版本控制/构建/测试）**，而非主流程设计。 |
@@ -20,7 +20,7 @@
 这一节必须先读，否则容易误读后面的"已修复"。
 
 1. 初次审查时 `PATH` 上的 `dotnet` 只有运行时、`dotnet --list-sdks` 为空，`dotnet build` 直接失败；后来在 `D:\Develop\dotnet-sdk-10` 找到 10.0.404 SDK，改用绝对路径完成了编译与测试。**这正是 R-06 的现场证据：构建依赖一个不在 `PATH` 里的私装 SDK。**
-2. 整改后的实测结果：`dotnet build -c Release` 0 错误（14 条 CA 分析器警告，均为风格/性能建议）；`VaultTests` 271 通过 / 0 失败（其中新增 6 条断言，含 R-01、R-02 的回归）；`UiSmoke` 23 通过。
+2. 整改后的实测结果：`dotnet build -c Release` 0 错误（14 条 CA 分析器警告，均为风格/性能建议）；`VaultTests` 279 通过 / 0 失败（其中新增 6 条断言，含 R-01、R-02 的回归）；`UiSmoke` 23 通过。
 3. 没有做掉电、磁盘满、杀软占用等故障注入；R-04/R-05 的性能取舍仍按分析结论保留。
 4. 上一份 `SECURITY_REVIEW_2.2.0` 的结论不能直接套用到 2.4.0：其中 L1/L3/L7/L8/L9 描述的问题在当前代码里已经修复（例如单实例互斥已 fail-closed、ACL 失败已中止解密、`SafeLeafName` 已处理保留设备名、导出配置已在全局锁内），引用的行号也全部失效。
 
@@ -41,7 +41,7 @@
 | R-09 | 低 | 失败时半截明文依赖调用方清理 | `VaultService.DecryptToFile` | 调用方确实会删工作目录，但少一层保险；后续新增调用点容易漏 | **已修复** |
 | R-10 | 低 | 索引写放大 | `Store.NextGeneration`、`VaultService.Persist` | 每次保存要解密主备两份算代际，单次隐藏约 4 轮索引加解密；万级索引时每次操作几十毫秒 | 保留（量级可接受） |
 | R-11 | 低 | 审计每条 `Flush(true)` | `Audit.Log` | 隐藏循环里每条记录写 2–3 次，机械盘上明显拖慢 | 保留（优先保证审计落盘） |
-| R-12 | 低 | 测试非标准框架 | `tests/*.csproj`、`tests/Program.cs` | 自建 Console harness（271 + 23 断言），无 `dotnet test`、无覆盖率、无 CI；`EnableDefaultCompileItems=false` + 逐文件 Include，新增源文件易漏 | 部分修复（脚本可一键跑；迁 xUnit 未做） |
+| R-12 | 低 | 测试非标准框架 | `tests/*.csproj`、`tests/Program.cs` | 自建 Console harness（279 + 23 断言），无 `dotnet test`、无覆盖率、无 CI；`EnableDefaultCompileItems=false` + 逐文件 Include，新增源文件易漏 | 部分修复（脚本可一键跑；迁 xUnit 未做） |
 | R-13 | 低 | 文档滞后 | `docs/security/*`、README | 最新报告只到 2.2.0，且多处描述已被 2.3/2.4 修复；测试数量 264 与实际不符 | **已修复（本文 + README 同步）** |
 | R-14 | 低 | ListView 非虚拟、无搜索 | `MainForm.BuildList/RefreshList` | 条目上万时插入与重绘卡顿，无法按名称过滤 | 保留 |
 
@@ -124,7 +124,7 @@ RecoverAllCore();
 本轮已实际执行 1、2 两项，结果见下；第 3 项（真实右键路径）仍建议人工走一遍。
 
 ```powershell
-# 1. 编译 + 全部测试（已执行：0 错误 / 271 通过 / 23 通过）
+# 1. 编译 + 全部测试（已执行：0 错误 / 279 通过 / 23 通过）
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 
 # 2. 发布并核对哈希（已执行，产物 B990AF1B…49F1D）
@@ -139,7 +139,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
 
 验收标准：
 
-1. 核心测试与 UI 冒烟全绿（当前为 271 + 23，若数量变化请同步 README）。
+1. 核心测试与 UI 冒烟全绿（当前为 279 + 23，若数量变化请同步 README）。
 2. 重新构建出的 `dist\FolderVault.exe` 能正常解锁旧库、打开/恢复一项、改密后再打开。
 3. `FolderVault.exe.sha256` 与新产物一致。
 
@@ -151,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
 
 剩余风险集中在两处：**容器格式决定的重复解密成本**（大库体验，不影响正确性）和**测试/发布仍靠人工触发**（已有 `build.ps1` 与版本控制，但未接 CI）。在这两项完成前，仍不建议把本程序作为重要数据的唯一副本。
 
-`dist\FolderVault.exe` 已用本轮修复后的代码重新构建并通过 271 + 23 项测试，旧产物请勿继续分发。
+`dist\FolderVault.exe` 已用本轮修复后的代码重新构建并通过 279 + 23 项测试，旧产物请勿继续分发。
 
 ---
 
@@ -179,5 +179,6 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
 | U-16 | 把程序放在 U 盘运行，换机后以为数据跟着走 | 启动时检测可移动盘/网络位置，提示数据在本机、U 盘无法带走 |
 | U-17 | 对已加密的文件重复加密，只得到"同名文件已存在" | 明确区分"之前加密过 → 直接恢复原文件"和"另一个同名文件 → 先改名" |
 | U-18 | 右键菜单叫「加密保护」，看不出支持文件夹；取消加密藏在「恢复原文件」里，用户找不到 | 文案改为「加密文件/文件夹（需要主密码）」与「取消加密（恢复原文件）」；加密文件夹前先说明"会变成一个 .fvlock 文件，不再是文件夹"；`NeedsRepair` 检测到旧文案会自动重写注册表 |
+| U-19 | 文件夹锁实际允许"新建文件"，但新建后既改不了也删不掉，和"内容为只读"的承诺不符 | `DirRights` 增加 `CreateFiles`/`CreateDirectories`；再次锁定旧版锁会自动升级；测试补齐"不能改/不能建/不能删/不能改名 + 解锁后恢复"五条断言 |
 
-验证：编译 0 错误；`VaultTests` 271/0；`UiSmoke` 23/0；发布包已重建（哈希以 `dist\FolderVault.exe.sha256` 为准）。U-1 另外用离屏渲染出 PNG 目视确认过布局，再固化成断言。
+验证：编译 0 错误；`VaultTests` 279/0；`UiSmoke` 23/0；发布包已重建（哈希以 `dist\FolderVault.exe.sha256` 为准）。U-1 另外用离屏渲染出 PNG 目视确认过布局，再固化成断言。

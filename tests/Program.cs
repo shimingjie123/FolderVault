@@ -1010,9 +1010,25 @@ internal static class TestProgram
             Check("锁定文件夹成功 [" + lockResult.Message + "]", lockResult.Ok && lockResult.Locked);
             Check("锁定后文件夹删除被拒绝", Throws(() => Directory.Delete(dir, true)));
 
+            // 锁定的语义：文件夹及其内容整体只读——不能改、不能新建、不能删、不能改名
+            string childPath = Path.Combine(dir, "child.txt");
+            Check("锁定后不能修改文件内容",
+                Throws(() => File.WriteAllText(childPath, "child-updated")));
+            Check("锁定后内容保持原样", File.ReadAllText(childPath) == "child");
+            Check("锁定后不能新建文件",
+                Throws(() => File.WriteAllText(Path.Combine(dir, "added.txt"), "added")));
+            Check("锁定后不能新建子文件夹",
+                Throws(() => Directory.CreateDirectory(Path.Combine(dir, "sub"))));
+            Check("锁定后不能重命名其中的文件",
+                Throws(() => File.Move(childPath, Path.Combine(dir, "renamed.txt"))));
+            Check("锁定后不能删除其中的文件", Throws(() => File.Delete(childPath)));
+
             var unlockResult = FileLock.Unlock(dir);
             Check("解除文件夹锁定成功 [" + unlockResult.Message + "]",
                 unlockResult.Ok && !unlockResult.Locked);
+            Check("解除后可以修改内容", !Throws(() => File.WriteAllText(childPath, "after-unlock")));
+            Check("解除后可以新建文件",
+                !Throws(() => File.WriteAllText(Path.Combine(dir, "after.txt"), "x")));
             Check("解除后文件夹可删除", !Throws(() => Directory.Delete(dir, true)));
         }
         finally

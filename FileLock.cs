@@ -20,9 +20,17 @@ internal static class FileLock
     private const FileSystemRights FileRights =
         FileSystemRights.Delete | FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes;
 
-    private const FileSystemRights DirRights =
+    /// <summary>旧版文件夹锁的权限集合：保留它才能解除已经存在的锁。</summary>
+    private const FileSystemRights DirCore =
         FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
         FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes;
+
+    /// <summary>
+    /// 文件夹锁：在旧集合基础上再禁止新建文件/子目录。
+    /// 否则能建出一个既改不了又删不掉的"僵尸文件"，和"内容为只读"的承诺不符。
+    /// </summary>
+    private const FileSystemRights DirRights =
+        DirCore | FileSystemRights.CreateFiles | FileSystemRights.CreateDirectories;
 
     private const string AttributeStream = ":FolderVaultLock";
     private const string DirMarkerName = ".FolderVault.lock";
@@ -203,14 +211,38 @@ internal static class FileLock
     {
         SecurityIdentifier sid = CurrentUser();
         var security = new DirectorySecurity(dir, AccessControlSections.Access);
-        if (FindOurRule(security, true) != null)
+        var existingRule = FindOurRule(security, true);
+        if (existingRule != null)
         {
-            return new FileLockResult
+            if ((existingRule.FileSystemRights & DirRights) == DirRights)
             {
-                Ok = true,
-                Locked = true,
-                Message = "该文件夹已经处于防误删锁定状态。"
-            };
+                return new FileLockResult
+                {
+                    Ok = true,
+                    Locked = true,
+                    Message = "该文件夹已经处于防误删锁定状态。"
+                };
+            }
+
+            // 旧版锁没有禁止“新建文件”，会建出改不了也删不掉的僵尸文件：原地升级
+            try
+            {
+                security.RemoveAccessRuleSpecific(existingRule);
+                security.AddAccessRule(new FileSystemAccessRule(sid, DirRights,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Deny));
+                new DirectoryInfo(dir).SetAccessControl(security);
+                return new FileLockResult
+                {
+                    Ok = true,
+                    Locked = true,
+                    Message = "已把旧版文件夹锁升级为完整锁定：解除前为只读，不能修改、新建、删除或重命名。"
+                };
+            }
+            catch (Exception ex)
+            {
+                return Fail("升级文件夹锁失败：" + ex.Message + "。原有锁定仍然有效。");
+            }
         }
         if (HasInheritedDeny(security, true))
             return AlreadyLockedByParent();
@@ -246,7 +278,7 @@ internal static class FileLock
             {
                 Ok = true,
                 Locked = true,
-                Message = "已锁定文件夹及其内容，解除前不会被误删，内容为只读。\n\n" +
+                Message = "已锁定文件夹及其内容：解除前为只读，不能修改、新建、删除或重命名其中的项目，也不会被误删。\n\n" +
                           "需要修改或删除时，右键选择「解除防误删锁定（FolderVault）」。"
             };
         }
@@ -305,9 +337,10 @@ internal static class FileLock
         {
             if (rule.AccessControlType != AccessControlType.Deny) continue;
             if (rule.IdentityReference is not SecurityIdentifier ruleSid || !ruleSid.Equals(sid)) continue;
-            FileSystemRights required = directory ? DirRights : FileRights;
+            FileSystemRights required = directory ? DirCore : FileRights;
+            FileSystemRights allowed = directory ? DirRights : FileRights;
             if ((rule.FileSystemRights & required) != required) continue;
-            if ((rule.FileSystemRights & ~(required | FileSystemRights.Synchronize)) != 0) continue;
+            if ((rule.FileSystemRights & ~(allowed | FileSystemRights.Synchronize)) != 0) continue;
             if (directory && rule.InheritanceFlags !=
                 (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit)) continue;
             return rule;
@@ -322,7 +355,7 @@ internal static class FileLock
         {
             if (rule.AccessControlType != AccessControlType.Deny || !rule.IsInherited) continue;
             if (rule.IdentityReference is not SecurityIdentifier ruleSid || !ruleSid.Equals(sid)) continue;
-            FileSystemRights required = directory ? DirRights : FileRights;
+            FileSystemRights required = directory ? DirCore : FileRights;
             if ((rule.FileSystemRights & required) == required) return true;
         }
         return false;
