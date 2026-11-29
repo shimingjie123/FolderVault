@@ -1,0 +1,19 @@
+# Build output
+bin/
+obj/
+dist/
+TestResults/
+
+# Visual Studio / Rider
+.vs/
+*.user
+*.suo
+*.userprefs
+
+# Local scratch artifacts
+.screenshots/
+*.tmp
+*.pdb
+
+# Agent tool state (not source)
+.workbuddy/
