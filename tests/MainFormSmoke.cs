@@ -102,6 +102,12 @@ internal static class UiSmoke
             Check("常见口令被判定为弱", (bool)isWeak.Invoke(null, new object[] { "password1234" })!);
             Check("键盘序列被判定为弱", (bool)isWeak.Invoke(null, new object[] { "qwertyuiop12" })!);
             Check("足够长的强口令通过", !(bool)isWeak.Invoke(null, new object[] { "Correct-Horse-9Battery" })!);
+            Check("首尾空格的密码被拒绝",
+                !PasswordForm.ValidateNewPassword(" Correct-Horse-9 ", null, out _));
+            Check("不足 8 位的密码被拒绝",
+                !PasswordForm.ValidateNewPassword("Ab1!xyz", null, out _));
+            Check("8 位以上普通密码通过",
+                PasswordForm.ValidateNewPassword("Zx7-Kite-42", null, out _));
         }
         catch (Exception ex)
         {

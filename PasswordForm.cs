@@ -68,7 +68,7 @@ internal sealed class PasswordForm : Form
         _err.Left = 84;
         _err.Top = y;
         _err.Width = 296;
-        _err.Height = 34;
+        _err.Height = 48;
         _err.ForeColor = Color.Firebrick;
         _err.Text = error ?? "";
         Controls.Add(_err);
@@ -242,6 +242,12 @@ internal sealed class PasswordForm : Form
         if (string.IsNullOrEmpty(p) || p.Length < 8)
         {
             error = "密码至少 8 位。";
+            return false;
+        }
+        // 首尾空白肉眼看不出来，是“明明确认过密码却解不开”的头号原因
+        if (char.IsWhiteSpace(p[0]) || char.IsWhiteSpace(p[^1]))
+        {
+            error = "密码首尾不要有空格或换行：下次输入时看不出来，很容易对不上。";
             return false;
         }
         if (IsWeak(p))

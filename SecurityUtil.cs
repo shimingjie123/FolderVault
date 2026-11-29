@@ -224,6 +224,11 @@ internal static class SecurityUtil
 /// </summary>
 internal static class PathSafety
 {
+    /// <summary>重解析点报错时的统一建议：OneDrive/网盘的"仅在线"占位文件也会命中这条。</summary>
+    internal const string ReparseAdvice =
+        "（OneDrive/网盘的“仅在线”占位文件也会被识别成联接点：请先右键选择“始终保留在此设备上”，" +
+        "或下载到本地再试）";
+
     private const uint FileShareReadWriteDelete = 0x1 | 0x2 | 0x4;
     private const uint OpenExisting = 3;
     private const uint FileFlagBackupSemantics = 0x02000000;
@@ -327,7 +332,8 @@ internal static class PathSafety
                 throw new IOException("无法读取路径组件：" + current, ex);
             }
             if ((attrs & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidOperationException("路径包含符号链接或目录联接，无法安全操作：" + current);
+                throw new InvalidOperationException("路径包含符号链接或目录联接，无法安全操作：" + current +
+                                                    ReparseAdvice);
         }
     }
 }

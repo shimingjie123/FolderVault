@@ -6,8 +6,8 @@
 | 审查日期 | 2026-11-29 |
 | 审查范围 | 18 个源文件（8,893 行）、2 个测试工程、构建/发布配置、README、`docs/security` 历史报告 |
 | 审查方法 | 全量逐行静态审查 + 发布物哈希/签名核对 + 既有测试用例与断言覆盖核对 |
-| 动态验证 | **已执行（静态审查后补做）**。SDK 位于 `D:\Develop\dotnet-sdk-10`（10.0.404），`PATH` 上的 `dotnet` 是仅运行时安装（`--list-sdks` 为空），这正是"装了 SDK 仍构建失败"的根因。用绝对路径 SDK 编译通过（0 错误 / 14 条分析器警告），核心测试 **270 通过 / 0 失败**，UI 冒烟 **20 通过**。未做掉电、磁盘满、杀软占用等故障注入 |
-| 发布物核对 | 修复后已重新发布：`dist\FolderVault.exe` 49,535,170 字节，FileVersion 2.4.0，SHA256 `E8DB33CB…99867`，与 `FolderVault.exe.sha256` 一致；`Get-AuthenticodeSignature` = `NotSigned`（与 README 声明一致）。同目录新增 `FolderVault.pdb` 供现场定位 |
+| 动态验证 | **已执行（静态审查后补做）**。SDK 位于 `D:\Develop\dotnet-sdk-10`（10.0.404），`PATH` 上的 `dotnet` 是仅运行时安装（`--list-sdks` 为空），这正是"装了 SDK 仍构建失败"的根因。用绝对路径 SDK 编译通过（0 错误 / 14 条分析器警告），核心测试 **271 通过 / 0 失败**，UI 冒烟 **23 通过**。未做掉电、磁盘满、杀软占用等故障注入 |
+| 发布物核对 | 修复后已重新发布：`dist\FolderVault.exe`（约 49.5 MB，FileVersion 2.4.0），`Get-AuthenticodeSignature` = `NotSigned`（与 README 声明一致）；具体 SHA256 以同目录 `FolderVault.exe.sha256` 为准（每次重新发布都会变化）。同目录提供 `FolderVault.pdb` 供现场定位 |
 | 风险统计 | 高 1（已修）；中 5（3 修、1 缓解、1 保留）；低 8（4 修、1 部分、3 保留） |
 | 总体结论 | 加密容器、两阶段提交、崩溃恢复与轮换的设计明显高于同类个人项目，历史 H1–H8 整改基本到位。真正的缺口集中在**多实例协同的最后一公里**与**工程链路（版本控制/构建/测试）**，而非主流程设计。 |
 
@@ -20,7 +20,7 @@
 这一节必须先读，否则容易误读后面的"已修复"。
 
 1. 初次审查时 `PATH` 上的 `dotnet` 只有运行时、`dotnet --list-sdks` 为空，`dotnet build` 直接失败；后来在 `D:\Develop\dotnet-sdk-10` 找到 10.0.404 SDK，改用绝对路径完成了编译与测试。**这正是 R-06 的现场证据：构建依赖一个不在 `PATH` 里的私装 SDK。**
-2. 整改后的实测结果：`dotnet build -c Release` 0 错误（14 条 CA 分析器警告，均为风格/性能建议）；`VaultTests` 270 通过 / 0 失败（其中新增 6 条断言，含 R-01、R-02 的回归）；`UiSmoke` 20 通过。
+2. 整改后的实测结果：`dotnet build -c Release` 0 错误（14 条 CA 分析器警告，均为风格/性能建议）；`VaultTests` 271 通过 / 0 失败（其中新增 6 条断言，含 R-01、R-02 的回归）；`UiSmoke` 23 通过。
 3. 没有做掉电、磁盘满、杀软占用等故障注入；R-04/R-05 的性能取舍仍按分析结论保留。
 4. 上一份 `SECURITY_REVIEW_2.2.0` 的结论不能直接套用到 2.4.0：其中 L1/L3/L7/L8/L9 描述的问题在当前代码里已经修复（例如单实例互斥已 fail-closed、ACL 失败已中止解密、`SafeLeafName` 已处理保留设备名、导出配置已在全局锁内），引用的行号也全部失效。
 
@@ -41,7 +41,7 @@
 | R-09 | 低 | 失败时半截明文依赖调用方清理 | `VaultService.DecryptToFile` | 调用方确实会删工作目录，但少一层保险；后续新增调用点容易漏 | **已修复** |
 | R-10 | 低 | 索引写放大 | `Store.NextGeneration`、`VaultService.Persist` | 每次保存要解密主备两份算代际，单次隐藏约 4 轮索引加解密；万级索引时每次操作几十毫秒 | 保留（量级可接受） |
 | R-11 | 低 | 审计每条 `Flush(true)` | `Audit.Log` | 隐藏循环里每条记录写 2–3 次，机械盘上明显拖慢 | 保留（优先保证审计落盘） |
-| R-12 | 低 | 测试非标准框架 | `tests/*.csproj`、`tests/Program.cs` | 自建 Console harness（270 + 20 断言），无 `dotnet test`、无覆盖率、无 CI；`EnableDefaultCompileItems=false` + 逐文件 Include，新增源文件易漏 | 部分修复（脚本可一键跑；迁 xUnit 未做） |
+| R-12 | 低 | 测试非标准框架 | `tests/*.csproj`、`tests/Program.cs` | 自建 Console harness（271 + 23 断言），无 `dotnet test`、无覆盖率、无 CI；`EnableDefaultCompileItems=false` + 逐文件 Include，新增源文件易漏 | 部分修复（脚本可一键跑；迁 xUnit 未做） |
 | R-13 | 低 | 文档滞后 | `docs/security/*`、README | 最新报告只到 2.2.0，且多处描述已被 2.3/2.4 修复；测试数量 264 与实际不符 | **已修复（本文 + README 同步）** |
 | R-14 | 低 | ListView 非虚拟、无搜索 | `MainForm.BuildList/RefreshList` | 条目上万时插入与重绘卡顿，无法按名称过滤 | 保留 |
 
@@ -124,7 +124,7 @@ RecoverAllCore();
 本轮已实际执行 1、2 两项，结果见下；第 3 项（真实右键路径）仍建议人工走一遍。
 
 ```powershell
-# 1. 编译 + 全部测试（已执行：0 错误 / 270 通过 / 20 通过）
+# 1. 编译 + 全部测试（已执行：0 错误 / 271 通过 / 23 通过）
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 
 # 2. 发布并核对哈希（已执行，产物 B990AF1B…49F1D）
@@ -139,7 +139,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
 
 验收标准：
 
-1. 核心测试与 UI 冒烟全绿（当前为 270 + 20，若数量变化请同步 README）。
+1. 核心测试与 UI 冒烟全绿（当前为 271 + 23，若数量变化请同步 README）。
 2. 重新构建出的 `dist\FolderVault.exe` 能正常解锁旧库、打开/恢复一项、改密后再打开。
 3. `FolderVault.exe.sha256` 与新产物一致。
 
@@ -151,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
 
 剩余风险集中在两处：**容器格式决定的重复解密成本**（大库体验，不影响正确性）和**测试/发布仍靠人工触发**（已有 `build.ps1` 与版本控制，但未接 CI）。在这两项完成前，仍不建议把本程序作为重要数据的唯一副本。
 
-`dist\FolderVault.exe` 已用本轮修复后的代码重新构建并通过 270 + 20 项测试，旧产物请勿继续分发。
+`dist\FolderVault.exe` 已用本轮修复后的代码重新构建并通过 271 + 23 项测试，旧产物请勿继续分发。
 
 ---
 
@@ -161,7 +161,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
 
 | 编号 | 问题 | 处理 |
 |---|---|---|
-| U-1 | 解锁框「使用密保问题找回」压住「确定」 | 根因是 `AutoSize` 按钮 + 硬编码 `Left`：Windows 的"文本大小"一放大就必然重叠。改为按 `PreferredSize` 量宽高、密保按钮单独一行、窗体不够时自动加宽加高；UI 冒烟新增"密保按钮与确定不重叠""按钮都在客户区内"两条断言（18 → 20） |
+| U-1 | 解锁框「使用密保问题找回」压住「确定」 | 根因是 `AutoSize` 按钮 + 硬编码 `Left`：Windows 的"文本大小"一放大就必然重叠。改为按 `PreferredSize` 量宽高、密保按钮单独一行、窗体不够时自动加宽加高；UI 冒烟新增"密保按钮与确定不重叠""按钮都在客户区内"两条断言（18 → 20 → 23） |
 | U-2 | 未设置密保仍显示「找回」按钮，点进去只得到"未设置" | `Program` / `MainForm` 先查 `TryGetSecurityQuestionIds`，没有就隐藏按钮 |
 | U-3 | 大写锁定导致密码反复输错，没有任何提示 | 密码框在 KeyUp/Activated 时检测 Caps Lock，在错误行显示提示，且不覆盖真正的错误信息 |
 | U-4 | 失败提示是 Win32 英文原文，没有下一步 | 新增 `ErrorGuide`：占用(32/33)、空间不足(39/112)、路径过长(206)、拒绝访问(5)、权限、解密校验、文件缺失分别给出中文原因 + 处理步骤；主界面 6 处 catch 与右键命令行走同一套话术 |
@@ -169,5 +169,14 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
 | U-6 | 改密时存在找不到的容器，用户以为能顺带修复 | 改密前统计并明确告知"改密不会恢复它们"，再让用户决定 |
 | U-7 | 恢复时原始盘没接回，只报英文"找不到路径" | `RestoreCore` 提前判断卷就绪，提示接回磁盘或换机恢复 |
 | U-8 | 可以隐藏程序自己所在的目录，导致快捷方式与右键菜单立刻失效 | `Validate` 拒绝"程序目录及其上级目录" |
+| U-9 | 密码首尾带空格/换行，肉眼看不出来，之后怎么输都"密码错误" | 设置新密码时直接拒绝首尾空白；解锁失败时如果检测到首尾空白，专门提示"可能是复制多带了空白" |
+| U-10 | 只剩最后一次机会却没人提醒，第 3 次直接退出 | 解锁失败提示"还能再试 N 次，用完退出"；第三次退出时提示可用密保找回 |
+| U-11 | 新密码与旧密码相同，白做一次全量重加密（还可能误以为改过了） | `ChangePasswordCore` 先用候选密码尝试解当前包裹密钥，相同则直接拒绝 |
+| U-12 | 恢复时因同名冲突自动改名，用户误以为"覆盖了原文件"或"恢复失败" | 恢复结果里比对实际路径与原路径，改名时单独提示"原同名项目没有被覆盖" |
+| U-13 | 可以整体隐藏桌面/文档/下载等用户库根目录，桌面会突然空掉 | `Validate` 拒绝用户库根目录（Desktop/Documents/Downloads/Pictures/Music/Videos/Favorites/OneDrive），提示改选子项 |
+| U-14 | OneDrive/网盘"仅在线"占位文件被当成联接点拒绝，用户不知道怎么办 | 重解析点报错统一追加"设为始终保留在此设备上或下载到本地"的建议 |
+| U-15 | 索引缺失/损坏时仍可点恢复、删除、改密，每次都吃同一个错 | 操作前统一拦截，说明容器仍安全，并提供"现在就重建索引"的入口 |
+| U-16 | 把程序放在 U 盘运行，换机后以为数据跟着走 | 启动时检测可移动盘/网络位置，提示数据在本机、U 盘无法带走 |
+| U-17 | 对已加密的文件重复加密，只得到"同名文件已存在" | 明确区分"之前加密过 → 直接恢复原文件"和"另一个同名文件 → 先改名" |
 
-验证：编译 0 错误；`VaultTests` 270/0；`UiSmoke` 20/0；发布包已重建（SHA256 `E8DB33CB…99867`）。U-1 另外用离屏渲染出 PNG 目视确认过布局，再固化成断言。
+验证：编译 0 错误；`VaultTests` 271/0；`UiSmoke` 23/0；发布包已重建（哈希以 `dist\FolderVault.exe.sha256` 为准）。U-1 另外用离屏渲染出 PNG 目视确认过布局，再固化成断言。

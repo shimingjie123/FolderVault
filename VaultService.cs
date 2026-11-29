@@ -966,7 +966,10 @@ internal sealed partial class VaultService
                     throw new InvalidOperationException("不能对 .fvlock 文件再次加密。");
                 container = full + ".fvlock";
                 if (File.Exists(container) || Directory.Exists(container))
-                    throw new IOException("同名的密码保护文件已存在：" + container);
+                    throw new InvalidOperationException(
+                        "同目录下已经有 " + Path.GetFileName(container) + "。\n" +
+                        "如果这个文件之前加密过：右键那个 .fvlock →「恢复原文件」即可取回，不需要重复加密；\n" +
+                        "如果是另一个同名文件：请先改名或移走它再试。");
             }
             else
             {
@@ -2240,6 +2243,11 @@ internal sealed partial class VaultService
                 StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("不能隐藏用户主目录本身。");
 
+        if (IsUserLibraryRoot(full))
+            throw new InvalidOperationException(
+                "这是 Windows 的用户库目录（" + Path.GetFileName(full) + "）。整个藏起来会让桌面或资源管理器" +
+                "突然空掉，其他程序也可能找不到默认保存位置。请改为隐藏其中的具体文件或子文件夹。");
+
         foreach (var tree in BlockedTrees)
         {
             if (string.IsNullOrEmpty(tree)) continue;
@@ -2272,6 +2280,41 @@ internal sealed partial class VaultService
             throw new InvalidOperationException("这是密码保护文件，请直接打开或恢复，不要再次隐藏/加密。");
 
         return full;
+    }
+
+    /// <summary>
+    /// 桌面、文档、下载、图片、音乐、视频、收藏夹、OneDrive 这些"用户库"的根目录不参与隐藏：
+    /// 一次误操作就会让整个桌面/资源管理器空掉，且很多程序依赖这些默认路径。
+    /// </summary>
+    private static bool IsUserLibraryRoot(string full)
+    {
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrEmpty(profile)) return false;
+
+        foreach (var folder in new[]
+                 {
+                     Environment.SpecialFolder.Desktop,
+                     Environment.SpecialFolder.MyDocuments,
+                     Environment.SpecialFolder.MyPictures,
+                     Environment.SpecialFolder.MyMusic,
+                     Environment.SpecialFolder.MyVideos,
+                     Environment.SpecialFolder.Favorites
+                 })
+        {
+            string path;
+            try { path = Environment.GetFolderPath(folder); }
+            catch (Exception) { continue; }
+            if (string.IsNullOrEmpty(path)) continue;
+            if (string.Equals(full, path.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return true;
+        }
+
+        foreach (string name in new[] { "Downloads", "OneDrive" })
+        {
+            string path = Path.Combine(profile, name).TrimEnd('\\');
+            if (string.Equals(full, path, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+
+        return false;
     }
 
     private byte[] EncryptPathToContainer(string srcPath, string containerPath, ContainerMeta meta, bool isDir,
@@ -2332,7 +2375,8 @@ internal sealed partial class VaultService
 
             FileAttributes attrs = File.GetAttributes(full);
             if ((attrs & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidOperationException("目录内含符号链接/联接点，无法安全打包：" + full);
+                throw new InvalidOperationException("目录内含符号链接/联接点，无法安全打包：" + full +
+                                                    PathSafety.ReparseAdvice);
             if ((attrs & FileAttributes.Encrypted) != 0)
                 throw new NotSupportedException("不支持 EFS 加密项目，请先解密：" + full);
 
@@ -2455,7 +2499,8 @@ internal sealed partial class VaultService
 
         FileAttributes rootAttrs = File.GetAttributes(root);
         if ((rootAttrs & FileAttributes.ReparsePoint) != 0)
-            throw new InvalidOperationException("不支持符号链接或目录联接，请先处理成真实文件/目录。");
+            throw new InvalidOperationException("不支持符号链接或目录联接，请先处理成真实文件/目录。" +
+                                                PathSafety.ReparseAdvice);
         if ((rootAttrs & FileAttributes.Encrypted) != 0)
             throw new NotSupportedException("不支持 EFS 加密项目，请先解密后再隐藏。");
 
@@ -2490,7 +2535,8 @@ internal sealed partial class VaultService
 
             FileAttributes attrs = File.GetAttributes(full);
             if ((attrs & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidOperationException("目录内含符号链接/联接点，无法安全打包：" + full);
+                throw new InvalidOperationException("目录内含符号链接/联接点，无法安全打包：" + full +
+                                                    PathSafety.ReparseAdvice);
             if ((attrs & FileAttributes.Encrypted) != 0)
                 throw new NotSupportedException("不支持 EFS 加密项目，请先解密：" + full);
 

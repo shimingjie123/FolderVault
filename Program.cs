@@ -535,8 +535,40 @@ internal static class Program
         }
         catch (Exception) { }
 
+        WarnIfPortable();
         Application.Run(new MainForm(svc));
         return 0;
+    }
+
+    /// <summary>
+    /// 从 U 盘/网络位置运行时提醒：程序可以带走，但数据目录和 .fv 容器留在本机，换机后打不开。
+    /// 这是"以为 U 盘就是整个保险箱"的常见误解。
+    /// </summary>
+    private static void WarnIfPortable()
+    {
+        try
+        {
+            string exe = Environment.ProcessPath ?? Application.ExecutablePath;
+            string? root = Path.GetPathRoot(exe);
+            if (string.IsNullOrEmpty(root)) return;
+
+            var drive = new DriveInfo(root);
+            if (drive.DriveType is not (DriveType.Removable or DriveType.Network)) return;
+
+            string where = drive.DriveType == DriveType.Removable ? "可移动盘" : "网络位置";
+            MessageBox.Show(
+                $"检测到程序正从{where}运行。\n\n" +
+                "保险箱数据不在程序旁边：配置与索引保存在本机 %LOCALAPPDATA%\\FolderVault，" +
+                "加密容器保存在各固定磁盘的 .fvaulthide 目录。\n\n" +
+                "换一台电脑后，同一个 U 盘上的程序无法解密原来的数据，" +
+                "除非你同时带走了 config.json 和对应的 .fv 容器。\n\n" +
+                "建议：把 FolderVault 复制到本机固定磁盘运行，U 盘只用来携带 .fvlock 和配置备份。",
+                "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception)
+        {
+            // 判断失败不影响启动
+        }
     }
 
     /// <summary>确保已初始化并解锁；用户取消返回 null。</summary>
@@ -603,11 +635,17 @@ internal static class Program
                 Thread.Sleep(300 + (attempt - 1) * 500);
                 if (attempt >= 3)
                 {
-                    MessageBox.Show("密码错误次数过多，已退出。", "FolderVault",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show("密码错误次数过多，已退出。\n\n" +
+                                    "如果确实记不清了，重新启动后可以点「使用密保问题找回」（前提是设置过密保）。",
+                        "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return null;
                 }
-                error = "密码不正确，请重试。";
+
+                int left = 3 - attempt;
+                error = "密码不正确。";
+                if (pwd.Length > 0 && (char.IsWhiteSpace(pwd[0]) || char.IsWhiteSpace(pwd[^1])))
+                    error += "\n注意：输入的开头/结尾带空格或换行，复制时很容易多带。";
+                error += $"\n还可以再试 {left} 次，用完程序会退出。";
             }
             return null;
         }

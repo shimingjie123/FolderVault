@@ -470,6 +470,7 @@ internal sealed class MainForm : Form
     {
         var item = Selected();
         if (item == null) { Info("请先选中一项。"); return; }
+        if (!EnsureIndexReady()) return;
         if (!EnsureContainerPresent(item, "恢复")) return;
 
         if (MessageBox.Show(item.Protected
@@ -492,9 +493,20 @@ internal sealed class MainForm : Form
             }
 
             RefreshList();
-            _statusLabel.Text = "已恢复：" + item.Name;
-            if (result != null && result.Warnings.Count > 0)
+            bool renamed = result != null &&
+                           !string.Equals(result.Path, item.OriginalPath, StringComparison.OrdinalIgnoreCase);
+            _statusLabel.Text = renamed ? "已恢复（原位置占用，已改名）" : "已恢复：" + item.Name;
+
+            if (renamed)
+            {
+                // 自动改名是防覆盖的正确答案，但用户容易以为"恢复失败了"或"覆盖了原文件"
+                Info("已恢复，但原位置已有同名项目，所以放到了：\n" + result!.Path +
+                     "\n\n原同名项目没有被覆盖。确认内容无误后，可以自行改名或移动。");
+            }
+            else if (result != null && result.Warnings.Count > 0)
+            {
                 Info("已恢复，但有以下需要注意的事项：\n\n" + string.Join("\n", result.Warnings.Distinct()));
+            }
         }
         catch (Exception ex)
         {
@@ -510,11 +522,14 @@ internal sealed class MainForm : Form
     {
         var item = Selected();
         if (item == null) { Info("请先选中一项。"); return; }
+        if (!EnsureIndexReady()) return;
         if (!EnsureContainerPresent(item, "删除")) return;
 
         if (MessageBox.Show(item.Protected
-                    ? $"确定彻底删除「{item.Name}」的密码保护文件？\n\n.fvlock 将进入回收站，数据不会恢复到原位置。"
-                    : $"确定彻底删除「{item.Name}」？\n\n它将进入回收站，不会回到原位置。",
+                    ? $"确定彻底删除「{item.Name}」的密码保护文件？\n\n.fvlock 将进入回收站，数据不会恢复到原位置。" +
+                      "\n误删可在回收站把它还原，再用「从容器重建索引」找回。"
+                    : $"确定彻底删除「{item.Name}」？\n\n它将进入回收站，不会回到原位置。" +
+                      "\n误删可在回收站把 .fv 还原，再用「从容器重建索引」找回。",
                 "彻底删除", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
             return;
 
@@ -529,6 +544,30 @@ internal sealed class MainForm : Form
         {
             Error(ErrorGuide.Explain(ex, "删除"));
         }
+    }
+
+    /// <summary>
+    /// 索引不可用时，恢复/删除/改密一定会失败。先讲清原因并给出重建入口，
+    /// 而不是让用户反复点、反复吃同一个错误。
+    /// </summary>
+    private bool EnsureIndexReady()
+    {
+        string? why = _svc.IndexMissing
+            ? "索引文件缺失（可能被删除，或所在磁盘当前不可用）。"
+            : _svc.IndexDamaged
+                ? "索引文件已损坏，且没有可用备份。"
+                : _svc.IndexUnreadable
+                    ? "索引文件当前无法读取（权限不足或被其他程序占用）。"
+                    : null;
+        if (why == null) return true;
+
+        var choice = MessageBox.Show(
+            why + "\n\n在索引恢复前，恢复/删除/移除记录/改密都会失败；容器本身仍然安全。\n\n" +
+            "要现在用「工具 → 从容器重建索引」恢复列表吗？",
+            "索引不可用", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button1);
+        if (choice == DialogResult.Yes) RebuildIndex();
+        return false;
     }
 
     /// <summary>
@@ -567,6 +606,7 @@ internal sealed class MainForm : Form
     {
         var item = Selected();
         if (item == null) { Info("请先选中一项。"); return; }
+        if (!EnsureIndexReady()) return;
 
         if (File.Exists(item.ContainerPath))
         {
@@ -616,6 +656,7 @@ internal sealed class MainForm : Form
 
     private void ChangePassword()
     {
+        if (!EnsureIndexReady()) return;
         string? np = PasswordForm.AskSetPassword();
         if (np == null) return;
 

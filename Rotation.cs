@@ -210,6 +210,11 @@ internal sealed partial class VaultService
 
         var baseCfg = Store.LoadConfig(out _) ?? throw new InvalidOperationException("配置文件已丢失，无法改密。");
 
+        // 新旧密码相同：轮换只会白白重加密全部容器，还会让用户误以为"改过了"
+        if (IsCurrentPassword(newPassword, baseCfg))
+            throw new InvalidOperationException(
+                "新主密码与当前主密码相同，没有必要重新加密全部容器。请换一个不同的密码。");
+
         // 密保问题恢复秘密：改密后要用新数据密钥重新包裹它，旧答案才能继续找回
         byte[]? qaSecret = null;
         if (HasSecurityQuestions(baseCfg))
@@ -327,6 +332,31 @@ internal sealed partial class VaultService
             CryptographicOperations.ZeroMemory(newMac);
             CryptographicOperations.ZeroMemory(newDataKey);
             if (qaSecret != null) CryptographicOperations.ZeroMemory(qaSecret);
+        }
+    }
+
+    /// <summary>候选密码能否解开当前配置的包裹密钥（即它是不是当前密码）。</summary>
+    private static bool IsCurrentPassword(string candidate, VaultConfig cfg)
+    {
+        byte[] enc = Array.Empty<byte>();
+        byte[] mac = Array.Empty<byte>();
+        try
+        {
+            byte[] salt = Convert.FromBase64String(cfg.Salt);
+            int iterations = cfg.Version >= 4 ? cfg.KdfIterations : Crypto.LegacyIterations;
+            (enc, mac) = Crypto.DeriveKeys(candidate, salt, iterations);
+            byte[] key = Crypto.DecryptBytes(Convert.FromBase64String(cfg.WrappedKey), enc, mac);
+            return key.Length == 64;
+        }
+        catch (Exception)
+        {
+            // 解不开就是不同的密码（或配置异常，交给后面的流程报错）
+            return false;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(enc);
+            CryptographicOperations.ZeroMemory(mac);
         }
     }
 

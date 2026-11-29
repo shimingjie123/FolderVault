@@ -222,6 +222,11 @@ internal static class TestProgram
         byte[] oldCfgBytes = File.ReadAllBytes(AppPaths.ConfigFile);
         var oldCfg = JsonSerializer.Deserialize<VaultConfig>(oldCfgBytes)!;
 
+        bool samePasswordRejected = false;
+        try { svc.ChangePassword(oldPassword); }
+        catch (InvalidOperationException) { samePasswordRejected = true; }
+        Check("改密拒绝与当前相同的密码", samePasswordRejected);
+
         var rotateWarnings = svc.ChangePassword(newPassword);
         Check("改密完成且无告警 [" + string.Join(";", rotateWarnings) + "]", rotateWarnings.Count == 0);
         Check("轮换清单已删除", !File.Exists(Path.Combine(AppPaths.Root, "rotate.json")));
