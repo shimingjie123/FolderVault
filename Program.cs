@@ -147,10 +147,24 @@ internal static class Program
         var targets = CleanTargets(paths);
         if (targets.Length == 0)
         {
-            MessageBox.Show("没有收到要加密保护的项目。请从资源管理器右键文件或文件夹后再试。",
+            MessageBox.Show("没有收到要加密的项目。请从资源管理器右键文件或文件夹后再试。",
                 "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 2;
         }
+
+        // 文件夹加密后不再是文件夹（变成一个 .fvlock 文件），第一次用很容易意外，先说清楚
+        var folders = targets.Where(Directory.Exists)
+            .Select(p => Path.GetFileName(p.TrimEnd('\\')))
+            .ToArray();
+        if (folders.Length > 0 &&
+            MessageBox.Show(
+                "下面这些是文件夹：\n\n" + string.Join("\n", folders.Take(8)) +
+                (folders.Length > 8 ? $"\n…共 {folders.Length} 个" : "") +
+                "\n\n加密后它们会变成同名的 .fvlock 文件（不再是文件夹）。\n" +
+                "以后双击 .fvlock 输入主密码即可查看；右键它选「取消加密（恢复原文件）」可以还原，同样需要主密码。\n\n继续吗？",
+                "加密文件夹", MessageBoxButtons.OKCancel, MessageBoxIcon.Information,
+                MessageBoxDefaultButton.Button1) != DialogResult.OK)
+            return 0;
 
         var svc = EnsureUnlocked();
         if (svc == null) return 3;
@@ -162,7 +176,7 @@ internal static class Program
         var warningList = new List<string>();
 
         bool completed = BusyForm.RunCancellable(null,
-            targets.Length > 1 ? $"正在加密保护 {targets.Length} 个项目…" : "正在加密保护…",
+            targets.Length > 1 ? $"正在加密 {targets.Length} 个项目…" : "正在加密…",
             (ct, progress) =>
             {
                 int done = 0;
@@ -188,8 +202,9 @@ internal static class Program
 
         if (failList.Count == 0)
         {
-            string msg = $"已加密保护 {okList.Count} 项：\n\n" + string.Join("\n", okList.Take(12)) +
-                         "\n\n原文件已替换为同目录下的 .fvlock 文件。以后双击它并输入主密码即可查看。" +
+            string msg = $"已加密 {okList.Count} 项：\n\n" + string.Join("\n", okList.Take(12)) +
+                         "\n\n原文件/文件夹已替换为同目录下的 .fvlock。双击它并输入主密码即可查看；" +
+                         "右键 .fvlock 选「取消加密（恢复原文件）」可以还原，同样需要主密码。" +
                          "\n也可以在 FolderVault 主界面中打开、恢复或彻底删除。";
             if (warningList.Count > 0)
                 msg += "\n\n注意：\n" + string.Join("\n", warningList.Distinct().Take(5));

@@ -12,10 +12,14 @@ internal static class ShellMenu
     private const string LockedRestoreKey = @"Software\Classes\SystemFileAssociations\" +
                                              LockedExtension + @"\shell\FolderVault.RestoreLocked";
 
+    private const string ProtectLabel = "加密文件/文件夹（需要主密码）";
+    private const string RestoreLabel = "取消加密（恢复原文件）";
+    private const string OpenLabel = "打开/查看（需要主密码）";
+
     private static readonly (string Verb, string Label, string Arg)[] Verbs =
     {
         ("FolderVault.Hide", "隐藏到保险箱（FolderVault）", "--hide"),
-        ("FolderVault.Protect", "加密保护（需要主密码）", "--protect"),
+        ("FolderVault.Protect", ProtectLabel, "--protect"),
         ("FolderVault.Lock", "锁定防误删（FolderVault）", "--lock"),
         ("FolderVault.Unlock", "解除防误删锁定（FolderVault）", "--unlock"),
     };
@@ -69,14 +73,14 @@ internal static class ShellMenu
             defIcon?.SetValue(null, icon);
         using (var open = Registry.CurrentUser.CreateSubKey(LockedProgKey + @"\shell\open", true))
         {
-            open?.SetValue(null, "打开（需要主密码）");
+            open?.SetValue(null, OpenLabel);
             open?.SetValue("Icon", icon);
             using var cmd = open?.CreateSubKey("command", true);
             cmd?.SetValue(null, "\"" + fullExe + "\" --open-locked \"%1\"");
         }
         using (var restore = Registry.CurrentUser.CreateSubKey(LockedProgKey + @"\shell\FolderVault.Restore", true))
         {
-            restore?.SetValue(null, "恢复原文件（FolderVault）");
+            restore?.SetValue(null, RestoreLabel);
             restore?.SetValue("Icon", icon);
             using var cmd = restore?.CreateSubKey("command", true);
             cmd?.SetValue(null, "\"" + fullExe + "\" --restore-locked \"%1\"");
@@ -85,7 +89,7 @@ internal static class ShellMenu
         // 即使 .fvlock 关联被其他程序改掉，也保留恢复入口
         using (var restore = Registry.CurrentUser.CreateSubKey(LockedRestoreKey, true))
         {
-            restore?.SetValue(null, "恢复原文件（FolderVault）");
+            restore?.SetValue(null, RestoreLabel);
             restore?.SetValue("Icon", icon);
             restore?.SetValue("MultiSelectModel", "Player");
             using var cmd = restore?.CreateSubKey("command", true);
@@ -174,7 +178,17 @@ internal static class ShellMenu
 
         // 所有 FolderVault 注册项都不存在：用户主动注销过，不强行恢复
         if (existing == 0 && ext == null) return false;
-        return existing < RequiredCommandKeys().Length || !extOk;
+        if (existing < RequiredCommandKeys().Length || !extOk) return true;
+
+        // 命令没变但菜单文案升级（例如「加密保护」→「加密文件/文件夹」）时也要重写一遍
+        return !LabelIs(@"Software\Classes\*\shell\FolderVault.Protect", ProtectLabel) ||
+               !LabelIs(LockedProgKey + @"\shell\FolderVault.Restore", RestoreLabel);
+    }
+
+    private static bool LabelIs(string key, string expected)
+    {
+        using var k = Registry.CurrentUser.OpenSubKey(key);
+        return string.Equals(k?.GetValue(null) as string, expected, StringComparison.Ordinal);
     }
 
     private static string[] RequiredCommandKeys() => new[]

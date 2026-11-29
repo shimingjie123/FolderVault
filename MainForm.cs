@@ -210,7 +210,7 @@ internal sealed class MainForm : Form
 
         var act = new ToolStripMenuItem("操作(&A)");
         act.DropDownItems.Add("打开(&O)", null, (_, _) => OpenSelected());
-        act.DropDownItems.Add("恢复原位(&R)", null, (_, _) => RestoreSelected());
+        act.DropDownItems.Add("取消加密 / 恢复原位(&R)", null, (_, _) => RestoreSelected());
         act.DropDownItems.Add("彻底删除(&D)", null, (_, _) => DeleteSelected());
         act.DropDownItems.Add("移除失效记录(&M)", null, (_, _) => PurgeMissingRecord());
         act.DropDownItems.Add(new ToolStripSeparator());
@@ -474,9 +474,10 @@ internal sealed class MainForm : Form
         if (!EnsureContainerPresent(item, "恢复")) return;
 
         if (MessageBox.Show(item.Protected
-                    ? $"把「{item.Name}」解密恢复为原文件，并删除 .fvlock？\n\n{item.OriginalPath}"
+                    ? $"取消加密「{item.Name}」？\n\n会还原为原文件，并删除 .fvlock：\n{item.OriginalPath}"
                     : $"把「{item.Name}」放回原位？\n\n{item.OriginalPath}",
-                "恢复原位", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+                item.Protected ? "取消加密" : "恢复原位",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
             return;
 
         Cursor = Cursors.WaitCursor;
@@ -753,10 +754,10 @@ internal sealed class MainForm : Form
             ShellMenu.Register(ExePath);
             Info("右键菜单已注册，共 4 项：\n\n" +
                  "· 隐藏到保险箱（FolderVault）\n" +
-                 "· 加密保护（需要主密码）\n" +
+                 "· 加密文件/文件夹（需要主密码）\n" +
                  "· 锁定防误删（FolderVault）\n" +
                  "· 解除防误删锁定（FolderVault）\n\n" +
-                 ".fvlock 文件双击即可输入主密码打开；右键还提供「恢复原文件」。\n\n" +
+                 ".fvlock 双击即可输入主密码查看；右键它选「取消加密（恢复原文件）」可以还原。\n\n" +
                  "Windows 11 的右键菜单收在「显示更多选项」里，或按 Shift+F10 直接呼出经典菜单。");
         }
         catch (Exception ex)
@@ -863,9 +864,9 @@ internal sealed class MainForm : Form
             "6) 找回：忘记主密码时，可在解锁框点「使用密保问题找回」；前提是之前设置过密保问题。" +
             "密保问题是父亲、母亲、自己的名字，答案支持中文。未设置时，可点击主界面底部状态栏的「未设置密保问题，点击设置」" +
             "或使用「工具 → 设置/更新密保问题」。密保答案可能被离线猜测，安全性低于主密码。\n\n" +
-            "7) 加密保护（不隐藏）：右键文件/文件夹 →「加密保护（需要主密码）」。原位置会变成同名的 .fvlock 文件，" +
-            "双击后输入主密码即可临时打开；恢复时右键 .fvlock →「恢复原文件」，或在本窗口恢复。" +
-            "「恢复原文件」就是取消加密：会写回原始路径并删除 .fvlock（同名已存在时自动改名，不覆盖）。\n\n" +
+            "7) 加密文件/文件夹（不隐藏）：右键 →「加密文件/文件夹（需要主密码）」。原位置会变成同名的 .fvlock 文件，" +
+            "文件夹也一样（加密后不再是文件夹）。双击 .fvlock 输入主密码即可查看；" +
+            "右键它 →「取消加密（恢复原文件）」可还原，同样需要主密码。同名已存在时自动改名，不覆盖。\n\n" +
             "8) 防误删锁定：右键文件/文件夹 →「锁定防误删（FolderVault）」。锁定期间内容为只读且不会被删除；" +
             "需要修改时右键 →「解除防误删锁定（FolderVault）」。仅支持 NTFS 磁盘，文件夹内会出现一个隐藏锁标记。\n\n" +
             "注意：保险箱内数据是加密的；既忘记主密码又未设置密保问题时无法恢复。重要文件请额外备份。\n" +
