@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FolderVaultBench</AssemblyName>
+    <RootNamespace>FolderVault.Bench</RootNamespace>
+    <DefineConstants>$(DefineConstants);FOLDERVAULT_TESTHOOK</DefineConstants>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Crypto.cs" />
+    <Compile Include="..\ErrorGuide.cs" />
+    <Compile Include="..\Store.cs" />
+    <Compile Include="..\Journal.cs" />
+    <Compile Include="..\Container.cs" />
+    <Compile Include="..\Audit.cs" />
+    <Compile Include="..\SecurityUtil.cs" />
+    <Compile Include="..\SecurityQuestions.cs" />
+    <Compile Include="..\RecoveryKey.cs" />
+    <Compile Include="..\VaultService.*.cs" />
+    <Compile Include="..\IVaultService.cs" />
+    <Compile Include="..\FileLock.cs" />
+    <Compile Include="..\ShellNative.cs" />
+    <Compile Include="..\Shortcuts.cs" />
+    <Compile Include="..\PasswordPolicy.cs" />
+    <Compile Include="..\Progress.cs" />
+    <Compile Include="..\ItemQuery.cs" />
+    <Compile Include="..\LockLedger.cs" />
+    <Compile Include="..\LockService.cs" />
+    <Compile Include="..\Uninstall.cs" />
+    <Compile Include="..\ShellMenu.cs" />
+    <Compile Include="..\HealthCheck.cs" />
+    <Compile Include="..\EnvironmentCheck.cs" />
+    <Compile Include="..\BatchOps.cs" />
+    <Compile Include="..\PipeStream.cs" />
+    <Compile Include="..\Rotation.cs" />
+    <Compile Include="..\VaultService.cs" />
+    <Compile Include="..\ConfigImport.cs" />
+    <Compile Include="Bench.cs" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,571 @@
+using System.Text.Json;
+
+namespace FolderVault;
+
+internal sealed partial class VaultService
+{
+    // 职责：.fvlock 台账、失效登记清理与撤销、日志隔离、登记扫描、备注
+    // ---------- .fvlock 台账 ----------
+
+    private static void EnsureLedger(VaultConfig cfg) =>
+        cfg.ProtectedContainers ??= new List<ProtectedEntry>();
+
+    private static void ConfigLedgerAdd(VaultConfig cfg, string id, string path)
+    {
+        EnsureLedger(cfg);
+        if (cfg.ProtectedContainers.Any(x =>
+                string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase)))
+            return;
+        cfg.ProtectedContainers.Add(new ProtectedEntry { Id = id, Path = path });
+    }
+
+    private static bool HasOfflineKnownVolumes(VaultConfig? cfg, out List<string> offline)
+    {
+        offline = new List<string>();
+        if (cfg?.KnownVolumes == null) return false;
+        foreach (var root in cfg.KnownVolumes)
+        {
+            if (string.IsNullOrEmpty(root)) continue;
+            bool ready;
+            try { ready = new DriveInfo(root).IsReady; }
+            catch (Exception) { ready = false; }
+            if (!ready) offline.Add(root);
+        }
+        return offline.Count > 0;
+    }
+
+    /// <summary>登记一个原位密码保护容器；配置写失败会让调用方回滚，避免“隐藏成功但改密漏掉”。</summary>
+    private void RegisterProtectedContainer(string id, string path)
+    {
+        var cfg = LoadConfigWithLedger();
+        ConfigLedgerAdd(cfg, id, path);
+        SaveConfigSealed(cfg);
+    }
+
+    /// <summary>
+    /// 移除台账条目；path 为空时按 Id 移除所有副本，否则只移除完全匹配的那一份。
+    /// 配置不可读时由调用方转换为警告，不能因此丢掉已经恢复的数据。
+    /// </summary>
+    private void UnregisterProtectedContainer(string id, string? path = null)
+    {
+        VaultConfig cfg;
+        try { cfg = LoadConfigWithLedger(); }
+        catch (Exception) { return; }
+        EnsureLedger(cfg);
+        int removed = cfg.ProtectedContainers.RemoveAll(x =>
+            string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase) &&
+            (path == null || string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase)));
+        if (removed > 0) SaveConfigSealed(cfg);
+    }
+
+    /// <summary>移除某个 Id 的全部台账条目（恢复/删除后清理，也可用于人工纠正）。返回移除条数。</summary>
+    public int RemoveLedgerEntries(string id)
+    {
+        int removed = 0;
+        Store.WithGlobalLock(() =>
+        {
+            var cfg = LoadConfigWithLedger();
+            EnsureLedger(cfg);
+            removed = cfg.ProtectedContainers.RemoveAll(x =>
+                string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (removed > 0) SaveConfigSealed(cfg);
+        });
+        return removed;
+    }
+
+    private void TryUnregisterProtected(string id, string? path = null)
+    {
+        try { UnregisterProtectedContainer(id, path); }
+        catch (Exception ex)
+        {
+            Audit.Log("protected", "unregister-fail|" + ex.GetType().Name);
+        }
+    }
+
+    private static bool LedgerContains(VaultConfig cfg, string id, string path)
+    {
+        EnsureLedger(cfg);
+        return cfg.ProtectedContainers.Any(x =>
+            string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>把索引中已有的 .fvlock 记录补进台账，兼容升级前的配置。</summary>
+    private static bool SyncLedgerFromItems(VaultConfig cfg, IEnumerable<VaultItem> items)
+    {
+        EnsureLedger(cfg);
+        bool changed = false;
+        foreach (var it in items)
+        {
+            if (!it.Protected || string.IsNullOrEmpty(it.ContainerPath)) continue;
+            if (!it.ContainerPath.EndsWith(".fvlock", StringComparison.OrdinalIgnoreCase)) continue;
+            if (LedgerContains(cfg, it.Id, it.ContainerPath)) continue;
+            ConfigLedgerAdd(cfg, it.Id, it.ContainerPath);
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// <summary>改密前的人类可读阻断项：缺容器、离线卷、离线 .fvlock。</summary>
+    public List<string> GetPasswordChangeBlockers()
+    {
+        var list = new List<string>();
+        VaultConfig cfg;
+        try { cfg = LoadConfigWithLedger(); }
+        catch (Exception) { return new List<string> { "配置文件不可读，无法确认保险箱状态。" }; }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in cfg.KnownVolumes ?? new List<string>())
+        {
+            if (string.IsNullOrEmpty(root)) continue;
+            if (!IsVolumeReady(root) && seen.Add("vol:" + root))
+                list.Add("曾用过保险箱的磁盘当前不可用：" + root);
+        }
+
+        foreach (var it in Items)
+        {
+            if (File.Exists(it.ContainerPath)) continue;
+            string key = "path:" + it.ContainerPath;
+            if (!seen.Add(key)) continue;
+            string where = IsVolumeReady(it.ContainerPath) ? "文件缺失" : "所在磁盘不可用";
+            list.Add((it.Protected ? "密码保护容器" : "隐藏容器") + where + "：" +
+                     it.Name + " → " + it.ContainerPath);
+        }
+
+        foreach (var e in cfg.ProtectedContainers ?? new List<ProtectedEntry>())
+        {
+            if (File.Exists(e.Path)) continue;
+            string key = "path:" + e.Path;
+            if (!seen.Add(key)) continue;
+            string where = IsVolumeReady(e.Path) ? "文件缺失" : "所在磁盘不可用";
+            list.Add("密码保护登记" + where + "：" + e.Path);
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// 用户明确表示“这些磁盘/文件已经永久丢失”时，移除对应索引记录、.fvlock 台账和离线卷登记。
+    /// 调用方必须先做醒目确认；之后即使磁盘找回，旧容器也不会被轮换。
+    ///
+    /// Q-06：includeOffline=false 时只移除“磁盘在线、文件确实缺失”的登记，暂时离线的磁盘一律保留
+    /// （以前会把拔掉的移动硬盘记录直接删掉且不可撤销）。被移除的登记写入加密的撤销清单。
+    /// </summary>
+    public void DiscardUnavailable(bool includeOffline, out int records, out int protectedEntries, out int volumes)
+    {
+        int r = 0, p = 0, v = 0;
+        Store.WithGlobalLock(() =>
+        {
+            EnsureCurrentConfig();
+            var cfg = LoadConfigWithLedger();
+
+            if (Items.Any(x => !File.Exists(x.ContainerPath)))
+                EnsureIndexUsable();
+
+            var undo = new List<DiscardedRecord>();
+
+            foreach (var it in Items.ToList())
+            {
+                if (File.Exists(it.ContainerPath)) continue;
+                // Q-06：磁盘只是暂时离线时保留记录，接回后一切照常
+                if (!includeOffline && !IsVolumeReady(it.ContainerPath)) continue;
+                undo.Add(new DiscardedRecord { Item = it, At = DateTime.Now });
+                RemoveItem(it);
+                r++;
+            }
+            if (r > 0) Persist();
+
+            EnsureLedger(cfg);
+            var ledger = cfg.ProtectedContainers ?? new List<ProtectedEntry>();
+            cfg.ProtectedContainers = ledger;
+            foreach (var e in ledger.ToList())
+            {
+                if (File.Exists(e.Path)) continue;
+                if (!includeOffline && !IsVolumeReady(e.Path)) continue;
+                undo.Add(new DiscardedRecord
+                {
+                    Ledger = new ProtectedEntry { Id = e.Id, Path = e.Path },
+                    At = DateTime.Now
+                });
+                ledger.Remove(e);
+                p++;
+            }
+
+            if (cfg.KnownVolumes != null)
+            {
+                foreach (var root in cfg.KnownVolumes.ToList())
+                {
+                    if (string.IsNullOrEmpty(root) || IsVolumeReady(root)) continue;
+                    if (!includeOffline) continue;
+                    undo.Add(new DiscardedRecord { Volume = root, At = DateTime.Now });
+                    cfg.KnownVolumes.Remove(root);
+                    v++;
+                }
+            }
+
+            if (p > 0 || v > 0) SaveConfigSealed(cfg);
+            if (undo.Count > 0) SaveDiscardUndo(undo);
+            Audit.Log("discard",
+                "records=" + r + "|protected=" + p + "|volumes=" + v + "|offline=" + includeOffline);
+        });
+        records = r;
+        protectedEntries = p;
+        volumes = v;
+    }
+
+    /// <summary>Q-06：预览将被清理的登记（只读）。UI 用它区分“确定缺失”和“只是磁盘没接回”。</summary>
+    public DiscardPlan PreviewDiscard()
+    {
+        var plan = new DiscardPlan();
+        Store.WithGlobalLock(() =>
+        {
+            EnsureCurrentConfig();
+            var cfg = LoadConfigWithLedger();
+            if (cfg == null) return;
+
+            foreach (var it in Items)
+            {
+                if (File.Exists(it.ContainerPath)) continue;
+                string desc = (it.Protected ? "密码保护容器：" : "隐藏容器：") + it.Name + " → " + it.ContainerPath;
+                if (IsVolumeReady(it.ContainerPath)) plan.SafeToRemove.Add(desc);
+                else plan.OfflineBlocked.Add(desc);
+            }
+
+            foreach (var e in cfg.ProtectedContainers ?? new List<ProtectedEntry>())
+            {
+                if (File.Exists(e.Path)) continue;
+                string desc = "密码保护登记：" + e.Path;
+                if (IsVolumeReady(e.Path)) plan.SafeToRemove.Add(desc);
+                else plan.OfflineBlocked.Add(desc);
+            }
+
+            foreach (var root in cfg.KnownVolumes ?? new List<string>())
+            {
+                if (string.IsNullOrEmpty(root)) continue;
+                if (!IsVolumeReady(root)) plan.OfflineVolumes.Add(root);
+            }
+        });
+        return plan;
+    }
+
+    /// <summary>Q-06：撤销上一次清理（把被移除的登记恢复回去；容器已不存在的条目会被跳过）。</summary>
+    public (int Restored, int Skipped) UndoLastDiscard()
+    {
+        int restored = 0, skipped = 0;
+        Store.WithGlobalLock(() =>
+        {
+            EnsureCurrentConfig();
+            var records = LoadDiscardUndo();
+            if (records.Count == 0) return;
+
+            var cfg = LoadConfigWithLedger();
+            bool indexChanged = false;
+
+            foreach (var rec in records)
+            {
+                if (rec.Item != null)
+                {
+                    if (Items.Any(x => string.Equals(x.Id, rec.Item.Id, StringComparison.OrdinalIgnoreCase)) ||
+                        !File.Exists(rec.Item.ContainerPath))
+                    {
+                        skipped++;
+                        continue;
+                    }
+                    AddItem(rec.Item);
+                    indexChanged = true;
+                    restored++;
+                }
+                else if (rec.Ledger != null && cfg != null)
+                {
+                    EnsureLedger(cfg);
+                    if (cfg.ProtectedContainers.Any(x =>
+                            string.Equals(x.Path, rec.Ledger.Path, StringComparison.OrdinalIgnoreCase)) ||
+                        !File.Exists(rec.Ledger.Path))
+                    {
+                        skipped++;
+                        continue;
+                    }
+                    cfg.ProtectedContainers.Add(rec.Ledger);
+                    restored++;
+                }
+                else if (rec.Volume != null && cfg != null)
+                {
+                    cfg.KnownVolumes ??= new List<string>();
+                    if (cfg.KnownVolumes.Any(x => string.Equals(x, rec.Volume, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        skipped++;
+                        continue;
+                    }
+                    cfg.KnownVolumes.Add(rec.Volume);
+                    restored++;
+                }
+            }
+
+            if (indexChanged) Persist();
+            if (cfg != null) SaveConfigSealed(cfg);
+            DeleteDiscardUndo();
+            Audit.Log("discard-undo", "restored=" + restored + "|skipped=" + skipped);
+        });
+        return (restored, skipped);
+    }
+
+    private void SaveDiscardUndo(List<DiscardedRecord> records)
+    {
+        try
+        {
+            byte[] plain = JsonSerializer.SerializeToUtf8Bytes(records);
+            Store.WriteAtomic(AppPaths.DiscardUndoFile, Crypto.EncryptBytes(plain, EncKey, MacKey));
+        }
+        catch (Exception ex)
+        {
+            Audit.Log("discard", "undo-save-fail|" + ex.GetType().Name);
+        }
+    }
+
+    private List<DiscardedRecord> LoadDiscardUndo()
+    {
+        try
+        {
+            if (!File.Exists(AppPaths.DiscardUndoFile)) return new List<DiscardedRecord>();
+            byte[] plain = Crypto.DecryptBytes(
+                Store.ReadAllBytesWithRetry(AppPaths.DiscardUndoFile), EncKey, MacKey);
+            return JsonSerializer.Deserialize<List<DiscardedRecord>>(plain) ?? new List<DiscardedRecord>();
+        }
+        catch (Exception)
+        {
+            return new List<DiscardedRecord>();
+        }
+    }
+
+    private static void DeleteDiscardUndo()
+    {
+        try { if (File.Exists(AppPaths.DiscardUndoFile)) File.Delete(AppPaths.DiscardUndoFile); }
+        catch (Exception) { }
+    }
+
+    /// <summary>
+    /// 把剩余无法自动处理的恢复日志改名为 .quarantined-*，使 HasJournalFiles 不再阻塞改密。
+    /// 文件仍保留在同一目录，供人工核对。另一个活动进程持有的日志会跳过。
+    /// </summary>
+    public void QuarantineRemainingJournals(out int quarantined, out int skippedLive)
+    {
+        int q = 0, live = 0;
+        Store.WithGlobalLock(() =>
+        {
+            EnsureCurrentConfig();
+            RecoverAllCore(); // 先尽力自动收尾；剩余冲突/损坏才隔离
+            q = Journal.QuarantineAll(EncKey, MacKey, out live);
+            q += Journal.QuarantineLegacy();
+            Audit.Log("journal", "quarantined=" + q + "|live=" + live);
+        });
+        quarantined = q;
+        skippedLive = live;
+    }
+
+    /// <summary>扫描用户选择的目录，把可解密的 .fvlock 登记进台账；用于索引丢失或外部复制场景。</summary>
+    public (int Found, int Added, int Corrupt) ScanProtectedContainers(string root,
+        IProgress<string>? progress = null, CancellationToken ct = default)
+    {
+        int found = 0, added = 0, corrupt = 0;
+        var paths = new List<string>();
+        var stack = new Stack<string>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            string dir = stack.Pop();
+            try
+            {
+                foreach (var f in Directory.EnumerateFiles(dir, "*.fvlock"))
+                    paths.Add(f);
+                foreach (var d in Directory.EnumerateDirectories(dir))
+                {
+                    FileAttributes a;
+                    try { a = File.GetAttributes(d); }
+                    catch (Exception) { continue; }
+                    if ((a & FileAttributes.ReparsePoint) == 0) stack.Push(d);
+                }
+            }
+            catch (Exception)
+            {
+                // 无权限目录跳过，继续扫描其余部分
+            }
+        }
+
+        Store.WithGlobalLock(() =>
+        {
+            EnsureCurrentConfig();
+            var cfg = LoadConfigWithLedger();
+            EnsureLedger(cfg);
+            int i = 0;
+            foreach (var path in paths)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (++i % 20 == 0) progress?.Report("已检查 " + i + "/" + paths.Count + " 个 .fvlock…");
+                found++;
+                ContainerReadResult read;
+                try { read = ContainerMeta.ReadBest(path, EncKey, MacKey, ct); }
+                catch (Exception) { corrupt++; continue; }
+
+                var meta = read.Meta;
+                if (meta == null || !Guid.TryParseExact(meta.Id, "N", out _) ||
+                    string.IsNullOrWhiteSpace(meta.Name) ||
+                    string.IsNullOrWhiteSpace(meta.OriginalPath) ||
+                    !Path.IsPathFullyQualified(meta.OriginalPath) || meta.Size < 0)
+                {
+                    corrupt++;
+                    continue;
+                }
+
+                if (LedgerContains(cfg, meta.Id, path)) continue;
+                ConfigLedgerAdd(cfg, meta.Id, path);
+                added++;
+            }
+            if (added > 0) SaveConfigSealed(cfg);
+            Audit.Log("scan-protected", "found=" + found + "|added=" + added + "|corrupt=" + corrupt);
+        });
+
+        return (found, added, corrupt);
+    }
+
+    private static byte[] Concat(byte[] a, byte[] b)
+    {
+        var r = new byte[a.Length + b.Length];
+        Buffer.BlockCopy(a, 0, r, 0, a.Length);
+        Buffer.BlockCopy(b, 0, r, a.Length, b.Length);
+        return r;
+    }
+
+    /// <summary>Q-17：设置/清除备注。备注明文存索引，只用于辨认，不要写密码。</summary>
+    public void SetNote(VaultItem item, string? note)
+    {
+        EnsureCurrentConfig();
+        EnsureIndexUsable();
+        var target = Items.FirstOrDefault(i => string.Equals(i.Id, item.Id, StringComparison.OrdinalIgnoreCase))
+                     ?? throw new InvalidOperationException("这条记录已不在索引里，请刷新后重试。");
+        string trimmed = (note ?? "").Trim();
+        if (trimmed.Length > 200) throw new InvalidOperationException("备注最多 200 个字符。");
+
+        target.Note = trimmed;
+        TouchItem(target);
+        Persist();
+        Audit.Log("item", "note|" + target.Id[..8] + "|" + (trimmed.Length == 0 ? "clear" : "set"));
+    }
+
+    private void AddItem(VaultItem item)
+    {
+        Items.Add(item);
+        _removed.Remove(item.Id);
+        _dirty[item.Id] = item;
+    }
+
+    private void TouchItem(VaultItem item)
+    {
+        _dirty[item.Id] = item;
+    }
+
+    private void RemoveItem(VaultItem item)
+    {
+        Items.Remove(item);
+        _dirty.Remove(item.Id);
+        _removed.Add(item.Id);
+    }
+
+    private void ReplaceItems(List<VaultItem> items)
+    {
+        Items.Clear();
+        Items.AddRange(items);
+        _dirty.Clear();
+        _removed.Clear();
+    }
+
+    /// <summary>
+    /// 读-改-写：在互斥区内重新读取磁盘索引，叠加本进程的变更后再落盘。
+    /// 直接整份覆盖会让并发实例互相覆盖对方的记录（丢记录 = 容器成孤儿）。
+    /// </summary>
+    private void Persist(bool allowCreateMissing = false, bool forceSnapshot = false)
+    {
+        if (IndexUnreadable)
+            throw new InvalidOperationException(
+                "索引文件当前无法读取（权限不足或被占用），已拒绝写入以免覆盖既有记录。");
+        Store.WithIndexLock(() =>
+        {
+            bool filesMissing = !File.Exists(AppPaths.IndexFile) && !File.Exists(AppPaths.IndexBackup);
+            if (filesMissing && !allowCreateMissing && !IndexMissing)
+            {
+                // 会话期间索引被外部删除：此时写盘只会保存本次变更，旧记录会变成孤儿容器
+                IndexMissing = true;
+                throw new InvalidOperationException(
+                    "索引文件在操作期间被删除。请使用「工具 → 从容器重建索引」恢复后再试。");
+            }
+
+            var disk = _forceIndexRewrite ? new List<VaultItem>() : Store.LoadIndex(EncKey, MacKey);
+            var merged = MergeWithDisk(disk);
+            // A-05：解锁/修复需要把主备写成同代际，强制走全量快照；普通操作走增量 WAL
+            if (forceSnapshot) Store.SaveIndexSnapshot(merged, EncKey, MacKey);
+            // Q-22：disk 刚在锁内读过，直接当基线，省掉保存路径里重复的一次解密+解析
+            else Store.SaveIndex(merged, _forceIndexRewrite ? null : disk, EncKey, MacKey);
+
+            Items.Clear();
+            Items.AddRange(merged);
+            _dirty.Clear();
+            _removed.Clear();
+            _forceIndexRewrite = false;
+            IndexMissing = false;
+            IndexDamaged = false;
+        });
+    }
+
+    /// <summary>磁盘索引 + 本次会话变更（先剔已删除，再叠加脏记录），保持隐藏时间顺序。</summary>
+    private List<VaultItem> MergeWithDisk(List<VaultItem> disk)
+    {
+        var byId = new Dictionary<string, VaultItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var it in disk)
+        {
+            if (_removed.Contains(it.Id)) continue;
+            byId[it.Id] = it;
+        }
+        foreach (var kv in _dirty) byId[kv.Key] = kv.Value;
+        return byId.Values.OrderBy(x => x.HiddenAt).ToList();
+    }
+
+    /// <summary>
+    /// 改密/轮换收尾会用新密钥整体重写索引。重写前必须把盘上记录并进来：
+    /// 解锁后其他实例（例如资源管理器拉起的 --hide 进程）可能已新增记录，
+    /// 直接写内存快照会让这些记录消失，容器变成孤儿。
+    /// 调用方必须已持有全局操作锁，且已确认索引可读。
+    /// </summary>
+    private void MergeDiskIndexForRewrite()
+    {
+        if (_forceIndexRewrite) return;
+        var merged = MergeWithDisk(Store.LoadIndex(EncKey, MacKey));
+        Items.Clear();
+        Items.AddRange(merged);
+        _dirty.Clear();
+        _removed.Clear();
+    }
+
+    /// <summary>刷新按钮：在索引锁内重新读盘，能看到其他进程刚提交的记录。</summary>
+    public bool RefreshFromDisk()
+    {
+        EnsureCurrentConfig();
+        EnsureIndexUsable();
+        // UI 线程上同步执行：锁等待上限压到 3 秒，宁可提示"稍后重试"也别假死十几秒
+        Store.WithIndexLock(TimeSpan.FromSeconds(3), () =>
+        {
+            if (!File.Exists(AppPaths.IndexFile) && !File.Exists(AppPaths.IndexBackup))
+            {
+                IndexMissing = true;
+                throw new InvalidOperationException(
+                    "索引文件已被删除。请使用「工具 → 从容器重建索引」恢复列表。");
+            }
+
+            var merged = MergeWithDisk(Store.LoadIndex(EncKey, MacKey));
+            Items.Clear();
+            Items.AddRange(merged);
+        });
+        return true;
+    }
+
+}

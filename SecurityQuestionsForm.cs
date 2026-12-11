@@ -234,7 +234,7 @@ internal sealed class SecurityQuestionsForm : Form
     }
 
     /// <summary>设置/更新密保问题；旧答案会立即失效，数据不受影响。</summary>
-    public static void ShowSetup(IWin32Window? owner, VaultService svc)
+    public static void ShowSetup(IWin32Window? owner, IVaultService svc)
     {
         if (!TrySetup(owner, out int[] ids, out string[] answers))
             return;
@@ -274,7 +274,16 @@ internal sealed class SecurityQuestionsForm : Form
 
             try
             {
-                if (VaultService.TryRecoverWithSecurityAnswers(answers, newPassword, out var svc, out error))
+                bool ok = false;
+                VaultService? svc = null;
+                string recoverError = "";
+                // 答案 PBKDF2 + 配置重写；放后台进度框，避免密码框假死
+                BusyForm.Run(null, "正在验证密保答案并重置密码…",
+                    () => ok = VaultService.TryRecoverWithSecurityAnswers(
+                        answers, newPassword, out svc, out recoverError));
+                error = recoverError;
+
+                if (ok)
                 {
                     Audit.Log("recover-password", "ok");
                     MessageBox.Show("主密码已重置。\n\n" +

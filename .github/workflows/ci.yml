@@ -1,0 +1,66 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: build + tests (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Show SDK
+        shell: pwsh
+        run: dotnet --list-sdks
+
+      # build.ps1 -Test 先构建主程序，再按顺序跑三套测试：
+      #   1) tests/UnitTests（xUnit，纯逻辑，dotnet test）
+      #   2) tests/VaultTests（集成自测：真实磁盘、崩溃恢复、事务）
+      #   3) tests/UiSmoke（WinForms 构造与交互冒烟）
+      # 任何一项失败都会以非零退出码结束，CI 直接标红。
+      - name: Build and run all tests
+        shell: pwsh
+        run: ./build.ps1 -Test -AllowDirty
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          if-no-files-found: ignore
+          path: |
+            tests/bin/**/Release/**/*.log
+            dist/*.log
+
+      # A-07：每次推送都编译一次安装器，避免 installer\FolderVault.iss 与随包文件
+      # （语言文件、使用说明）悄悄腐化——本地只有手动跑 -Installer 才会发现。
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: ./build.ps1 -Publish -Installer -AllowDirty
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: foldervault-installer
+          if-no-files-found: error
+          path: dist/FolderVault-Setup-*.exe

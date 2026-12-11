@@ -8,6 +8,8 @@ internal sealed class FileLockResult
     public bool Ok { get; init; }
     public bool Locked { get; init; }
     public string Message { get; init; } = "";
+    /// <summary>Q-19：加锁前的原始属性，便于台账在解除时优先还原。</summary>
+    public int OriginalAttributes { get; init; }
 }
 
 /// <summary>
@@ -41,13 +43,18 @@ internal static class FileLock
         try
         {
             string full = Normalize(path);
-            if (!Validate(full))
-                return Fail("不支持锁定该位置。");
+            bool isDir = Directory.Exists(full);
+            bool isFile = File.Exists(full);
+            if (!isDir && !isFile) return Fail("找不到该项目：" + full);
+
+            if (!Validate(full, out string reason))
+                return Fail(reason);
             if (full.EndsWith(".fvlock", StringComparison.OrdinalIgnoreCase))
                 return Fail("这是 FolderVault 密码保护文件，请直接使用「恢复原文件」或「打开」，不要锁定。");
-            if (Directory.Exists(full)) return LockDirectory(full);
-            if (File.Exists(full)) return LockFile(full);
-            return Fail("找不到该项目：" + full);
+            if (full.EndsWith(".fv", StringComparison.OrdinalIgnoreCase))
+                return Fail("这是 FolderVault 保险箱容器，锁定会破坏恢复/改密；请在主界面操作。");
+            if (isDir) return LockDirectory(full);
+            return LockFile(full);
         }
         catch (Exception ex)
         {
@@ -70,23 +77,72 @@ internal static class FileLock
         }
     }
 
-    private static bool Validate(string full)
+    private static bool Validate(string full, out string reason)
     {
-        if (full.StartsWith(@"\\", StringComparison.Ordinal)) return false;
+        reason = "不支持锁定该位置。";
+        if (full.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            reason = "不支持网络路径。";
+            return false;
+        }
+
+        // 与隐藏流程共用同一套真实路径校验：展开 8.3、拒绝祖先链上的重解析点。
+        try
+        {
+            PathSafety.EnsureNoReparsePoint(full);
+        }
+        catch (Exception ex)
+        {
+            reason = ex.Message;
+            return false;
+        }
+
+        if (PathSafety.TryGetFinalPath(full, out string realPath))
+        {
+            realPath = realPath.Trim();
+            if (realPath.Length > 3)
+                realPath = realPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (realPath.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                reason = "不支持网络路径。";
+                return false;
+            }
+            if (Path.IsPathFullyQualified(realPath))
+            {
+                try { PathSafety.EnsureNoReparsePoint(realPath); }
+                catch (Exception ex)
+                {
+                    reason = ex.Message;
+                    return false;
+                }
+                full = realPath;
+            }
+        }
 
         string? root = Path.GetPathRoot(full);
         if (string.IsNullOrEmpty(root) || string.Equals(root.TrimEnd('\\'), full, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "不能锁定磁盘根目录。";
             return false;
+        }
 
         try
         {
             var drive = new DriveInfo(root);
-            if (!drive.IsReady ||
-                !string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase))
+            if (!drive.IsReady)
+            {
+                reason = "磁盘当前不可用。";
                 return false;
+            }
+            if (!string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "仅支持 NTFS 磁盘上的防误删锁定。";
+                return false;
+            }
         }
         catch (Exception)
         {
+            reason = "无法识别磁盘或文件系统。";
             return false;
         }
 
@@ -105,17 +161,32 @@ internal static class FileLock
             string t = tree.TrimEnd('\\');
             if (string.Equals(full, t, StringComparison.OrdinalIgnoreCase) ||
                 full.StartsWith(t + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "系统目录不允许锁定：" + tree;
                 return false;
+            }
+        }
+
+        if (PathSafety.IsProtectedRootItem(full))
+        {
+            reason = "卷根上的系统文件/目录不允许锁定。";
+            return false;
         }
 
         string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
-        if (string.Equals(full, user, StringComparison.OrdinalIgnoreCase)) return false;
-
-        if (full.IndexOf(Path.DirectorySeparatorChar + AppPaths.VaultDirName,
-                StringComparison.OrdinalIgnoreCase) >= 0 ||
-            Path.GetFileName(full).Equals(AppPaths.VaultDirName, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(full, user, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "不能锁定用户主目录本身。";
             return false;
+        }
 
+        if (AppPaths.IsVaultDirectoryPath(full))
+        {
+            reason = "不能锁定保险箱自身的数据目录。";
+            return false;
+        }
+
+        reason = "";
         return true;
     }
 
@@ -156,7 +227,8 @@ internal static class FileLock
                 Ok = true,
                 Locked = true,
                 Message = "已锁定，文件在解除前为只读，且不会被误删。\n\n" +
-                          "需要修改或删除时，右键选择「解除防误删锁定（FolderVault）」。"
+                          "需要修改或删除时，右键选择「解除防误删锁定（FolderVault）」。",
+                OriginalAttributes = (int)original
             };
         }
         catch
@@ -420,6 +492,7 @@ internal static class FileLock
     private static string Normalize(string path)
     {
         string full = Path.GetFullPath(path.Trim().Trim('"'));
+        full = PathSafety.ExpandLongPath(full);
         if (full.Length > 3) full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         return full;
     }

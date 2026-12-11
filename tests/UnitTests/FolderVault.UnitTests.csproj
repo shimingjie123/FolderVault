@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FolderVault.UnitTests</AssemblyName>
+    <RootNamespace>FolderVault.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <DefineConstants>$(DefineConstants);FOLDERVAULT_TESTHOOK</DefineConstants>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <!-- 被测源码按文件引入（与 tests/VaultTests.csproj 同一口径）：
+       主工程是 WinExe，测试工程不引用它，避免把 WinForms 依赖带进纯逻辑测试。 -->
+  <ItemGroup>
+    <Compile Include="..\..\Crypto.cs" />
+    <Compile Include="..\..\ErrorGuide.cs" />
+    <Compile Include="..\..\Store.cs" />
+    <Compile Include="..\..\Journal.cs" />
+    <Compile Include="..\..\Container.cs" />
+    <Compile Include="..\..\ContainerV3.cs" />
+    <Compile Include="..\..\Audit.cs" />
+    <Compile Include="..\..\SecurityUtil.cs" />
+    <Compile Include="..\..\SecurityQuestions.cs" />
+    <Compile Include="..\..\RecoveryKey.cs" />
+    <Compile Include="..\..\VaultService.*.cs" />
+    <Compile Include="..\..\VaultService.cs" />
+    <Compile Include="..\..\IVaultService.cs" />
+    <Compile Include="..\..\FileLock.cs" />
+    <Compile Include="..\..\ShellNative.cs" />
+    <Compile Include="..\..\Shortcuts.cs" />
+    <Compile Include="..\..\PasswordPolicy.cs" />
+    <Compile Include="..\..\Progress.cs" />
+    <Compile Include="..\..\ItemQuery.cs" />
+    <Compile Include="..\..\LockLedger.cs" />
+    <Compile Include="..\..\LockService.cs" />
+    <Compile Include="..\..\Uninstall.cs" />
+    <Compile Include="..\..\ShellMenu.cs" />
+    <Compile Include="..\..\HealthCheck.cs" />
+    <Compile Include="..\..\EnvironmentCheck.cs" />
+    <Compile Include="..\..\BatchOps.cs" />
+    <Compile Include="..\..\PipeStream.cs" />
+    <Compile Include="..\..\Rotation.cs" />
+    <Compile Include="..\..\ConfigImport.cs" />
+    <Compile Include="..\..\UpdateCheck.cs" />
+    <Compile Include="*.cs" />
+  </ItemGroup>
+
+</Project>

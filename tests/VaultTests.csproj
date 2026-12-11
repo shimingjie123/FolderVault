@@ -18,13 +18,31 @@
     <Compile Include="..\Store.cs" />
     <Compile Include="..\Journal.cs" />
     <Compile Include="..\Container.cs" />
+    <Compile Include="..\ContainerV3.cs" />
     <Compile Include="..\Audit.cs" />
     <Compile Include="..\SecurityUtil.cs" />
     <Compile Include="..\SecurityQuestions.cs" />
+    <Compile Include="..\RecoveryKey.cs" />
+    <Compile Include="..\VaultService.*.cs" />
+    <Compile Include="..\IVaultService.cs" />
+    <Compile Include="..\UpdateCheck.cs" />
     <Compile Include="..\FileLock.cs" />
     <Compile Include="..\ShellNative.cs" />
+    <Compile Include="..\Shortcuts.cs" />
+    <Compile Include="..\PasswordPolicy.cs" />
+    <Compile Include="..\Progress.cs" />
+    <Compile Include="..\ItemQuery.cs" />
+    <Compile Include="..\LockLedger.cs" />
+    <Compile Include="..\LockService.cs" />
+    <Compile Include="..\Uninstall.cs" />
+    <Compile Include="..\ShellMenu.cs" />
+    <Compile Include="..\HealthCheck.cs" />
+    <Compile Include="..\EnvironmentCheck.cs" />
+    <Compile Include="..\BatchOps.cs" />
+    <Compile Include="..\PipeStream.cs" />
     <Compile Include="..\Rotation.cs" />
     <Compile Include="..\VaultService.cs" />
+    <Compile Include="..\ConfigImport.cs" />
     <Compile Include="Program.cs" />
   </ItemGroup>
 

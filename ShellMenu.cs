@@ -11,17 +11,21 @@ internal static class ShellMenu
     private const string LockedProgKey = @"Software\Classes\" + LockedProgId;
     private const string LockedRestoreKey = @"Software\Classes\SystemFileAssociations\" +
                                              LockedExtension + @"\shell\FolderVault.RestoreLocked";
+    /// <summary>Q-21：目录空白处右键直接打开主界面（Win11 折叠菜单的兜底入口之一）。</summary>
+    private const string BackgroundVerb = @"Software\Classes\Directory\Background\shell\FolderVault.Open";
 
     private const string ProtectLabel = "加密文件/文件夹（需要主密码）";
     private const string RestoreLabel = "取消加密（恢复原文件）";
     private const string OpenLabel = "打开/查看（需要主密码）";
+    private const string BackgroundLabel = "打开 FolderVault 保险箱";
 
-    private static readonly (string Verb, string Label, string Arg)[] Verbs =
+    // Q-21：文案去掉"（FolderVault）"后缀，靠图标区分；Position 控制四项在菜单里的顺序
+    private static readonly (string Verb, string Label, string Arg, string Position)[] Verbs =
     {
-        ("FolderVault.Hide", "隐藏到保险箱（FolderVault）", "--hide"),
-        ("FolderVault.Protect", ProtectLabel, "--protect"),
-        ("FolderVault.Lock", "锁定防误删（FolderVault）", "--lock"),
-        ("FolderVault.Unlock", "解除防误删锁定（FolderVault）", "--unlock"),
+        ("FolderVault.Hide", "隐藏到保险箱", "--hide", "10"),
+        ("FolderVault.Protect", ProtectLabel, "--protect", "20"),
+        ("FolderVault.Lock", "锁定防误删", "--lock", "30"),
+        ("FolderVault.Unlock", "解除防误删锁定", "--unlock", "40"),
     };
 
     private static readonly string[] Scopes =
@@ -58,10 +62,21 @@ internal static class ShellMenu
                 k.SetValue(null, verb.Label);
                 k.SetValue("Icon", icon);
                 k.SetValue("MultiSelectModel", "Player");
+                k.SetValue("Position", verb.Position);
                 using var cmd = k.CreateSubKey("command", true)
                                 ?? throw new InvalidOperationException("无法写入注册表命令项。");
                 cmd.SetValue(null, "\"" + fullExe + "\" " + verb.Arg + " \"%1\"");
             }
+        }
+
+        // Q-21：在文件夹空白处右键 → 直接打开主界面（不依赖“显示更多选项”里的文件菜单项）
+        using (var bg = Registry.CurrentUser.CreateSubKey(BackgroundVerb, true))
+        {
+            bg?.SetValue(null, BackgroundLabel);
+            bg?.SetValue("Icon", icon);
+            bg?.SetValue("Position", "10");
+            using var cmd = bg?.CreateSubKey("command", true);
+            cmd?.SetValue(null, "\"" + fullExe + "\"");
         }
 
         // .fvlock 文件关联：双击时由 FolderVault 弹出主密码并临时打开
@@ -100,39 +115,86 @@ internal static class ShellMenu
         SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); // SHCNE_ASSOCCHANGED
     }
 
-    public static void Unregister()
+    /// <summary>
+    /// 注销右键菜单与 .fvlock 关联。
+    /// 给了 exePath 时只清理"命令指向那个 exe"的项：卸载安装版时不能把便携版（或另一处安装）
+    /// 还在用的注册一并删掉。不给路径时按旧行为全部清理。
+    /// </summary>
+    public static void Unregister(string? exePath = null)
     {
+        string? expected = null;
+        if (!string.IsNullOrWhiteSpace(exePath))
+        {
+            try { expected = Path.GetFullPath(exePath); }
+            catch (Exception) { expected = null; }
+        }
+
         foreach (string scope in Scopes)
-        {
             foreach (var verb in Verbs)
+                RemoveVerbIfOwned(scope + @"\shell\" + verb.Verb, expected);
+
+        RemoveVerbIfOwned(BackgroundVerb, expected);
+
+        // .fvlock 关联与 ProgId 本身不带路径：只有它的打开命令指向我们时才摘掉，
+        // 否则会连带破坏另一处安装的双击打开。
+        if (expected == null || VerbTargets(LockedProgKey + @"\shell\open", expected))
+        {
+            try
             {
-                try { Registry.CurrentUser.DeleteSubKeyTree(scope + @"\shell\" + verb.Verb, false); }
-                catch (Exception) { }
+                using var ext = Registry.CurrentUser.OpenSubKey(LockedExtKey);
+                if (string.Equals(ext?.GetValue(null) as string, LockedProgId, StringComparison.Ordinal))
+                    Registry.CurrentUser.DeleteSubKeyTree(LockedExtKey, false);
             }
+            catch (Exception) { }
+
+            try { Registry.CurrentUser.DeleteSubKeyTree(LockedProgKey, false); }
+            catch (Exception) { }
         }
 
-        try
-        {
-            using var ext = Registry.CurrentUser.OpenSubKey(LockedExtKey);
-            if (string.Equals(ext?.GetValue(null) as string, LockedProgId, StringComparison.Ordinal))
-                Registry.CurrentUser.DeleteSubKeyTree(LockedExtKey, false);
-        }
-        catch (Exception) { }
+        RemoveVerbIfOwned(LockedRestoreKey, expected);
 
-        try { Registry.CurrentUser.DeleteSubKeyTree(LockedProgKey, false); }
-        catch (Exception) { }
+        // 让资源管理器立即丢弃旧的图标/关联缓存
+        SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); // SHCNE_ASSOCCHANGED
+    }
+
+    private static void RemoveVerbIfOwned(string verbKey, string? expected)
+    {
         try
         {
-            Registry.CurrentUser.DeleteSubKeyTree(
-                @"Software\Classes\SystemFileAssociations\" + LockedExtension + @"\shell\FolderVault.RestoreLocked",
-                false);
+            if (expected != null && !VerbTargets(verbKey, expected)) return;
+            Registry.CurrentUser.DeleteSubKeyTree(verbKey, false);
         }
         catch (Exception) { }
     }
 
+    private static bool VerbTargets(string verbKey, string expected)
+    {
+        try
+        {
+            using var cmd = Registry.CurrentUser.OpenSubKey(verbKey + @"\command");
+            return cmd?.GetValue(null) is string line && CommandTargets(line, expected);
+        }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>命令行里的可执行文件是否就是 exePath（按 Windows 命令行规则取第一个参数）。</summary>
+    internal static bool CommandTargets(string? commandLine, string exePath)
+    {
+        if (string.IsNullOrWhiteSpace(commandLine)) return false;
+        string? actual = ParseExecutable(commandLine);
+        if (actual == null) return false;
+        try
+        {
+            return string.Equals(Path.GetFullPath(actual), Path.GetFullPath(exePath),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception) { return false; }
+    }
+
     public static bool IsRegistered()
     {
-        foreach (string key in RequiredCommandKeys())
+        // 只要求 2.5.0 的核心项存在；缺少 Q-21 新增项时由 NeedsRepair 提示“需要修复”
+        foreach (string key in CoreCommandKeys())
         {
             using var cmd = Registry.CurrentUser.OpenSubKey(key);
             if (cmd?.GetValue(null) is not string) return false;
@@ -152,24 +214,13 @@ internal static class ShellMenu
         catch (Exception) { return true; }
 
         int existing = 0;
-        foreach (string key in RequiredCommandKeys())
+        foreach (string key in CoreCommandKeys())
         {
             using var cmdKey = Registry.CurrentUser.OpenSubKey(key);
             if (cmdKey == null) continue;
             existing++;
 
-            if (cmdKey.GetValue(null) is not string cmd) return true;
-            string? actual = ParseExecutable(cmd);
-            if (actual == null) return true;
-            try
-            {
-                if (!string.Equals(Path.GetFullPath(actual), expected, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-            catch (Exception)
-            {
-                return true;
-            }
+            if (cmdKey.GetValue(null) is not string cmd || !CommandTargets(cmd, expected)) return true;
         }
 
         using var ext = Registry.CurrentUser.OpenSubKey(LockedExtKey);
@@ -178,10 +229,18 @@ internal static class ShellMenu
 
         // 所有 FolderVault 注册项都不存在：用户主动注销过，不强行恢复
         if (existing == 0 && ext == null) return false;
-        if (existing < RequiredCommandKeys().Length || !extOk) return true;
+        if (existing < CoreCommandKeys().Length || !extOk) return true;
 
-        // 命令没变但菜单文案升级（例如「加密保护」→「加密文件/文件夹」）时也要重写一遍
+        // Q-21：2.5.0 注册过但缺少“空白处右键”项，也要补一遍
+        using (var bgCmd = Registry.CurrentUser.OpenSubKey(BackgroundVerb + @"\command"))
+        {
+            if (bgCmd?.GetValue(null) is not string bg || !CommandTargets(bg, expected)) return true;
+        }
+
+        // 命令没变但菜单文案升级（例如「加密保护」→「加密文件/文件夹」，去掉「（FolderVault）」后缀）时也要重写一遍
         return !LabelIs(@"Software\Classes\*\shell\FolderVault.Protect", ProtectLabel) ||
+               !LabelIs(@"Software\Classes\*\shell\FolderVault.Hide", "隐藏到保险箱") ||
+               !LabelIs(BackgroundVerb, BackgroundLabel) ||
                !LabelIs(LockedProgKey + @"\shell\FolderVault.Restore", RestoreLabel);
     }
 
@@ -191,7 +250,7 @@ internal static class ShellMenu
         return string.Equals(k?.GetValue(null) as string, expected, StringComparison.Ordinal);
     }
 
-    private static string[] RequiredCommandKeys() => new[]
+    private static string[] CoreCommandKeys() => new[]
     {
         @"Software\Classes\*\shell\FolderVault.Hide\command",
         @"Software\Classes\Directory\shell\FolderVault.Hide\command",
@@ -205,6 +264,10 @@ internal static class ShellMenu
         LockedProgKey + @"\shell\FolderVault.Restore\command",
         LockedRestoreKey + @"\command",
     };
+
+    /// <summary>全部应存在的命令项（含 Q-21 新增的“目录空白处”入口）。</summary>
+    private static string[] RequiredCommandKeys() =>
+        CoreCommandKeys().Append(BackgroundVerb + @"\command").ToArray();
 
     /// <summary>按 Windows 命令行规则取第一个参数，避免只做子串匹配。</summary>
     private static string? ParseExecutable(string commandLine)

@@ -18,7 +18,26 @@ internal static class Crypto
     public static (byte[] EncKey, byte[] MacKey) DeriveKeys(string password, byte[] salt) =>
         DeriveKeys(password, salt, DefaultIterations);
 
-    public static (byte[] EncKey, byte[] MacKey) DeriveKeys(string password, byte[] salt, int iterations)
+    /// <summary>
+    /// Q-04：先做 NFC 规范化再派生。同一个密码用不同输入法/不同系统输入时，
+    /// Unicode 组合方式可能不同（é 可能是 U+00E9 或 e+U+0301），规范化后才稳定。
+    /// </summary>
+    public static (byte[] EncKey, byte[] MacKey) DeriveKeys(string password, byte[] salt, int iterations) =>
+        DeriveKeysCore(Normalize(password), salt, iterations);
+
+    /// <summary>旧版（未规范化）派生；只用于兼容历史配置，新配置一律用规范化版本。</summary>
+    public static (byte[] EncKey, byte[] MacKey) DeriveKeysLegacy(string password, byte[] salt, int iterations) =>
+        DeriveKeysCore(password, salt, iterations);
+
+    /// <summary>密码规范化：NFC；空白原样保留（首尾空白由表单拒绝）。</summary>
+    public static string Normalize(string password)
+    {
+        if (string.IsNullOrEmpty(password)) return password ?? "";
+        try { return password.Normalize(NormalizationForm.FormC); }
+        catch (Exception) { return password; }
+    }
+
+    private static (byte[] EncKey, byte[] MacKey) DeriveKeysCore(string password, byte[] salt, int iterations)
     {
         byte[] pwd = Encoding.UTF8.GetBytes(password);
         byte[] okm = Array.Empty<byte>();
@@ -57,8 +76,9 @@ internal static class Crypto
     }
 
     /// <summary>
-    /// 解密并校验 HMAC，返回明文 SHA256。所有失败统一归为一句提示，避免泄露失败原因。
-    /// 注意：这是流式解密，明文会在 HMAC 通过之前写进 output（Encrypt-then-MAC 的单遍实现）。
+    /// 解密并校验，返回明文 SHA256。所有失败统一归为一句提示，避免泄露失败原因。
+    /// v2 是流式解密，明文会在 HMAC 通过之前写进 output（Encrypt-then-MAC 的单遍实现）；
+    /// v3 每个分块先验 GCM 再写出，不存在这个窗口，但元数据帧仍会在整份校验前写出。
     /// 调用方必须保证 output 落在"仅当前用户可访问"的临时位置，并在异常时删除它，
     /// 绝不能直接解到用户可见的最终路径——DecryptToFile / Open / Restore 都遵守这个约定。
     /// </summary>
@@ -87,21 +107,34 @@ internal static class Crypto
     private static void DecryptStreamCore(Stream input, Stream output, byte[] encKey, byte[] macKey,
         out byte[] plainHash, CancellationToken ct)
     {
-        long total = input.Length;
-        byte[] header = new byte[Magic.Length + IvLen];
-        ReadExactly(input, header);
+        byte[] head = new byte[Magic.Length];
+        ReadExactly(input, head);
 
-        if (!header.AsSpan(0, Magic.Length).SequenceEqual(Magic))
+        // A-01：v3 的元数据在尾部、内容分块 AEAD；解密后仍按 v2 的形状输出"帧+内容"，
+        // 这样所有调用方（FrameStripStream、哈希核对、恢复收尾）不需要区分格式。
+        if (ContainerV3.IsV3(head))
+        {
+            byte[] header = new byte[ContainerV3.HeaderSize];
+            head.CopyTo(header, 0);
+            ReadExactly(input, header.AsSpan(head.Length));
+            ContainerV3.Decrypt(input, header, output, encKey, macKey, out plainHash, ct);
+            return;
+        }
+
+        if (!head.AsSpan(0, Magic.Length).SequenceEqual(Magic))
             throw new CryptographicException("不是有效的保险箱容器文件。");
 
-        byte[] iv = header.AsSpan(Magic.Length, IvLen).ToArray();
-        long cipherLen = total - header.Length - MacLen;
+        byte[] iv = new byte[IvLen];
+        ReadExactly(input, iv);
+        long total = input.Length;
+        long cipherLen = total - head.Length - iv.Length - MacLen;
         if (cipherLen < 0) throw new CryptographicException("容器文件已损坏（长度不足）。");
 
         byte[] hashResult;
         using (var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, macKey))
         {
-            hmac.AppendData(header);
+            hmac.AppendData(head);
+            hmac.AppendData(iv);
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using var aes = Aes.Create();
             aes.Key = encKey;
@@ -135,6 +168,14 @@ internal static class Crypto
         plainHash = hashResult;
     }
 
+    /// <summary>
+    /// A-01：新建容器一律写 v3（元数据独立认证、内容分块 AEAD）。
+    /// 旧容器仍由 DecryptStream 按魔数自动识别，改密轮换时会顺带升级成 v3。
+    /// </summary>
+    public static ContainerWriter CreateContainerWriter(Stream output, byte[] encKey, byte[] macKey,
+        byte[] metaFrame, CancellationToken ct = default) =>
+        new ContainerV3.Writer(output, encKey, macKey, metaFrame, ct);
+
     public static byte[] EncryptBytes(byte[] plain, byte[] encKey, byte[] macKey)
     {
         using var ms = new MemoryStream();
@@ -151,12 +192,12 @@ internal static class Crypto
         return ms.ToArray();
     }
 
-    private static void ReadExactly(Stream s, byte[] buffer)
+    private static void ReadExactly(Stream s, Span<byte> buffer)
     {
         int off = 0;
         while (off < buffer.Length)
         {
-            int n = s.Read(buffer, off, buffer.Length - off);
+            int n = s.Read(buffer[off..]);
             if (n <= 0) throw new CryptographicException("容器文件已损坏（意外结束）。");
             off += n;
         }
@@ -257,7 +298,7 @@ internal sealed class HmacReadStream : Stream
 /// 推送式加密写入器：写进来的字节直接变成容器字节流。
 /// 用途：文件夹用 TarWriter 直接写进来，不再产生明文 tar 中间文件。
 /// </summary>
-internal sealed class CryptoContainerWriter : Stream
+internal sealed class CryptoContainerWriter : ContainerWriter
 {
     private readonly Stream _output;
     private readonly IncrementalHash _hmac;
@@ -267,7 +308,7 @@ internal sealed class CryptoContainerWriter : Stream
     private readonly CancellationToken _ct;
     private bool _finished;
 
-    public byte[] PlainHash { get; private set; } = Array.Empty<byte>();
+    public override byte[] PlainHash { get; protected set; } = Array.Empty<byte>();
 
     public CryptoContainerWriter(Stream output, byte[] encKey, byte[] macKey, CancellationToken ct = default)
     {
@@ -293,7 +334,7 @@ internal sealed class CryptoContainerWriter : Stream
             CryptoStreamMode.Write, true);
     }
 
-    public void Finish()
+    public override void Finish()
     {
         if (_finished) return;
         _finished = true;

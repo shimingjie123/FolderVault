@@ -10,8 +10,8 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <AssemblyName>FolderVault</AssemblyName>
     <RootNamespace>FolderVault</RootNamespace>
-    <Version>2.4.0</Version>
-    <FileVersion>2.4.0.0</FileVersion>
+    <Version>2.13.0</Version>
+    <FileVersion>2.13.0.0</FileVersion>
     <Company>Local</Company>
     <Product>FolderVault 文件夹保险箱</Product>
     <AssemblyTitle>FolderVault</AssemblyTitle>
@@ -25,7 +25,10 @@
 
   <ItemGroup>
     <Compile Remove="tests\**\*.cs" />
+    <Compile Remove="bench\**\*.cs" />
     <EmbeddedResource Include="app.ico" />
+    <!-- A-09：发布方公钥。仓库里默认没有私钥/公钥，发布构建直接把 update.pub 放到源码根目录即可内嵌。 -->
+    <EmbeddedResource Include="update.pub" LogicalName="FolderVault.update.pub" Condition="Exists('update.pub')" />
   </ItemGroup>
 
   <Target Name="CopyAppIcon" AfterTargets="Build">

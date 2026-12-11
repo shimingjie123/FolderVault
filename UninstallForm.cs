@@ -1,0 +1,284 @@
+using System.Drawing;
+using System.Globalization;
+using System.Text;
+using System.Windows.Forms;
+
+namespace FolderVault;
+
+/// <summary>Q-20：卸载与清理向导——把"删程序之前该做的事"做成五步清单。</summary>
+internal sealed class UninstallForm : Form
+{
+    private readonly IVaultService _svc;
+    private readonly UninstallState _state;
+
+    private readonly CheckBox _chkJournals = NewCheck();
+    private readonly CheckBox _chkLocks = NewCheck();
+    private readonly CheckBox _chkMenu = NewCheck();
+    private readonly CheckBox _chkShortcuts = NewCheck();
+    private readonly CheckBox _chkTemp = NewCheck();
+    private readonly CheckBox _chkData = NewCheck();
+
+    private readonly Label _dataNote = new();
+    private readonly Button _run = new();
+
+    public bool ExitRequested { get; private set; }
+
+    private UninstallForm(IVaultService svc)
+    {
+        _svc = svc;
+        _state = Uninstall.Inspect(svc);
+
+        Text = "卸载与清理向导";
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(720, 560);
+        MinimumSize = new Size(660, 520);
+        Font = new Font("Microsoft YaHei UI", 9F);
+        Icon = AppIcon.Get();
+        BackColor = Color.White;
+        AutoScroll = true;
+
+        int y = 14;
+        AddHeader(ref y, "删除 FolderVault 之前，建议按顺序完成下面几件事。\n" +
+                         "勾选的项目会在点「开始清理」后执行；不勾选则保留现状。");
+
+        AddStep(ref y, 1, _chkJournals, "处理未完成的恢复记录",
+            _state.Journals.Count == 0
+                ? "没有待处理的恢复记录。"
+                : $"有 {_state.Journals.Count} 条操作中途被打断。清理程序前应先让它们收尾，否则文件可能停在临时状态。");
+        _chkJournals.Checked = _state.Journals.Count > 0;
+
+        AddStep(ref y, 2, _chkLocks, "解除全部防误删锁",
+            _state.Locks == 0
+                ? "没有登记的防误删锁。"
+                : $"有 {_state.Locks} 个项目被锁定。卸载后它们会一直保持只读、无法删除，请在离开前解除。");
+        _chkLocks.Checked = _state.Locks > 0;
+
+        AddStep(ref y, 3, _chkMenu, "注销右键菜单与 .fvlock 打开方式",
+            _state.MenuRegistered
+                ? "当前已注册。注销后资源管理器右键不再出现 FolderVault 菜单，.fvlock 也不再关联本程序。"
+                : "当前未注册，无需处理。");
+        _chkMenu.Checked = _state.MenuRegistered;
+
+        AddStep(ref y, 4, _chkShortcuts, "删除桌面与开始菜单快捷方式",
+            _state.DesktopShortcut || _state.StartShortcut
+                ? (_state.DesktopShortcut ? "桌面快捷方式存在。" : "") +
+                  (_state.StartShortcut ? "开始菜单快捷方式存在。" : "")
+                : "没有找到本程序的快捷方式。");
+        _chkShortcuts.Checked = _state.DesktopShortcut || _state.StartShortcut;
+
+        AddStep(ref y, 5, _chkTemp, "清理临时目录中的残留明文",
+            _state.TempOpenDirs == 0
+                ? "临时目录中没有打开过的明文副本。"
+                : $"临时目录还有 {_state.TempOpenDirs} 个打开过的副本（%TEMP%\\FolderVault）。" +
+                  "勾选后只删除可安全清理的部分，仍在被占用的会跳过。");
+        _chkTemp.Checked = _state.TempOpenDirs > 0;
+
+        AddStep(ref y, 0, _chkData, "删除 FolderVault 数据（配置、索引、日志、锁台账）",
+            $"数据目录：{AppPaths.Root}（约 {Uninstall.SizeText(_state.DataBytes)}）。");
+        _dataNote.Left = 44;
+        _dataNote.Top = y;
+        _dataNote.Width = 640;
+        _dataNote.Height = 64;
+        _dataNote.ForeColor = Color.Firebrick;
+        _dataNote.Text = "删除后，保险箱里的 .fv 容器将永久无法解密；如需保留内容，请先在主界面全部恢复。\n" +
+                         "此操作需要再次输入主密码确认。程序会在退出后自动删除数据目录。";
+        Controls.Add(_dataNote);
+        y += 68;
+
+        _run.Text = "开始清理";
+        _run.Width = 120;
+        _run.Height = 34;
+        _run.Left = 470;
+        _run.Top = y + 6;
+        _run.Click += (_, _) => RunPlan();
+
+        var close = new Button
+        {
+            Text = "关闭",
+            Width = 92,
+            Height = 34,
+            Left = 600,
+            Top = y + 6,
+            DialogResult = DialogResult.Cancel
+        };
+        Controls.Add(_run);
+        Controls.Add(close);
+        CancelButton = close;
+        ClientSize = new Size(720, y + 58);
+    }
+
+    private static CheckBox NewCheck() => new()
+    {
+        AutoSize = false,
+        Width = 22,
+        Height = 22,
+        Left = 16
+    };
+
+    private void AddHeader(ref int y, string text)
+    {
+        var label = new Label
+        {
+            Left = 16,
+            Top = y,
+            Width = 672,
+            Height = 52,
+            Text = text,
+            ForeColor = Color.FromArgb(70, 70, 70)
+        };
+        Controls.Add(label);
+        y += 58;
+    }
+
+    private void AddStep(ref int y, int number, CheckBox check, string title, string detail)
+    {
+        var head = new Label
+        {
+            Left = number > 0 ? 44 : 44,
+            Top = y,
+            Width = 640,
+            Height = 22,
+            Text = number > 0 ? number.ToString(CultureInfo.InvariantCulture) + ". " + title : title,
+            Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
+            ForeColor = Color.FromArgb(35, 35, 35)
+        };
+        var body = new Label
+        {
+            Left = 44,
+            Top = y + 22,
+            Width = 640,
+            Height = 36,
+            Text = detail,
+            ForeColor = Color.FromArgb(90, 90, 90)
+        };
+        if (number > 0)
+        {
+            check.Left = 16;
+            check.Top = y + 2;
+            Controls.Add(check);
+        }
+        Controls.Add(head);
+        Controls.Add(body);
+        y += 66;
+    }
+
+    private void RunPlan()
+    {
+        var report = new StringBuilder();
+        int failed = 0;
+
+        if (_chkJournals.Checked && _state.Journals.Count > 0)
+        {
+            try
+            {
+                Cursor = Cursors.WaitCursor;
+                var r = _svc.RecoverAll();
+                string summary = "收尾 " + r.Recovered + " 项，冲突 " + r.Conflicts + " 项";
+                report.AppendLine("• 恢复记录：" + (r.AnyActivity ? summary : "没有需要收尾的操作") +
+                                  (r.Uncleaned.Count > 0 ? $"（{r.Uncleaned.Count} 个日志删不掉，稍后可重试）" : ""));
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                report.AppendLine("• 恢复记录：失败 —— " + ex.Message);
+            }
+            finally { Cursor = Cursors.Default; }
+        }
+
+        if (_chkLocks.Checked && _state.Locks > 0)
+        {
+            int ok = _svc.UnlockAllLocked(out int fail);
+            failed += fail;
+            report.AppendLine($"• 防误删锁：已解除 {ok} 个" + (fail > 0 ? $"，{fail} 个失败" : "") + "。");
+        }
+
+        if (_chkMenu.Checked)
+        {
+            try
+            {
+                ShellMenu.Unregister();
+                report.AppendLine("• 右键菜单与 .fvlock 关联：已注销。");
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                report.AppendLine("• 右键菜单：注销失败 —— " + ex.Message);
+            }
+        }
+
+        if (_chkShortcuts.Checked)
+        {
+            int removed = 0, bad = 0;
+            foreach (string link in new[] { Shortcuts.DesktopLink, Shortcuts.StartMenuLink })
+            {
+                if (!Shortcuts.Exists(link)) continue;
+                if (Shortcuts.Remove(link, out _)) removed++;
+                else bad++;
+            }
+            failed += bad;
+            report.AppendLine("• 快捷方式：已删除 " + removed + " 个" + (bad > 0 ? "，" + bad + " 个失败" : "") + "。");
+        }
+
+        if (_chkTemp.Checked)
+        {
+            int left = VaultService.CleanupLeftovers();
+            report.AppendLine("• 临时残留：" + (left == 0 ? "已清理。" : "还有 " + left + " 个正在使用，稍后会自动清理。"));
+        }
+
+        bool removeData = false;
+        if (_chkData.Checked)
+        {
+            string? pw = PasswordForm.AskPassword("确认删除数据",
+                "删除配置与索引后，现有的 .fv / .fvlock 文件将永久无法解密。\n请输入主密码确认：");
+            if (pw == null)
+            {
+                report.AppendLine("• 删除数据：已跳过（未输入密码）。");
+            }
+            else if (VaultService.TryUnlock(pw) == null)
+            {
+                failed++;
+                report.AppendLine("• 删除数据：密码不正确，已跳过。");
+            }
+            else
+            {
+                removeData = true;
+            }
+        }
+
+        string tail = (failed > 0 ? "\n有 " + failed + " 项失败，可修正后重试。\n" : "\n") +
+                      "仍需手工处理：\n" +
+                      "1) 结束本程序，删除程序所在文件夹（本向导不会删程序文件）。\n" +
+                      "2) 如果还有留在原目录的 .fvlock，先在本程序里恢复后再删程序。\n" +
+                      "3) 记录已删除后，各盘保险箱目录里的 .fv 容器也将无法解密，可一并删除。";
+
+        if (removeData)
+        {
+            string script = Uninstall.WriteRemovalScript(AppPaths.Root, AppPaths.TempRoot, Environment.ProcessId);
+            if (Uninstall.LaunchScript(script))
+            {
+                MessageBox.Show(this,
+                    report + "\n数据目录将在本程序退出后自动删除。\n\n" + tail,
+                    "清理完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                ExitRequested = true;
+                DialogResult = DialogResult.OK;
+                Close();
+                return;
+            }
+            failed++;
+            report.AppendLine("• 删除数据：无法启动清理脚本，请手工删除 " + AppPaths.Root);
+        }
+
+        MessageBox.Show(this, report + tail, "清理结果", MessageBoxButtons.OK,
+            failed > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+        DialogResult = DialogResult.OK;
+        Close();
+    }
+
+    public static bool Run(IWin32Window? owner, IVaultService svc)
+    {
+        using var f = new UninstallForm(svc);
+        if (owner != null) f.ShowDialog(owner);
+        else f.ShowDialog();
+        return f.ExitRequested;
+    }
+}

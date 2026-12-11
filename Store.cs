@@ -1,7 +1,10 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace FolderVault;
 
@@ -15,10 +18,26 @@ internal sealed class VaultItem
     public DateTime HiddenAt { get; set; }
     public string ContainerPath { get; set; } = "";
     public string Sha256 { get; set; } = "";
+    /// <summary>纯内容（不含元数据帧）的 SHA256；用于恢复崩溃收尾时核对文件目标。</summary>
+    public string PayloadSha256 { get; set; } = "";
+    /// <summary>目录清单哈希；用于恢复崩溃收尾时核对目录目标。</summary>
+    public string ManifestHash { get; set; } = "";
     /// <summary>原位密码保护：容器是同目录下的“原名.fvlock”，而不是隐藏到 .fvaulthide。</summary>
     public bool Protected { get; set; }
     /// <summary>已提交但尚未删除干净的暂存路径；启动时重试清理。</summary>
     public string PendingPath { get; set; } = "";
+    /// <summary>Q-17：用户备注（明文存索引，用于搜索与辨认；不要写密码）。</summary>
+    public string Note { get; set; } = "";
+}
+
+/// <summary>
+/// 受保护的 .fvlock 容器台账；随 config.json 保存。
+/// 它的寿命与“解锁密钥”一致：即使 index.bin 丢失，改密时仍能发现这些容器。
+/// </summary>
+internal sealed class ProtectedEntry
+{
+    public string Id { get; set; } = "";
+    public string Path { get; set; } = "";
 }
 
 internal sealed class VaultConfig
@@ -34,6 +53,25 @@ internal sealed class VaultConfig
     /// <summary>曾存放过保险箱容器的卷根（如 C:\）。改密前用它检查离线卷，避免未入索引的容器被漏掉。</summary>
     public List<string> KnownVolumes { get; set; } = new();
 
+    /// <summary>
+    /// Q-03：受保护的 .fvlock 台账，Base64（内部是用数据密钥加密的 JSON 数组）。
+    /// 配置文件本身不再出现任何 .fvlock 明文路径。
+    /// </summary>
+    public string ProtectedLedger { get; set; } = "";
+
+    /// <summary>旧版明文台账：只用于读兼容，解锁后立即迁移进 <see cref="ProtectedLedger"/> 并清空。</summary>
+    [JsonPropertyName("ProtectedContainers")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ProtectedEntry>? LegacyProtectedContainers { get; set; }
+
+    /// <summary>内存中的台账；不参与序列化。解锁后由 <see cref="ProtectedLedger"/> 解密填充。</summary>
+    [JsonIgnore]
+    public List<ProtectedEntry> ProtectedContainers { get; set; } = new();
+
+    /// <summary>读到旧版明文台账，需要加密迁移。</summary>
+    [JsonIgnore]
+    public bool LedgerMigrationPending { get; set; }
+
     // ---------- 密保问题（可选找回方式） ----------
     /// <summary>密保答案 KDF 的盐；空表示未设置密保问题。</summary>
     public string QaSalt { get; set; } = "";
@@ -47,12 +85,56 @@ internal sealed class VaultConfig
     /// <summary>当前数据密钥由恢复秘密包裹；密保找回时使用。</summary>
     public string DataKeyWrappedBySecret { get; set; } = "";
 
+    // ---------- 恢复密钥（A-03，可选找回方式，可与密保问题并存） ----------
+    /// <summary>恢复密钥 KDF 的盐；空表示未设置恢复密钥。</summary>
+    public string RkSalt { get; set; } = "";
+    public int RkKdfIterations { get; set; }
+    /// <summary>恢复秘密由恢复密钥派生的 KEK 包裹。恢复秘密与密保问题共用同一个。</summary>
+    public string RkWrappedSecret { get; set; } = "";
+    public DateTime RkCreatedAt { get; set; }
+
     public DateTime CreatedAt { get; set; } = DateTime.Now;
 }
 
 internal static class AppPaths
 {
+    /// <summary>2.5.0 及更早版本的保险箱目录名；现在只用于读取旧容器（多账户共用时会互相看到）。</summary>
     public const string VaultDirName = ".fvaulthide";
+
+    /// <summary>
+    /// A-04：按 Windows 账户隔离的保险箱目录名。同一卷上每个账户各有自己的目录，
+    /// 目录名里的账户键是 SID 的哈希，不含明文账户名。
+    /// </summary>
+    public static string UserVaultDirName => VaultDirName + "-u-" + SecurityUtil.CurrentUserKey;
+
+    private const string UserVaultDirPrefix = VaultDirName + "-u-";
+
+    /// <summary>目录名是否是本工具的保险箱目录（含 A-04 的按账户命名与 2.5.0 的旧命名）。</summary>
+    public static bool IsVaultDirName(string name) =>
+        name.Equals(VaultDirName, StringComparison.OrdinalIgnoreCase) ||
+        name.StartsWith(UserVaultDirPrefix, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 路径本身或它的任意一级目录是否是本工具的保险箱数据目录（新旧命名都算）。
+    /// 用于拒绝"把保险箱自己藏起来"以及防误删锁误伤数据目录。
+    /// </summary>
+    public static bool IsVaultDirectoryPath(string fullPath)
+    {
+        try
+        {
+            string full = Path.GetFullPath(fullPath);
+            foreach (var part in full.Split(
+                         new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                         StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part.Equals(VaultDirName, StringComparison.OrdinalIgnoreCase) ||
+                    part.StartsWith(UserVaultDirPrefix, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        catch (Exception) { }
+        return false;
+    }
 
     public static string Root
     {
@@ -71,10 +153,22 @@ internal static class AppPaths
     public static string ConfigBackup => ConfigFile + ".bak";
     public static string IndexFile => Path.Combine(Root, "index.bin");
     public static string IndexBackup => IndexFile + ".bak";
+    /// <summary>A-05：索引增量日志（追加写）；启动时与主索引合并，超阈值后压缩回主索引。</summary>
+    public static string IndexWal => Path.Combine(Root, "index.wal");
     public static string JournalDir => Path.Combine(Root, "journal");
+    /// <summary>Q-06：上一次"清理失效登记"的撤销清单（用数据密钥加密）。</summary>
+    public static string DiscardUndoFile => Path.Combine(Root, "discarded.bin");
+    /// <summary>Q-24：首次启动向导已展示过的标记（只写一次，避免每次启动都弹）。</summary>
+    public static string FirstRunMarker => Path.Combine(Root, "firstrun.done");
+    /// <summary>A-09：更新源地址（单行 https），存在时覆盖程序内置的默认地址。</summary>
+    public static string UpdateFeedFile => Path.Combine(Root, "update-feed.txt");
+    /// <summary>A-09：更新清单的验签公钥（PEM），存在时覆盖内置公钥。</summary>
+    public static string UpdateKeyFile => Path.Combine(Root, "update.pub");
     public static string GlobalLockFile => Path.Combine(Root, ".lock");
     public static string IndexLockFile => Path.Combine(Root, ".index.lock");
     public static string TempRoot => Path.Combine(Path.GetTempPath(), "FolderVault");
+    /// <summary>保留标记目录；放在 work 目录之外，避免用户的 keep-open.txt 被误当成标记。</summary>
+    public static string KeepDir => Path.Combine(TempRoot, "kept");
     public static string PendingFile => Path.Combine(TempRoot, "pending.json");
 
     public static string VaultDirFor(string fullPath)
@@ -82,10 +176,46 @@ internal static class AppPaths
 #if FOLDERVAULT_TESTHOOK
         // 测试时把所有容器收进隔离目录，避免污染真实磁盘根目录
         string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
+        if (!string.IsNullOrWhiteSpace(testRoot))
+            return Path.Combine(testRoot!, "vault", UserVaultDirName);
+#endif
+        string root = Path.GetPathRoot(fullPath) ?? throw new IOException("无法识别磁盘根目录。");
+        return Path.Combine(root, UserVaultDirName);
+    }
+
+    /// <summary>A-04：2.5.0 及更早版本使用的共用路径；只读兼容，不再写入新容器。</summary>
+    public static string LegacyVaultDirFor(string fullPath)
+    {
+#if FOLDERVAULT_TESTHOOK
+        string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
         if (!string.IsNullOrWhiteSpace(testRoot)) return Path.Combine(testRoot!, "vault");
 #endif
         string root = Path.GetPathRoot(fullPath) ?? throw new IOException("无法识别磁盘根目录。");
         return Path.Combine(root, VaultDirName);
+    }
+
+    /// <summary>同一卷上属于当前账户的保险箱目录（新布局优先）与旧共用目录。</summary>
+    public static IEnumerable<string> VaultDirsFor(string fullPath)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dir in new[] { VaultDirFor(fullPath), LegacyVaultDirFor(fullPath) })
+        {
+            if (seen.Add(dir)) yield return dir;
+        }
+    }
+
+    /// <summary>某个目录是否是当前账户的保险箱目录（新布局或旧共用目录）。</summary>
+    public static bool IsOwnVaultDirectory(string dir, string fullPathForVolume)
+    {
+        try
+        {
+            string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar);
+            string user = Path.GetFullPath(VaultDirFor(fullPathForVolume)).TrimEnd(Path.DirectorySeparatorChar);
+            if (string.Equals(full, user, StringComparison.OrdinalIgnoreCase)) return true;
+            string legacy = Path.GetFullPath(LegacyVaultDirFor(fullPathForVolume)).TrimEnd(Path.DirectorySeparatorChar);
+            return string.Equals(full, legacy, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception) { return false; }
     }
 
     public static void EnsureRoot()
@@ -326,8 +456,10 @@ internal static class Store
             ? "配置文件当前无法读取（可能被占用或权限不足）"
             : "配置文件已损坏";
 
-    private static VaultConfig ReadConfig(string path)
-    {
+    /// <summary>Q-15：读取任意路径的配置（导入恢复副本用），校验规则与主配置一致。</summary>
+    public static VaultConfig ReadConfigAt(string path) => ReadConfig(path);
+
+    private static VaultConfig ReadConfig(string path)    {
         var raw = ReadAllBytesWithRetry(path);
         var cfg = JsonSerializer.Deserialize<VaultConfig>(raw, JsonOpts)
                   ?? throw new InvalidDataException("配置内容为空。");
@@ -358,7 +490,100 @@ internal static class Store
         }
 
         ValidateQaConfig(cfg);
+        ValidateRkConfig(cfg);
+        ValidateRecoverySecret(cfg);
+        LoadLegacyLedger(cfg);
+        ValidateSealedLedger(cfg);
         return cfg;
+    }
+
+    /// <summary>读到旧版明文台账时先做条目校验，并标记为待迁移。</summary>
+    private static void LoadLegacyLedger(VaultConfig cfg)
+    {
+        var legacy = cfg.LegacyProtectedContainers;
+        if (legacy == null || legacy.Count == 0)
+        {
+            cfg.LegacyProtectedContainers = null;
+            return;
+        }
+        cfg.ProtectedContainers = ValidateLedgerEntries(legacy);
+        cfg.LedgerMigrationPending = string.IsNullOrEmpty(cfg.ProtectedLedger);
+        if (!cfg.LedgerMigrationPending)
+        {
+            // 已经迁移过但旧字段没清干净：以加密台账为准，旧字段丢弃
+            cfg.LegacyProtectedContainers = null;
+        }
+    }
+
+    private static void ValidateSealedLedger(VaultConfig cfg)
+    {
+        if (string.IsNullOrEmpty(cfg.ProtectedLedger)) return;
+        try
+        {
+            byte[] raw = Convert.FromBase64String(cfg.ProtectedLedger);
+            if (raw.Length < Crypto.Magic.Length + 16 + 32)
+                throw new InvalidDataException("配置中的加密台账长度非法。");
+        }
+        catch (FormatException)
+        {
+            throw new InvalidDataException("配置中的加密台账不是合法 Base64。");
+        }
+    }
+
+    /// <summary>台账条目必须可验证；非法条目丢弃并留审计，避免被坏配置拖垮改密。</summary>
+    private static List<ProtectedEntry> ValidateLedgerEntries(List<ProtectedEntry> raw)
+    {
+        if (raw.Count > 100_000) raw = raw.Take(100_000).ToList();
+
+        // 同一个 Id 可能对应多个路径（用户复制了 .fvlock）；按“Id + 路径”去重，不能只按 Id。
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var valid = new List<ProtectedEntry>(raw.Count);
+        int dropped = 0;
+        foreach (var e in raw)
+        {
+            if (e == null || !Guid.TryParseExact(e.Id, "N", out _) ||
+                string.IsNullOrWhiteSpace(e.Path) || !Path.IsPathFullyQualified(e.Path) ||
+                !e.Path.EndsWith(".fvlock", StringComparison.OrdinalIgnoreCase) ||
+                !seenPaths.Add(e.Id + "|" + e.Path))
+            {
+                dropped++;
+                continue;
+            }
+            valid.Add(new ProtectedEntry { Id = e.Id, Path = e.Path });
+        }
+        if (dropped > 0) Audit.Log("config", "dropped-protected=" + dropped);
+        return valid;
+    }
+
+    /// <summary>Q-03：把台账加密成可写进配置的 Base64（调用前必须已有数据密钥）。</summary>
+    public static string SealLedger(List<ProtectedEntry> entries, byte[] encKey, byte[] macKey)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(entries, JsonOpts);
+        try
+        {
+            return Convert.ToBase64String(Crypto.EncryptBytes(json, encKey, macKey));
+        }
+        finally
+        {
+            Array.Clear(json);
+        }
+    }
+
+    /// <summary>Q-03：解密台账；失败时抛异常，调用方必须当作“台账不可读”而不是“台账为空”。</summary>
+    public static List<ProtectedEntry> OpenLedger(string sealedBase64, byte[] encKey, byte[] macKey)
+    {
+        byte[] raw = Convert.FromBase64String(sealedBase64);
+        byte[] json = Crypto.DecryptBytes(raw, encKey, macKey);
+        try
+        {
+            var list = JsonSerializer.Deserialize<List<ProtectedEntry>>(json, JsonOpts)
+                       ?? new List<ProtectedEntry>();
+            return ValidateLedgerEntries(list);
+        }
+        finally
+        {
+            Array.Clear(json);
+        }
     }
 
     /// <summary>密保字段要么全空（未设置），要么必须完整且合法。</summary>
@@ -366,8 +591,6 @@ internal static class Store
     {
         bool any = !string.IsNullOrEmpty(cfg.QaSalt) ||
                    !string.IsNullOrEmpty(cfg.QaWrappedSecret) ||
-                   !string.IsNullOrEmpty(cfg.SecretWrappedByDataKey) ||
-                   !string.IsNullOrEmpty(cfg.DataKeyWrappedBySecret) ||
                    (cfg.QaQuestionIds?.Count ?? 0) > 0 ||
                    cfg.QaKdfIterations != 0;
         if (!any) return;
@@ -382,15 +605,9 @@ internal static class Store
             if (Convert.FromBase64String(cfg.QaSalt).Length != 16)
                 throw new InvalidDataException("配置中的密保问题 Salt 长度非法。");
 
-            foreach (var s in new[]
-                     {
-                         cfg.QaWrappedSecret, cfg.SecretWrappedByDataKey, cfg.DataKeyWrappedBySecret
-                     })
-            {
-                if (string.IsNullOrEmpty(s) ||
-                    Convert.FromBase64String(s).Length < Crypto.Magic.Length + 16 + 32)
-                    throw new InvalidDataException("配置中的密保问题包裹数据不完整。");
-            }
+            if (string.IsNullOrEmpty(cfg.QaWrappedSecret) ||
+                Convert.FromBase64String(cfg.QaWrappedSecret).Length < Crypto.Magic.Length + 16 + 32)
+                throw new InvalidDataException("配置中的密保问题包裹数据不完整。");
         }
         catch (FormatException)
         {
@@ -398,9 +615,74 @@ internal static class Store
         }
     }
 
+    /// <summary>
+    /// A-03：密保问题与恢复密钥共用同一个恢复秘密，两条"数据密钥 ↔ 恢复秘密"通路是共用的；
+    /// 只要设置了任意一种找回方式，这两条通路就必须存在且完整。
+    /// </summary>
+    private static void ValidateRecoverySecret(VaultConfig cfg)
+    {
+        bool need = !string.IsNullOrEmpty(cfg.QaSalt) || (cfg.QaQuestionIds?.Count ?? 0) > 0
+                    || !string.IsNullOrEmpty(cfg.RkSalt);
+        if (!need) return;
+
+        try
+        {
+            foreach (var s in new[] { cfg.SecretWrappedByDataKey, cfg.DataKeyWrappedBySecret })
+            {
+                if (string.IsNullOrEmpty(s) ||
+                    Convert.FromBase64String(s).Length < Crypto.Magic.Length + 16 + 32)
+                    throw new InvalidDataException("配置中的找回秘密包裹数据不完整。");
+            }
+        }
+        catch (FormatException)
+        {
+            throw new InvalidDataException("配置中的找回秘密数据包含非法 Base64。");
+        }
+    }
+
+    /// <summary>恢复密钥字段要么全空（未设置），要么必须完整且合法。</summary>
+    private static void ValidateRkConfig(VaultConfig cfg)
+    {
+        bool any = !string.IsNullOrEmpty(cfg.RkSalt) ||
+                   !string.IsNullOrEmpty(cfg.RkWrappedSecret) ||
+                   cfg.RkKdfIterations != 0;
+        if (!any) return;
+
+        if (cfg.RkKdfIterations < 100_000 || cfg.RkKdfIterations > 10_000_000)
+            throw new InvalidDataException("配置中的恢复密钥 KDF 参数非法。");
+
+        try
+        {
+            if (Convert.FromBase64String(cfg.RkSalt).Length != 16)
+                throw new InvalidDataException("配置中的恢复密钥 Salt 长度非法。");
+            if (string.IsNullOrEmpty(cfg.RkWrappedSecret) ||
+                Convert.FromBase64String(cfg.RkWrappedSecret).Length < Crypto.Magic.Length + 16 + 32)
+                throw new InvalidDataException("配置中的恢复密钥包裹数据不完整。");
+        }
+        catch (FormatException)
+        {
+            throw new InvalidDataException("配置中的恢复密钥数据包含非法 Base64。");
+        }
+
+        // 恢复密钥必须有一条可用的"数据密钥 ↔ 恢复秘密"通路，否则设置等于没设
+        if (string.IsNullOrEmpty(cfg.SecretWrappedByDataKey) ||
+            string.IsNullOrEmpty(cfg.DataKeyWrappedBySecret))
+            throw new InvalidDataException("配置中的恢复密钥缺少数据密钥包裹记录。");
+    }
+
     public static void SaveConfig(VaultConfig cfg)
     {
         AppPaths.EnsureRoot();
+
+        // Q-03：配置里绝不允许再出现 .fvlock 明文路径。
+        // 调用方必须先 SealLedger（或确认台账为空），否则宁可失败也不泄露。
+        if (cfg.LegacyProtectedContainers is { Count: > 0 })
+            throw new InvalidOperationException(
+                "安全保护：文件登记表尚未加密，已拒绝写入配置（避免明文路径泄露）。");
+        if (string.IsNullOrEmpty(cfg.ProtectedLedger) && cfg.ProtectedContainers.Count > 0)
+            throw new InvalidOperationException(
+                "安全保护：文件登记表尚未加密，已拒绝写入配置（避免明文路径泄露）。");
+
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(cfg, JsonOpts);
 
         // 先写同内容备份，再写主配置：任何一步失败都不会留下“备份仍是旧密钥”的状态
@@ -409,11 +691,23 @@ internal static class Store
     }
 
     /// <summary>备份是否存在且与当前有效配置一致；不一致时应在解锁后重写备份。</summary>
-    public static bool ConfigBackupMatches(VaultConfig cfg)
+    public static bool ConfigBackupMatches(VaultConfig cfg, byte[] encKey, byte[] macKey)
     {
         try
         {
             var backup = ReadConfig(AppPaths.ConfigBackup);
+            bool ledgerSame;
+            if (string.IsNullOrEmpty(backup.ProtectedLedger))
+            {
+                ledgerSame = cfg.ProtectedContainers.Count == 0 &&
+                             (backup.LegacyProtectedContainers?.Count ?? 0) == 0;
+            }
+            else
+            {
+                var backupLedger = OpenLedger(backup.ProtectedLedger, encKey, macKey);
+                ledgerSame = SameProtectedEntries(backupLedger, cfg.ProtectedContainers);
+            }
+
             return backup.Version == cfg.Version &&
                    backup.KdfIterations == cfg.KdfIterations &&
                    string.Equals(backup.Salt, cfg.Salt, StringComparison.Ordinal) &&
@@ -423,10 +717,14 @@ internal static class Store
                    backup.QaKdfIterations == cfg.QaKdfIterations &&
                    SameIds(backup.QaQuestionIds, cfg.QaQuestionIds) &&
                    string.Equals(backup.QaWrappedSecret, cfg.QaWrappedSecret, StringComparison.Ordinal) &&
+                   string.Equals(backup.RkSalt, cfg.RkSalt, StringComparison.Ordinal) &&
+                   backup.RkKdfIterations == cfg.RkKdfIterations &&
+                   string.Equals(backup.RkWrappedSecret, cfg.RkWrappedSecret, StringComparison.Ordinal) &&
                    string.Equals(backup.SecretWrappedByDataKey, cfg.SecretWrappedByDataKey,
                        StringComparison.Ordinal) &&
                    string.Equals(backup.DataKeyWrappedBySecret, cfg.DataKeyWrappedBySecret,
-                       StringComparison.Ordinal);
+                       StringComparison.Ordinal) &&
+                   ledgerSame;
         }
         catch (Exception)
         {
@@ -443,30 +741,149 @@ internal static class Store
         return true;
     }
 
-    // ---------- 索引 ----------
+    private static bool SameProtectedEntries(List<ProtectedEntry>? a, List<ProtectedEntry>? b)
+    {
+        a ??= new List<ProtectedEntry>();
+        b ??= new List<ProtectedEntry>();
+        if (a.Count != b.Count) return false;
+        var setA = new HashSet<string>(a.Select(x => x.Id + "|" + x.Path), StringComparer.OrdinalIgnoreCase);
+        var setB = new HashSet<string>(b.Select(x => x.Id + "|" + x.Path), StringComparer.OrdinalIgnoreCase);
+        return setA.SetEquals(setB);
+    }
+
+    // ---------- 索引（A-05：明文头 + 加密 payload + 追加式 WAL） ----------
+
+    // 文件布局：magic(4) + version(2) + generation(8) + itemCount(4) + payloadLength(4) + headerMac(32) + payload
+    // 头部明文且受 MAC 保护：判断"哪个索引更新"和分配新代际都不必解密 payload。
+    private static readonly byte[] IndexMagic = { (byte)'F', (byte)'V', (byte)'X', (byte)'5' };
+    private static readonly byte[] WalMagic = { (byte)'F', (byte)'V', (byte)'W', (byte)'5' };
+    private const int IndexFormatVersion = 1;
+    private const int HeaderFixedSize = 4 + 2 + 8 + 4 + 4 + 32;
+    private const int MaxPayloadBytes = 64 * 1024 * 1024;
+    private const int WalCompactRecords = 64;
+    private const int WalCompactBytes = 512 * 1024;
+    private const int WalCompactDeltaBytes = 128 * 1024;
+
+    private sealed class IndexHeader
+    {
+        public long Generation;
+        public int ItemCount;
+        public int PayloadLength;
+    }
+
+    /// <summary>WAL 记录：一代增量（新增/更新 + 删除）。</summary>
+    private sealed class WalEnvelope
+    {
+        public int V { get; set; } = 1;
+        public long Generation { get; set; }
+        public List<VaultItem> Upserts { get; set; } = new();
+        public List<string> Removes { get; set; } = new();
+    }
+
+    private sealed class IndexDelta
+    {
+        public List<VaultItem> Upserts { get; } = new();
+        public List<string> Removes { get; } = new();
+        public int Count => Upserts.Count + Removes.Count;
+    }
 
     public static List<VaultItem> LoadIndex(byte[] encKey, byte[] macKey) =>
         LoadIndex(encKey, macKey, out _);
 
+    /// <summary>Q-16：读取某个索引文件的代际；新格式只读 54 字节头，读不到返回 -1。</summary>
+    public static long ReadIndexGeneration(string path, byte[] encKey, byte[] macKey)
+    {
+        try
+        {
+            long generation;
+            if (TryReadHeader(path, macKey, out var header)) generation = header!.Generation;
+            else generation = ReadLegacyIndex(path, encKey, macKey).Generation;
+
+            // 主索引的代际要算上 WAL：增量记录的代际比快照头更新
+            if (string.Equals(path, AppPaths.IndexFile, StringComparison.OrdinalIgnoreCase))
+                generation = Math.Max(generation, PeekWalLastGeneration(macKey));
+            return generation;
+        }
+        catch (Exception) { return -1; }
+    }
+
+    /// <summary>A-05：只读明文头（含头 MAC 校验），不触碰 payload。测试与健康检查用。</summary>
+    public static bool TryReadIndexHeader(string path, byte[] macKey, out long generation, out int itemCount,
+        out int payloadLength)
+    {
+        generation = -1;
+        itemCount = 0;
+        payloadLength = 0;
+        try
+        {
+            if (!TryReadHeader(path, macKey, out var header)) return false;
+            generation = header!.Generation;
+            itemCount = header.ItemCount;
+            payloadLength = header.PayloadLength;
+            return true;
+        }
+        catch (Exception) { return false; }
+    }
+
     /// <summary>
     /// 读取主索引与备份，取代际较新的一个；主索引损坏时自动回退。
-    /// 只有“备份实际读取成功”后才置 usedBackup。
+    /// 只有“备份实际读取成功”后才置 usedBackup。读出的状态再叠加 WAL 增量。
     /// </summary>
     public static List<VaultItem> LoadIndex(byte[] encKey, byte[] macKey, out bool usedBackup)
     {
-        usedBackup = false;
+        var (env, used) = LoadBaseIndex(encKey, macKey);
+        usedBackup = used;
+        var merged = ReplayWal(env.Generation, env.Items, encKey, macKey, out _, out _, out _);
+        return merged;
+    }
+
+    private static (IndexEnvelope Env, bool UsedBackup) LoadBaseIndex(byte[] encKey, byte[] macKey)
+    {
+        bool hasMain = File.Exists(AppPaths.IndexFile);
+        bool hasBackup = File.Exists(AppPaths.IndexBackup);
+        if (!hasMain && !hasBackup)
+            return (new IndexEnvelope(), false);
+
+        long gMain = PeekGeneration(AppPaths.IndexFile, macKey);
+        long gBackup = PeekGeneration(AppPaths.IndexBackup, macKey);
+
+        // 两个头都读得出来：只解密较新的那个（A-05 的主要收益）
+        if (hasMain && hasBackup && gMain >= 0 && gBackup >= 0)
+        {
+            var first = gBackup > gMain ? AppPaths.IndexBackup : AppPaths.IndexFile;
+            var second = ReferenceEquals(first, AppPaths.IndexFile) ? AppPaths.IndexBackup : AppPaths.IndexFile;
+            Exception? firstError = null;
+            try
+            {
+                var env = ReadIndex(first, encKey, macKey);
+                return (env, first == AppPaths.IndexBackup);
+            }
+            catch (Exception ex) when (IsIndexError(ex)) { firstError = ex; }
+
+            try
+            {
+                var env = ReadIndex(second, encKey, macKey);
+                return (env, second == AppPaths.IndexBackup);
+            }
+            catch (Exception ex) when (IsIndexError(ex))
+            {
+                throw FailIndexLoad(firstError, ex);
+            }
+        }
+
+        // 头部不可读（旧格式、损坏、密钥不符）时退回原逻辑：逐个解密后比代际
         IndexEnvelope? primary = null;
         IndexEnvelope? backup = null;
         Exception? primaryError = null;
         Exception? backupError = null;
 
-        if (File.Exists(AppPaths.IndexFile))
+        if (hasMain)
         {
             try { primary = ReadIndex(AppPaths.IndexFile, encKey, macKey); }
             catch (Exception ex) when (IsIndexError(ex)) { primaryError = ex; }
         }
 
-        if (File.Exists(AppPaths.IndexBackup))
+        if (hasBackup)
         {
             try { backup = ReadIndex(AppPaths.IndexBackup, encKey, macKey); }
             catch (Exception ex) when (IsIndexError(ex)) { backupError = ex; }
@@ -474,26 +891,32 @@ internal static class Store
 
         if (primary == null && backup == null)
         {
+            // 竞争窗口里文件被删掉：按"没有索引"处理，交给上层走重建
             if (!File.Exists(AppPaths.IndexFile) && !File.Exists(AppPaths.IndexBackup))
-                return new List<VaultItem>();
-
-            var cause = primaryError ?? backupError;
-            // 只有"读到内容但认证/解析失败"才算损坏；纯权限/占用故障应转成可重试的不可读状态
-            bool permanent = IsPermanentIndexError(primaryError) || IsPermanentIndexError(backupError);
-            if (!permanent && cause is UnauthorizedAccessException or IOException)
-                throw new UnauthorizedAccessException("索引文件当前无法读取（权限不足或被占用）。", cause);
-
-            throw new CryptographicException("索引文件已损坏，且没有可用备份。", cause);
+                return (new IndexEnvelope(), false);
+            throw FailIndexLoad(primaryError, backupError);
         }
 
-        IndexEnvelope chosen = primary!;
+        var chosen = primary!;
+        bool usedBackup = false;
         if (backup != null && (primary == null || backup.Generation > primary.Generation))
         {
             chosen = backup;
             usedBackup = true;
         }
 
-        return chosen.Items;
+        return (chosen, usedBackup);
+    }
+
+    private static Exception FailIndexLoad(Exception? first, Exception? second)
+    {
+        var cause = first ?? second;
+        // 只有"读到内容但认证/解析失败"才算损坏；纯权限/占用故障应转成可重试的不可读状态
+        bool permanent = IsPermanentIndexError(first) || IsPermanentIndexError(second);
+        if (!permanent && cause is UnauthorizedAccessException or IOException)
+            return new UnauthorizedAccessException("索引文件当前无法读取（权限不足或被占用）。", cause);
+
+        return new CryptographicException("索引文件已损坏，且没有可用备份。", cause);
     }
 
     private static bool IsIndexError(Exception ex) =>
@@ -505,7 +928,97 @@ internal static class Store
         ex is CryptographicException || ex is JsonException || ex is InvalidDataException ||
         ex is FormatException || ex is ArgumentException;
 
+    /// <summary>只读头拿代际；读不出（旧格式/损坏/密钥不符）返回 -1。</summary>
+    private static long PeekGeneration(string path, byte[] macKey)
+    {
+        try { return TryReadHeader(path, macKey, out var header) ? header!.Generation : -1; }
+        catch (Exception) { return -1; }
+    }
+
+    private static bool TryReadHeader(string path, byte[] macKey, out IndexHeader? header)
+    {
+        header = null;
+        if (!File.Exists(path)) return false;
+
+        byte[] buf = new byte[HeaderFixedSize];
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            if (fs.Length < HeaderFixedSize) return false;
+            int read = 0;
+            while (read < buf.Length)
+            {
+                int n = fs.Read(buf, read, buf.Length - read);
+                if (n <= 0) return false;
+                read += n;
+            }
+        }
+
+        if (!buf.AsSpan(0, 4).SequenceEqual(IndexMagic)) return false;
+
+        int version = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(4, 2));
+        if (version != IndexFormatVersion)
+            throw new InvalidDataException("索引格式版本不受支持。");
+
+        long generation = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(6, 8));
+        int itemCount = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(14, 4));
+        int payloadLength = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(18, 4));
+        if (payloadLength <= 0 || payloadLength > MaxPayloadBytes || itemCount < 0)
+            throw new InvalidDataException("索引头部长度非法。");
+
+        var mac = HMACSHA256.HashData(macKey, buf.AsSpan(0, 22));
+        if (!CryptographicOperations.FixedTimeEquals(mac, buf.AsSpan(22, 32)))
+            throw new CryptographicException("索引头校验失败（密钥已变更或文件损坏）。");
+
+        header = new IndexHeader
+        {
+            Generation = generation,
+            ItemCount = itemCount,
+            PayloadLength = payloadLength
+        };
+        return true;
+    }
+
     private static IndexEnvelope ReadIndex(string path, byte[] encKey, byte[] macKey)
+    {
+        if (!TryReadHeader(path, macKey, out var header))
+            return ReadLegacyIndex(path, encKey, macKey);
+
+        byte[] all = ReadAllBytesWithRetry(path);
+        if (all.Length < HeaderFixedSize + header!.PayloadLength)
+            throw new InvalidDataException("索引文件被截断。");
+
+        byte[] container = all.AsSpan(HeaderFixedSize, header.PayloadLength).ToArray();
+        byte[] raw = Crypto.DecryptBytes(container, encKey, macKey);
+        return new IndexEnvelope
+        {
+            Generation = header.Generation,
+            Items = ParseItemsPayload(raw, header.ItemCount)
+        };
+    }
+
+    private static List<VaultItem> ParseItemsPayload(byte[] raw, int expectedCount)
+    {
+        List<VaultItem> items;
+        try
+        {
+            items = JsonSerializer.Deserialize<List<VaultItem>>(raw, JsonOpts)
+                    ?? throw new InvalidDataException("索引内容为空。");
+        }
+        catch (JsonException)
+        {
+            var env = JsonSerializer.Deserialize<IndexEnvelope>(raw, JsonOpts)
+                      ?? throw new InvalidDataException("索引内容为空。");
+            items = env.Items ?? new List<VaultItem>();
+        }
+
+        var valid = SanitizeItems(items);
+        if (expectedCount > 0 && expectedCount != valid.Count)
+            Audit.Log("index", "count-mismatch=" + expectedCount + "/" + valid.Count);
+        return valid;
+    }
+
+    /// <summary>2.6.0 及更早的格式：整个文件就是一个加密容器。</summary>
+    private static IndexEnvelope ReadLegacyIndex(string path, byte[] encKey, byte[] macKey)
     {
         var raw = Crypto.DecryptBytes(ReadAllBytesWithRetry(path), encKey, macKey);
         IndexEnvelope env;
@@ -522,20 +1035,25 @@ internal static class Store
             env = new IndexEnvelope { Generation = 0, Items = legacy };
         }
 
-        int before = env.Items.Count;
+        env.Items = SanitizeItems(env.Items ?? new List<VaultItem>());
+        return env;
+    }
+
+    private static List<VaultItem> SanitizeItems(List<VaultItem> items)
+    {
+        int before = items.Count;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var valid = new List<VaultItem>(env.Items.Count);
-        foreach (var item in env.Items)
+        var valid = new List<VaultItem>(items.Count);
+        foreach (var item in items)
         {
+            if (item == null) continue;
             if (!IsValidItem(item)) continue;
             if (!seen.Add(item.Id)) continue;
             valid.Add(item);
         }
         int dropped = before - valid.Count;
         if (dropped > 0) Audit.Log("index", "dropped=" + dropped);
-
-        env.Items = valid;
-        return env;
+        return valid;
     }
 
     private static bool IsValidItem(VaultItem x)
@@ -546,6 +1064,8 @@ internal static class Store
         if (string.IsNullOrWhiteSpace(x.ContainerPath) || !Path.IsPathFullyQualified(x.ContainerPath)) return false;
         if (x.Size < 0) return false;
         if (!IsValidHash(x.Sha256)) return false;
+        if (!IsValidHash(x.PayloadSha256)) return false;
+        if (!IsValidHash(x.ManifestHash)) return false;
 
         if (!string.IsNullOrEmpty(x.PendingPath))
         {
@@ -574,22 +1094,103 @@ internal static class Store
         }
     }
 
-    public static void SaveIndex(List<VaultItem> items, byte[] encKey, byte[] macKey)
+    /// <summary>
+    /// 保存索引（A-05）。内容变化较小且 WAL 没超阈值时只追加一条增量记录，
+    /// 否则写全量快照（明文头 + 加密 payload）并压缩/删除 WAL。
+    /// </summary>
+    public static void SaveIndex(List<VaultItem> items, byte[] encKey, byte[] macKey) =>
+        SaveIndex(items, null, encKey, macKey);
+
+    /// <summary>
+    /// Q-22：调用方（Persist）已经在同一把索引锁内读过磁盘状态时，可以把那份列表传进来，
+    /// 省掉保存路径里重复的一次 "解密 + JSON 解析 + WAL 回放"（5000 条约 26 ms）。
+    /// knownBase 必须是当前磁盘+WAL 的完整状态，且与本次保存处于同一把索引锁内。
+    /// </summary>
+    public static void SaveIndex(List<VaultItem> items, List<VaultItem>? knownBase, byte[] encKey, byte[] macKey)
     {
         AppPaths.EnsureRoot();
-        var env = new IndexEnvelope
+
+        IndexEnvelope? baseEnv = null;
+        bool usedBackup = false;
+        if (knownBase != null)
         {
-            Generation = NextGeneration(encKey, macKey),
-            Items = items
-        };
-        var raw = JsonSerializer.SerializeToUtf8Bytes(env, JsonOpts);
-        byte[] encrypted = Crypto.EncryptBytes(raw, encKey, macKey);
+            baseEnv = new IndexEnvelope { Generation = PeekMaxGeneration(macKey), Items = knownBase };
+        }
+        else
+        {
+            try
+            {
+                (baseEnv, usedBackup) = LoadBaseIndex(encKey, macKey);
+            }
+            catch (Exception ex)
+            {
+                // 主备都读不出（或密钥已变更）：退化为全量重写，不在这里抛
+                Audit.Log("index", "snapshot-fallback|" + ex.GetType().Name);
+            }
+        }
+
+        if (baseEnv != null)
+        {
+            // 没有任何索引文件（首次初始化）或只剩 WAL 时，必须落全量快照
+            bool haveBaseFile = File.Exists(AppPaths.IndexFile) || File.Exists(AppPaths.IndexBackup);
+            // 备份缺失/读不出时也要落快照：否则主备双副本会退化成"只有主索引 + WAL"
+            bool backupHealthy = PeekGeneration(AppPaths.IndexBackup, macKey) >= 0;
+            var merged = ReplayWal(baseEnv.Generation, baseEnv.Items, encKey, macKey,
+                out long walGen, out long walBytes, out int walRecords);
+
+            // 主索引损坏、靠备份读出来的：立刻用全量快照修复主索引与备份
+            bool repairNeeded = usedBackup;
+            long generation = Math.Max(baseEnv.Generation, walGen) + 1;
+            var delta = BuildDelta(merged, items);
+            int deltaBytes = EstimateDeltaBytes(delta);
+
+            bool deltaFits = delta.Upserts.Count * 2 <= Math.Max(1, items.Count) &&
+                             deltaBytes <= WalCompactDeltaBytes &&
+                             walRecords + 1 < WalCompactRecords &&
+                             walBytes + deltaBytes + HeaderFixedSize < WalCompactBytes;
+
+            if (deltaFits && !repairNeeded && haveBaseFile && backupHealthy)
+            {
+                try
+                {
+                    AppendWal(BuildWalRecord(delta, generation, encKey, macKey));
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Audit.Log("index", "wal-append-fail|" + ex.GetType().Name);
+                }
+            }
+
+            WriteSnapshot(items, generation, encKey, macKey);
+            TryDeleteWal();
+            return;
+        }
+
+        WriteSnapshot(items, PeekMaxGeneration(macKey) + 1, encKey, macKey);
+        TryDeleteWal();
+    }
+
+    /// <summary>
+    /// 强制写全量快照（主索引 + 同内容备份）并清掉 WAL。
+    /// 解锁、健康检查修复、改密后都走这里，保证主备双副本始终同代际。
+    /// </summary>
+    public static void SaveIndexSnapshot(List<VaultItem> items, byte[] encKey, byte[] macKey)
+    {
+        AppPaths.EnsureRoot();
+        long generation = PeekMaxGeneration(macKey) + 1;
+        WriteSnapshot(items, generation, encKey, macKey);
+        TryDeleteWal();
+    }
+
+    private static void WriteSnapshot(List<VaultItem> items, long generation, byte[] encKey, byte[] macKey)    {
+        byte[] file = BuildIndexFile(items, generation, items.Count, encKey, macKey);
 
         // 先写主索引，再写同内容备份；备份失败时删除旧备份，避免回退到过期记录
-        WriteAtomic(AppPaths.IndexFile, encrypted);
+        WriteAtomic(AppPaths.IndexFile, file);
         try
         {
-            WriteAtomic(AppPaths.IndexBackup, encrypted);
+            WriteAtomic(AppPaths.IndexBackup, file);
         }
         catch (Exception ex)
         {
@@ -598,28 +1199,250 @@ internal static class Store
         }
     }
 
+    private static byte[] BuildIndexFile(List<VaultItem> items, long generation, int itemCount,
+        byte[] encKey, byte[] macKey)
+    {
+        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(items, JsonOpts);
+        byte[] payload = Crypto.EncryptBytes(plain, encKey, macKey);
+        byte[] file = new byte[HeaderFixedSize + payload.Length];
+
+        IndexMagic.CopyTo(file, 0);
+        BinaryPrimitives.WriteUInt16LittleEndian(file.AsSpan(4, 2), IndexFormatVersion);
+        BinaryPrimitives.WriteInt64LittleEndian(file.AsSpan(6, 8), generation);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(14, 4), itemCount);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(18, 4), payload.Length);
+        HMACSHA256.HashData(macKey, file.AsSpan(0, 22)).CopyTo(file, 22);
+        payload.CopyTo(file, HeaderFixedSize);
+        return file;
+    }
+
+    private static byte[] BuildWalRecord(IndexDelta delta, long generation, byte[] encKey, byte[] macKey)
+    {
+        var envelope = new WalEnvelope
+        {
+            Generation = generation,
+            Upserts = delta.Upserts,
+            Removes = delta.Removes
+        };
+        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOpts);
+        byte[] payload = Crypto.EncryptBytes(plain, encKey, macKey);
+        byte[] record = new byte[HeaderFixedSize + payload.Length];
+
+        WalMagic.CopyTo(record, 0);
+        BinaryPrimitives.WriteUInt16LittleEndian(record.AsSpan(4, 2), IndexFormatVersion);
+        BinaryPrimitives.WriteInt64LittleEndian(record.AsSpan(6, 8), generation);
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(14, 4), delta.Count);
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(18, 4), payload.Length);
+        HMACSHA256.HashData(macKey, record.AsSpan(0, 22)).CopyTo(record, 22);
+        payload.CopyTo(record, HeaderFixedSize);
+        return record;
+    }
+
+    private static void AppendWal(byte[] record)
+    {
+        using var fs = new FileStream(AppPaths.IndexWal, FileMode.Append, FileAccess.Write, FileShare.None,
+            4096, FileOptions.WriteThrough);
+        fs.Write(record, 0, record.Length);
+        fs.Flush(true);
+    }
+
     /// <summary>
-    /// 代际必须单调递增：用墙钟 Ticks 时，系统时间回拨会让新索引比旧备份"更旧"，
-    /// LoadIndex 就会选错备份并触发误对账。
+    /// 把 WAL 里比主索引新的增量叠加到主索引上。尾部残缺（写到一半崩溃）只丢这一条；
+    /// 中间损坏（MAC/解密失败）停止回放并记审计，下次保存会用全量快照自愈。
     /// </summary>
-    private static long NextGeneration(byte[] encKey, byte[] macKey)
+    private static List<VaultItem> ReplayWal(long baseGeneration, List<VaultItem> baseItems,
+        byte[] encKey, byte[] macKey, out long lastGeneration, out long walBytes, out int recordCount)
+    {
+        lastGeneration = baseGeneration;
+        walBytes = 0;
+        recordCount = 0;
+
+        if (!File.Exists(AppPaths.IndexWal))
+            return new List<VaultItem>(baseItems);
+
+        byte[] all;
+        try { all = ReadAllBytesWithRetry(AppPaths.IndexWal); }
+        catch (Exception)
+        {
+            Audit.Log("index", "wal-read-fail");
+            return new List<VaultItem>(baseItems);
+        }
+
+        walBytes = all.Length;
+        var map = new Dictionary<string, VaultItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in baseItems) map[item.Id] = item;
+
+        int pos = 0;
+        bool stopped = false;
+        while (pos + HeaderFixedSize <= all.Length)
+        {
+            var span = all.AsSpan(pos);
+            if (!span[..4].SequenceEqual(WalMagic)) { stopped = true; break; }
+
+            int version = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(4, 2));
+            long generation = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(6, 8));
+            int count = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(14, 4));
+            int length = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(18, 4));
+            if (version != IndexFormatVersion || count < 0 || length <= 0 || length > MaxPayloadBytes)
+            {
+                stopped = true;
+                break;
+            }
+
+            // 尾部没写完：只丢这一条，前面的照常回放
+            if (pos + HeaderFixedSize + length > all.Length) break;
+
+            var mac = HMACSHA256.HashData(macKey, span[..22]);
+            if (!CryptographicOperations.FixedTimeEquals(mac, span.Slice(22, 32)))
+            {
+                Audit.Log("index", "wal-mac-fail");
+                stopped = true;
+                break;
+            }
+
+            WalEnvelope? record;
+            try
+            {
+                byte[] plain = Crypto.DecryptBytes(span.Slice(HeaderFixedSize, length).ToArray(), encKey, macKey);
+                record = JsonSerializer.Deserialize<WalEnvelope>(plain, JsonOpts);
+            }
+            catch (Exception)
+            {
+                Audit.Log("index", "wal-payload-fail");
+                stopped = true;
+                break;
+            }
+
+            if (record == null) { stopped = true; break; }
+
+            // 已经包含在主索引快照里的老记录直接跳过（压缩后残留的 WAL 就是这种情况）
+            if (record.Generation > lastGeneration)
+            {
+                foreach (var id in record.Removes) map.Remove(id);
+                foreach (var item in record.Upserts)
+                {
+                    if (!IsValidItem(item)) continue;
+                    map[item.Id] = item;
+                }
+                lastGeneration = record.Generation;
+            }
+
+            pos += HeaderFixedSize + length;
+            recordCount++;
+        }
+
+        if (stopped)
+            Audit.Log("index", "wal-stop-at=" + pos);
+
+        return map.Values.ToList();
+    }
+
+    private static IndexDelta BuildDelta(List<VaultItem> previous, List<VaultItem> next)
+    {
+        var delta = new IndexDelta();
+        var before = new Dictionary<string, VaultItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in previous) before[item.Id] = item;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in next)
+        {
+            seen.Add(item.Id);
+            if (!before.TryGetValue(item.Id, out var old) || !SameItem(old, item))
+                delta.Upserts.Add(item);
+        }
+
+        foreach (var id in before.Keys)
+            if (!seen.Contains(id)) delta.Removes.Add(id);
+
+        return delta;
+    }
+
+    private static bool SameItem(VaultItem a, VaultItem b) =>
+        a.Name == b.Name && a.OriginalPath == b.OriginalPath && a.IsDirectory == b.IsDirectory &&
+        a.Size == b.Size && a.HiddenAt == b.HiddenAt && a.ContainerPath == b.ContainerPath &&
+        a.Sha256 == b.Sha256 && a.PayloadSha256 == b.PayloadSha256 && a.ManifestHash == b.ManifestHash &&
+        a.Protected == b.Protected && a.PendingPath == b.PendingPath && a.Note == b.Note;
+
+    private static int EstimateDeltaBytes(IndexDelta delta)
+    {
+        int sum = 0;
+        foreach (var item in delta.Upserts)
+        {
+            sum += item.Name.Length + item.OriginalPath.Length + item.ContainerPath.Length +
+                   item.Note.Length + item.PendingPath.Length + 160;
+            if (sum > WalCompactDeltaBytes) return sum;
+        }
+        foreach (var id in delta.Removes) sum += id.Length + 8;
+        return sum;
+    }
+
+    /// <summary>所有已有索引/增量里的最大代际（只读头，不解密）。</summary>
+    private static long PeekMaxGeneration(byte[] macKey)
     {
         long max = 0;
         foreach (var path in new[] { AppPaths.IndexFile, AppPaths.IndexBackup })
         {
-            try
-            {
-                if (!File.Exists(path)) continue;
-                var raw = Crypto.DecryptBytes(ReadAllBytesWithRetry(path), encKey, macKey);
-                var env = JsonSerializer.Deserialize<IndexEnvelope>(raw, JsonOpts);
-                if (env != null && env.Generation > max) max = env.Generation;
-            }
-            catch (Exception)
-            {
-                // 读不出代际（损坏/旧密钥/旧格式）时忽略，按已知最大值继续
-            }
+            long g = PeekGeneration(path, macKey);
+            if (g > max) max = g;
         }
-        return max + 1;
+        return Math.Max(max, PeekWalLastGeneration(macKey));
+    }
+
+    private static long PeekWalLastGeneration(byte[] macKey) => ScanWal(macKey, out _, out _).LastGeneration;
+
+    /// <summary>WAL 里已落盘的记录数；只读头，不解密。</summary>
+    public static int WalRecordCount(byte[] macKey)
+    {
+        ScanWal(macKey, out int records, out _);
+        return records;
+    }
+
+    private static (long LastGeneration, long Bytes) ScanWal(byte[] macKey, out int recordCount, out long bytes)
+    {
+        recordCount = 0;
+        bytes = 0;
+        if (!File.Exists(AppPaths.IndexWal)) return (0, 0);
+
+        try
+        {
+            byte[] all = ReadAllBytesWithRetry(AppPaths.IndexWal);
+            bytes = all.Length;
+            int pos = 0;
+            long last = 0;
+            int records = 0;
+            while (pos + HeaderFixedSize <= all.Length)
+            {
+                var span = all.AsSpan(pos);
+                if (!span[..4].SequenceEqual(WalMagic)) break;
+                int version = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(4, 2));
+                long generation = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(6, 8));
+                int length = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(18, 4));
+                if (version != IndexFormatVersion || length <= 0 || length > MaxPayloadBytes) break;
+                if (pos + HeaderFixedSize + length > all.Length) break;
+                var mac = HMACSHA256.HashData(macKey, span[..22]);
+                if (!CryptographicOperations.FixedTimeEquals(mac, span.Slice(22, 32))) break;
+                if (generation > last) last = generation;
+                pos += HeaderFixedSize + length;
+                records++;
+            }
+
+            recordCount = records;
+            return (last, all.Length);
+        }
+        catch (Exception) { return (0, 0); }
+    }
+
+    private static void TryDeleteWal()
+    {
+        try
+        {
+            if (File.Exists(AppPaths.IndexWal)) File.Delete(AppPaths.IndexWal);
+        }
+        catch (Exception ex)
+        {
+            // 删不掉也不影响正确性：下次读会跳过"已包含在快照里"的旧记录
+            Audit.Log("index", "wal-delete-fail|" + ex.GetType().Name);
+        }
     }
 
     // ---------- 原子写 ----------
@@ -766,5 +1589,33 @@ internal static class Store
         {
             return false;
         }
+    }
+
+    // ---------- 容器临时文件（Q-08：写明属主，才能安全判活） ----------
+
+    /// <summary>容器写入中的临时文件：&lt;container&gt;.part.&lt;pid&gt;.&lt;启动Ticks&gt;.&lt;rand&gt;。</summary>
+    public static string NewPartPath(string container) =>
+        container + ".part." +
+        Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "." +
+        CurrentProcessStartTicks().ToString(CultureInfo.InvariantCulture) + "." +
+        Guid.NewGuid().ToString("N")[..6];
+
+    /// <summary>解析 part 文件名里的属主；旧格式（无 pid/ticks）返回 false。</summary>
+    public static bool TryParsePartOwner(string fileName, out int pid, out long startTicks)
+    {
+        pid = 0;
+        startTicks = 0;
+        int i = fileName.LastIndexOf(".part.", StringComparison.OrdinalIgnoreCase);
+        if (i < 0) return false;
+
+        string[] tail = fileName[(i + ".part.".Length)..].Split('.');
+        if (tail.Length < 3) return false;
+        if (!int.TryParse(tail[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out pid)) return false;
+        if (!long.TryParse(tail[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out startTicks))
+        {
+            pid = 0;
+            return false;
+        }
+        return pid > 0;
     }
 }

@@ -15,5 +15,14 @@ TestResults/
 *.tmp
 *.pdb
 
+# A-09：签名与更新通道的本地材料（私钥绝不进仓库）
+update-keys/
+update-keys-*/
+update-private*.pem
+*.pfx
+feed/
+feed-test/
+update-feed.txt
+
 # Agent tool state (not source)
 .workbuddy/

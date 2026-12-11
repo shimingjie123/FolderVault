@@ -1,4 +1,4 @@
-<#
+﻿<#
   FolderVault build helper.
 
   Usage:
@@ -6,16 +6,44 @@
     powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
     powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
     powershell -ExecutionPolicy Bypass -File .\build.ps1 -Dotnet D:\Develop\dotnet-sdk-10\dotnet.exe -Test
+    powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish -AllowDirty
+    powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Installer
+    powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Sign -Thumbprint <证书SHA1>
+    powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Sign -Pfx .\codesign.pfx -PfxPassword <密码>
 
   Requires .NET 10 SDK. The SDK baseline lives in global.json (10.0.100 + latestFeature),
   so any 10.0.1xx or newer feature band works.
 
   Note: a machine can have the .NET *runtime* on PATH but no SDK at all. That case is
   detected below; point -Dotnet at a real SDK installation if needed.
+
+  Publish traceability: build.ps1 records the git commit and dirty state in
+  dist\build-info.txt, cleans the output directory first, and warns if the published
+  ProductVersion does not contain the current commit. Use -AllowDirty only for local
+  verification builds; release builds should start from a clean tree.
+
+  Code signing (A-09): -Sign requires either a PFX file (-Pfx, optional -PfxPassword or
+  the FOLDERVAULT_PFX_PASSWORD environment variable so the password need not appear in
+  shell history) or a certificate thumbprint (-Thumbprint) already imported into
+  Cert:\CurrentUser\My. Signing happens before the SHA256 is computed, and the signature
+  is re-verified with Get-AuthenticodeSignature; a build without a key is recorded as
+  "Signed: no (unsigned)" rather than silently claiming otherwise.
+
+  Installer (A-07): -Installer compiles installer\FolderVault.iss into
+  dist\FolderVault-Setup-<version>.exe with ISCC.exe (Inno Setup 6.3+), and records the
+  installer name plus its SHA256 in dist\build-info.txt. The installer is always
+  unsigned; it installs per-user without administrator rights.
 #>
 param(
     [switch]$Test,
     [switch]$Publish,
+    [switch]$Installer,
+    [switch]$AllowDirty,
+    [switch]$Sign,
+    [string]$Pfx = "",
+    [string]$PfxPassword = "",
+    [string]$Thumbprint = "",
+    [string]$TimestampUrl = "http://timestamp.digicert.com",
     [string]$Output = "dist",
     [string]$Dotnet = ""
 )
@@ -24,6 +52,45 @@ $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $project = Join-Path $root "FolderVault.csproj"
+
+# A-09：定位 signtool（Windows SDK Signing Tools）。找不到就返回 $null，由调用方决定是否报错。
+function Find-SignTool {
+    $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    $bases = @(
+        (Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"),
+        (Join-Path $env:ProgramFiles "Windows Kits\10\bin")
+    )
+    foreach ($base in $bases) {
+        if ([string]::IsNullOrEmpty($base) -or -not (Test-Path -LiteralPath $base)) { continue }
+        $dirs = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending
+        foreach ($d in $dirs) {
+            $candidate = Join-Path $d.FullName "x64\signtool.exe"
+            if (Test-Path -LiteralPath $candidate) { return $candidate }
+        }
+    }
+    return $null
+}
+
+# A-07：定位 ISCC.exe（Inno Setup）。winget 装的是每用户版，所以先查 LOCALAPPDATA。
+function Find-Iscc {
+    $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    $bases = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6"),
+        (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6"),
+        (Join-Path $env:ProgramFiles "Inno Setup 6")
+    )
+    foreach ($base in $bases) {
+        if ([string]::IsNullOrEmpty($base) -or -not (Test-Path -LiteralPath $base)) { continue }
+        $candidate = Join-Path $base "ISCC.exe"
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $null
+}
 
 if ($Dotnet -ne "") {
     $dotnetExe = $Dotnet
@@ -37,6 +104,14 @@ if ($Dotnet -ne "") {
 
 if (-not (Test-Path $dotnetExe)) { throw "dotnet executable not found: $dotnetExe" }
 
+if ($Sign -and -not $Publish) {
+    throw "-Sign 只对 -Publish 的产物生效，请同时传 -Publish。"
+}
+
+if ($Installer -and -not $Publish) {
+    throw "-Installer 只对 -Publish 的产物生效，请同时传 -Publish。"
+}
+
 $sdks = & $dotnetExe --list-sdks
 if (-not $sdks) {
     throw ("No .NET SDK found at " + $dotnetExe + ". " +
@@ -44,13 +119,38 @@ if (-not $sdks) {
            "or pass -Dotnet <path to a real SDK dotnet.exe>.")
 }
 
+$commit = "unknown"
+$dirty = $false
+$git = Get-Command git -ErrorAction SilentlyContinue
+if ($git) {
+    try {
+        $commit = (& git -C $root rev-parse HEAD 2>$null | Select-Object -First 1).Trim()
+        $status = & git -C $root status --porcelain 2>$null
+        $dirty = (@($status | Where-Object { $_ -ne $null -and $_.Trim() -ne "" }).Count -gt 0)
+    } catch {
+        $commit = "unknown"
+        $dirty = $false
+    }
+}
+if ($dirty -and -not $AllowDirty) {
+    throw ("Working tree is dirty. Commit your changes first, or pass -AllowDirty " +
+           "for a local verification build.")
+}
+if ($dirty) { Write-Host "[build] WARNING: building from a dirty working tree (commit $commit)" -ForegroundColor Yellow }
+
 Write-Host ("[build] " + $dotnetExe) -ForegroundColor Cyan
 Write-Host ("[build] SDK " + (& $dotnetExe --version)) -ForegroundColor Cyan
+Write-Host ("[build] commit " + $commit + " dirty=" + $dirty) -ForegroundColor Cyan
 
 & $dotnetExe build $project -c Release --nologo -v q
 if ($LASTEXITCODE -ne 0) { throw "Build failed." }
 
 if ($Test) {
+    Write-Host "[test] unit (xUnit)" -ForegroundColor Cyan
+    & $dotnetExe test (Join-Path $root "tests\UnitTests\FolderVault.UnitTests.csproj") `
+        -c Release --nologo -v q
+    if ($LASTEXITCODE -ne 0) { throw "xUnit tests failed." }
+
     Write-Host "[test] core logic" -ForegroundColor Cyan
     & $dotnetExe run -c Release --project (Join-Path $root "tests\VaultTests.csproj")
     if ($LASTEXITCODE -ne 0) { throw "Core tests failed." }
@@ -63,6 +163,10 @@ if ($Test) {
 if ($Publish) {
     $outDir = Join-Path $root $Output
     Write-Host ("[publish] " + $outDir) -ForegroundColor Cyan
+    if (Test-Path $outDir) {
+        Remove-Item -LiteralPath $outDir -Recurse -Force
+    }
+
     & $dotnetExe publish $project -c Release -r win-x64 --self-contained true `
         --nologo -v q `
         -p:PublishSingleFile=true `
@@ -74,10 +178,110 @@ if ($Publish) {
     $exe = Join-Path $outDir "FolderVault.exe"
     if (-not (Test-Path $exe)) { throw "Published exe not found: $exe" }
 
+    # A-09：Authenticode 代码签名（可选）。没有私钥的构建（CI / 本地验证）明确记为未签名，
+    # 绝不伪造"已签名"状态；签名必须在算 SHA256 之前完成，否则哈希对不上发布包。
+    $signState = "no (unsigned)"
+    if ($Sign) {
+        $signtool = Find-SignTool
+        if (-not $signtool) {
+            throw ("找不到 signtool.exe。请安装 Windows SDK（Signing Tools），" +
+                   "或把 signtool 所在目录加入 PATH 后再试。")
+        }
+
+        $pwd = $PfxPassword
+        if ([string]::IsNullOrEmpty($pwd)) { $pwd = $env:FOLDERVAULT_PFX_PASSWORD }
+
+        if ($Pfx -ne "") {
+            if (-not (Test-Path -LiteralPath $Pfx)) { throw "找不到 PFX 证书：$Pfx" }
+            $signArgs = @("sign", "/fd", "SHA256", "/f", $Pfx)
+            if (-not [string]::IsNullOrEmpty($pwd)) { $signArgs += @("/p", $pwd) }
+        } elseif ($Thumbprint -ne "") {
+            $signArgs = @("sign", "/fd", "SHA256", "/sha1", $Thumbprint, "/s", "My")
+        } else {
+            throw "-Sign 需要 -Pfx <证书路径> 或 -Thumbprint <证书 SHA1>。本机没有证书时请不要加 -Sign。"
+        }
+
+        $signArgs += @("/tr", $TimestampUrl, "/td", "SHA256", $exe)
+        Write-Host ("[sign] " + $signtool) -ForegroundColor Cyan
+        & $signtool @signArgs
+        if ($LASTEXITCODE -ne 0) { throw "signtool 签名失败（退出码 $LASTEXITCODE）。" }
+
+        $sig = Get-AuthenticodeSignature -LiteralPath $exe
+        if ($sig.Status -ne "Valid") {
+            throw ("签名后校验未通过：" + $sig.Status + " " + $sig.StatusMessage +
+                   "。请检查时间戳服务是否可达、证书链是否完整。")
+        }
+        $signState = "yes (" + $sig.SignerCertificate.Subject + ")"
+        Write-Host ("[sign] " + $signState) -ForegroundColor Green
+    }
+
     $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
     Set-Content -Path (Join-Path $outDir "FolderVault.exe.sha256") `
         -Value ($hash + "  FolderVault.exe") -Encoding ASCII
+
+    $product = (Get-Item $exe).VersionInfo.ProductVersion
     Write-Host ("[publish] SHA256 " + $hash) -ForegroundColor Green
+    Write-Host ("[publish] ProductVersion " + $product) -ForegroundColor Green
+    if ($commit -ne "unknown" -and $commit.Length -ge 7 -and (-not $product.Contains($commit.Substring(0, 7)))) {
+        Write-Warning ("Published ProductVersion does not contain commit " + $commit.Substring(0, 7) + ".")
+    }
+
+    # A-07：安装器（Inno Setup）。安装器本身不做签名——个人自用没有代码签名证书，
+    # build-info.txt 里如实记为未签名，不跟着 -Sign 假装已签。
+    $installerLines = @()
+    if ($Installer) {
+        $iss = Join-Path $root "installer\FolderVault.iss"
+        if (-not (Test-Path -LiteralPath $iss)) { throw "找不到安装器脚本：$iss" }
+
+        $iscc = Find-Iscc
+        if (-not $iscc) {
+            throw ("找不到 ISCC.exe。请安装 Inno Setup 6.3 或更新版本" +
+                   "（winget install --id JRSoftware.InnoSetup -e），" +
+                   "或把 ISCC.exe 所在目录加入 PATH 后再试。")
+        }
+
+        $versionMatch = [regex]::Match((Get-Content -LiteralPath $project -Raw), '<Version>([^<]+)</Version>')
+        if (-not $versionMatch.Success) { throw "无法从 FolderVault.csproj 读取 <Version>。" }
+        $appVersion = $versionMatch.Groups[1].Value.Trim()
+
+        Write-Host ("[installer] " + $iscc) -ForegroundColor Cyan
+        $isccOutput = & $iscc "/DMyAppVersion=$appVersion" "/DSourceDir=$outDir" "/O$outDir" $iss 2>&1
+        $isccExit = $LASTEXITCODE
+        $isccOutput | ForEach-Object { Write-Host $_ }
+        if ($isccExit -ne 0) {
+            # ISCC.exe 的 FileVersion 是 0.0.0.0，没法可靠判断版本，只能在失败时给出方向。
+            throw ("安装器编译失败（退出码 " + $isccExit + "）。" +
+                   "若报错提到未知指令或常量（x64compatible、{userpf}），说明 Inno Setup 低于 6.3，请升级后重试。")
+        }
+
+        $setup = Join-Path $outDir ("FolderVault-Setup-" + $appVersion + ".exe")
+        if (-not (Test-Path -LiteralPath $setup)) { throw "安装器产物缺失：$setup" }
+
+        $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash
+        $setupName = Split-Path -Leaf $setup
+        Set-Content -Path ($setup + ".sha256") `
+            -Value ($setupHash + "  " + $setupName) -Encoding ASCII
+        Write-Host ("[installer] SHA256 " + $setupHash) -ForegroundColor Green
+
+        $installerLines = @(
+            "Installer: $setupName"
+            "InstallerSHA256: $setupHash"
+            "InstallerSigned: no (unsigned)"
+        )
+    }
+
+    $builtAt = Get-Date -Format o
+    $sdkVersion = (& $dotnetExe --version | Select-Object -First 1)
+    $info = @(
+        "Commit: $commit"
+        "Dirty: $dirty"
+        "BuiltAt: $builtAt"
+        "SDK: $sdkVersion"
+        "SHA256: $hash"
+        "ProductVersion: $product"
+        "Signed: $signState"
+    ) + $installerLines
+    Set-Content -Path (Join-Path $outDir "build-info.txt") -Value $info -Encoding UTF8
 }
 
 Write-Host "[done]" -ForegroundColor Green

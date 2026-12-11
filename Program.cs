@@ -12,6 +12,17 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
+        // Q-10：全局异常兜底。以前 UI 线程异常会直接"程序停止工作"，既没有崩溃报告也没有下一步指引。
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => HandleCrash(e.Exception, "ui-thread");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            HandleCrash(e.ExceptionObject as Exception, "unhandled");
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            HandleCrash(e.Exception, "unobserved-task");
+            e.SetObserved();
+        };
+
         try
         {
             Audit.Log("startup", Application.ProductVersion);
@@ -26,7 +37,9 @@ internal static class Program
                     return 0;
 
                 case "--unregister":
-                    ShellMenu.Unregister();
+                    // 安装器卸载时会带上自己的 exe 路径：只清掉指向本安装的注册项，
+                    // 免得把同一台机器上便携版（另一处安装）还在用的右键菜单一起删掉。
+                    ShellMenu.Unregister(args.Length > 1 ? args[1] : null);
                     return 0;
 
                 case "--hide":
@@ -53,9 +66,11 @@ internal static class Program
 
                 default:
                     if (!AcquireUiInstance()) return 0;
-                    // 单实例确认后再清理，避免第二个实例误删第一实例正在使用的明文副本
-                    WarnCleanup(VaultService.CleanupLeftovers());
-                    return UiCommand();
+                    // 单实例确认后再清理，避免第二个实例误删第一实例正在使用的明文副本。
+                    // Q-11：清理失败不再单独弹窗，并入启动报告一起呈现。
+                    int cleanupFailed = VaultService.CleanupLeftovers();
+                    HardenVaults();
+                    return UiCommand(cleanupFailed);
             }
         }
         catch (Exception ex)
@@ -63,6 +78,23 @@ internal static class Program
             MessageBox.Show(ex.Message, "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
+    }
+
+    /// <summary>Q-10：写崩溃日志并给出"数据安全 + 下一步"的明确说明。</summary>
+    private static void HandleCrash(Exception? ex, string source)
+    {
+        if (ex == null) return;
+        string path = CrashReporter.WriteLog(ex, source);
+        try
+        {
+            MessageBox.Show(
+                "程序遇到了意外错误，已停止当前操作。\n\n" +
+                "你的加密文件没有被改动；下次启动时程序会自动检查并收尾未完成的操作。\n\n" +
+                (path.Length > 0 ? "诊断信息已保存到：\n" + path + "\n\n" : "") +
+                "如果反复出现，请把这个文件发给开发者，或用「工具 → 导出诊断信息」补充上下文。",
+                "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        catch (Exception) { }
     }
 
     private static void WarnCleanup(int failed)
@@ -73,6 +105,27 @@ internal static class Program
                         "程序已保留现场并写入审计日志。确认不再需要这些明文后，可手动删除 " +
                         Path.Combine(Path.GetTempPath(), "FolderVault") + " 下的对应目录。",
             "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    /// <summary>Q-01：启动时把保险箱目录与容器收紧为仅当前账户可访问（只需提示一次，收紧后不再弹）。</summary>
+    private static void HardenVaults()
+    {
+        HardenReport report;
+        try { report = VaultService.HardenVaultDirectories(); }
+        catch (Exception) { return; }
+        if (!report.HasWork) return;
+
+        foreach (var n in report.Hardened) Audit.Log("harden", "ok|" + n);
+        foreach (var n in report.Failed) Audit.Log("harden", "failed|" + n);
+
+        var lines = new List<string>();
+        lines.AddRange(report.Hardened);
+        lines.AddRange(report.Failed);
+        MessageBox.Show(string.Join("\n\n", lines) +
+                        "\n\n保险箱目录现在只允许当前账户访问（本机管理员与 SYSTEM 除外）。" +
+                        "如果某个备份软件需要读取容器，请把它加入排除列表，或改用「导出配置恢复副本」。",
+            "FolderVault · 保险箱权限", MessageBoxButtons.OK,
+            report.Failed.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
     }
 
     private static int HideCommand(string[] paths)
@@ -108,7 +161,7 @@ internal static class Program
                 {
                     ct.ThrowIfCancellationRequested();
                     progress.Report($"正在处理 {++done}/{targets.Length}：{Path.GetFileName(p.TrimEnd('\\'))}");
-                    var r = svc.Hide(p, ct);
+                    var r = svc.Hide(p, ct: ct);
                     if (r.Ok) okList.Add(Path.GetFileName(r.Path.TrimEnd('\\')));
                     else failList.Add(Path.GetFileName(p.TrimEnd('\\')) + " —— " + r.Message);
                     warningList.AddRange(r.Warnings);
@@ -184,7 +237,7 @@ internal static class Program
                 {
                     ct.ThrowIfCancellationRequested();
                     progress.Report($"正在处理 {++done}/{targets.Length}：{Path.GetFileName(p.TrimEnd('\\'))}");
-                    var r = svc.ProtectInPlace(p, ct);
+                    var r = svc.ProtectInPlace(p, ct: ct);
                     if (r.Ok) okList.Add(Path.GetFileName(r.Path.TrimEnd('\\')));
                     else failList.Add(Path.GetFileName(p.TrimEnd('\\')) + " —— " + r.Message);
                     warningList.AddRange(r.Warnings);
@@ -236,6 +289,7 @@ internal static class Program
         {
             var r = unlock ? FileLock.Unlock(path) : FileLock.Lock(path);
             if (!r.Ok) failed++;
+            else LockLedger.QueuePending(path, !unlock); // Q-19：无密钥进程先排队，主程序解锁后并入台账
             messages.Add((r.Ok ? "完成" : "失败") + "：" + Path.GetFileName(path.TrimEnd('\\')) +
                          "\n" + r.Message);
         }
@@ -283,19 +337,24 @@ internal static class Program
         {
             BusyForm.Run(null, "正在解密并打开…",
                 () => opened = svc.OpenProtectedContainer(path, out isDir));
-            svc.Launch(opened, isDir);
+            VaultService.Launch(opened, isDir);
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ErrorGuide.Explain(ex, "打开"), "FolderVault",
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            ErrorCardForm.Show(null, ex, "打开");
             return 1;
         }
 
-        MessageBox.Show(
+        string work = Path.GetDirectoryName(opened) ?? opened;
+        var keep = MessageBox.Show(
             "已打开，临时明文位于：\n" + opened + "\n\n" +
-            "这是临时副本，修改不会写回 .fvlock。下次启动 FolderVault 时会尝试清理。",
-            "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            "这是临时副本，修改不会写回 .fvlock。\n\n" +
+            "是：保留这份临时副本（不再自动清理，需手动删除）\n" +
+            "否：交给下次启动清理（若仍被其他程序占用，会保留）",
+            "FolderVault", MessageBoxButtons.YesNo, MessageBoxIcon.Information,
+            MessageBoxDefaultButton.Button2);
+        if (keep == DialogResult.Yes)
+            VaultService.KeepOpenDirs(new[] { work });
         return 0;
     }
 
@@ -350,8 +409,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ErrorGuide.Explain(ex, "恢复"), "FolderVault",
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            ErrorCardForm.Show(null, ex, "恢复");
             return 1;
         }
     }
@@ -426,127 +484,209 @@ internal static class Program
         return false;
     }
 
-    /// <summary>解锁后先做崩溃恢复，再清历史暂存残留。</summary>
-    private static void RunRecovery(VaultService svc)
+    /// <summary>
+    /// Q-11：把启动阶段的所有异常汇总成一页报告。
+    /// 以前最多会连弹 8+ 个 MessageBox，用户只能一路点确定；无异常时完全不弹窗。
+    /// </summary>
+    private sealed class StartupReport
     {
+        private readonly List<(string Title, string Detail, bool Warning)> _items = new();
+
+        public int Warnings { get; private set; }
+        public bool HasItems => _items.Count > 0;
+
+        public void Add(string title, string detail, bool warning)
+        {
+            _items.Add((title, detail, warning));
+            if (warning) Warnings++;
+        }
+
+        public void Show(string caption)
+        {
+            if (_items.Count == 0) return;
+
+            var lines = new List<string>();
+            if (Warnings > 0) lines.Add($"有 {Warnings} 项需要你留意：");
+            lines.Add("");
+
+            int i = 0;
+            foreach (var (title, detail, warning) in _items)
+            {
+                i++;
+                lines.Add((warning ? "⚠ " : "• ") + title);
+                if (!string.IsNullOrWhiteSpace(detail)) lines.Add(detail.TrimEnd());
+                if (i < _items.Count) lines.Add("");
+            }
+
+            MessageBox.Show(string.Join("\n", lines), caption, MessageBoxButtons.OK,
+                Warnings > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+        }
+    }
+
+    /// <summary>解锁后先做崩溃恢复，再清历史暂存残留。</summary>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1859:Use concrete types when possible for improved performance",
+        Justification = "A-06：UI 与命令行层只依赖 IVaultService，反向指定实现类型会让接口失去意义。")]
+    private static void RunRecovery(IVaultService svc, int cleanupFailed = 0)
+    {
+        var report = new StartupReport();
         try
         {
-            var report = svc.RecoverAll();
+            var rec = svc.RecoverAll();
             svc.SweepPending(out int sweepFailed);
 
-            if (report.AnyActivity)
+            if (rec.AnyActivity)
             {
-                string msg = string.Join("\n", report.Messages.Take(12));
-                if (report.Messages.Count > 12) msg += $"\n…共 {report.Messages.Count} 条";
-                if (report.Corrupt.Count > 0)
-                    msg += "\n\n另有 " + report.Corrupt.Count + " 个恢复日志无法解析，已原样保留。";
+                string msg = string.Join("\n", rec.Messages.Take(12));
+                if (rec.Messages.Count > 12) msg += $"\n…共 {rec.Messages.Count} 条";
+                if (rec.Corrupt.Count > 0)
+                    msg += "\n\n另有 " + rec.Corrupt.Count + " 个恢复日志无法解析，已原样保留。";
+                if (rec.Uncleaned.Count > 0)
+                    msg += "\n\n有 " + rec.Uncleaned.Count + " 个恢复日志已处理完却删不掉（文件被占用或权限不足）：\n" +
+                           string.Join("\n", rec.Uncleaned.Take(5)) +
+                           "\n这些日志会一直挡住改密与恢复。关闭占用程序后，用「工具 → 健康检查」重试清理。";
                 if (!string.IsNullOrWhiteSpace(msg))
                 {
-                    MessageBox.Show((report.Conflicts > 0 ? "检测到需要人工处理的恢复记录：\n\n" : "已完成崩溃恢复：\n\n") + msg,
-                        "FolderVault", MessageBoxButtons.OK,
-                        report.Conflicts > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                    report.Add(
+                        rec.Conflicts > 0 ? "检测到需要人工处理的恢复记录" : "已完成崩溃恢复",
+                        msg,
+                        rec.Conflicts > 0 || rec.Uncleaned.Count > 0);
                 }
+            }
+
+            if (cleanupFailed > 0)
+            {
+                report.Add("有临时明文目录未能自动清理",
+                    $"有 {cleanupFailed} 个临时明文目录未能自动清理（可能仍被其他程序占用，或含有打开后被编辑过的内容）。\n" +
+                    "程序已保留现场并写入审计日志。确认不再需要这些明文后，可手动删除 " +
+                    Path.Combine(Path.GetTempPath(), "FolderVault") + " 下的对应目录。",
+                    true);
             }
 
             if (sweepFailed > 0)
             {
-                MessageBox.Show($"有 {sweepFailed} 项暂存副本或已失效的索引记录未能自动清理，已保留现场。\n" +
-                                "请确认相关文件未被其他程序占用后重试。",
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                report.Add("部分暂存副本未能自动清理",
+                    $"有 {sweepFailed} 项暂存副本或已失效的索引记录未能自动清理，已保留现场。\n" +
+                    "请确认相关文件未被其他程序占用后重试。",
+                    true);
             }
 
             if (svc.ConfigRestoredFromBackup)
-            {
-                MessageBox.Show("主配置文件损坏，已从同内容备份恢复。", "FolderVault",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+                report.Add("主配置文件损坏，已从同内容备份恢复", "", true);
 
             if (svc.RotationManifestCleanupFailed)
             {
-                MessageBox.Show("主密码轮换已完成，但轮换清单 rotate.json 未能删除。\n\n" +
-                                "请手动删除：" + RotationManifest.FilePath + "\n" +
-                                "否则旧密码仍可能从该文件恢复新数据密钥。",
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                report.Add("轮换清单 rotate.json 未能删除",
+                    "主密码轮换已完成，但轮换清单未能删除。\n请手动删除：" + RotationManifest.FilePath +
+                    "\n否则旧密码仍可能从该文件恢复新数据密钥。",
+                    true);
             }
 
             if (svc.KdfUpgradeFailed)
             {
-                MessageBox.Show("配置文件的密钥派生参数升级失败（可能权限不足或磁盘空间不足）。\n\n" +
-                                "本次仍可正常使用；下次解锁会自动重试。如果反复出现，请检查数据目录权限和磁盘空间。",
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                report.Add("密钥派生参数升级失败",
+                    "配置文件的密钥派生参数升级失败（可能权限不足或磁盘空间不足）。\n" +
+                    "本次仍可正常使用；下次解锁会自动重试。如果反复出现，请检查数据目录权限和磁盘空间。",
+                    true);
             }
 
             if (svc.IndexUnreadable)
             {
-                MessageBox.Show("索引文件当前无法读取（权限不足或被其他程序占用）。\n\n" +
-                                "为防止新操作覆盖既有记录，隐藏/恢复/删除/改密已暂停。\n" +
-                                "请检查 %LOCALAPPDATA%\\FolderVault 的权限、关闭占用程序后重新启动。",
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                report.Add("索引文件当前无法读取",
+                    "索引文件当前无法读取（权限不足或被其他程序占用）。\n" +
+                    "为防止新操作覆盖既有记录，隐藏/恢复/删除/改密已暂停。\n" +
+                    "请检查 %LOCALAPPDATA%\\FolderVault 的权限、关闭占用程序后重新启动。",
+                    true);
             }
 
             // 损坏优先于“已从备份恢复”：两者同时出现时不能误报为恢复成功
             if (svc.IndexDamaged)
             {
-                MessageBox.Show("索引已损坏且没有可用备份。\n\n容器文件仍完整保存在各磁盘的 .fvaulthide 目录中，" +
-                                "请用「工具 → 从容器重建索引」恢复列表。",
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                report.Add("索引已损坏且没有可用备份",
+                    "容器文件仍完整保存在各磁盘的保险箱目录（.fvaulthide*）中，" +
+                    "请用「工具 → 从容器重建索引」恢复列表。",
+                    true);
             }
             else if (svc.IndexRestoredFromBackup)
             {
-                string extra = svc.IndexRepairFailed
-                    ? "\n\n但修复持久化失败，下次启动可能再次提示；请检查磁盘空间/权限。"
-                    : "";
-                MessageBox.Show("主索引文件损坏，已自动从同代备份恢复。" + extra,
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                report.Add("主索引文件损坏，已自动从同代备份恢复",
+                    svc.IndexRepairFailed
+                        ? "但修复持久化失败，下次启动可能再次提示；请检查磁盘空间/权限。"
+                        : "",
+                    true);
             }
 
             if (svc.IndexMissing)
             {
-                MessageBox.Show("主索引和备份文件都不存在。\n\n" +
-                                "容器仍完整保存在保险箱目录中，但为防止新操作覆盖旧记录，隐藏/恢复/删除/改密已暂停。\n" +
-                                "请用「工具 → 从容器重建索引」恢复列表。",
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                report.Add("主索引和备份文件都不存在",
+                    "容器仍完整保存在保险箱目录中，但为防止新操作覆盖旧记录，隐藏/恢复/删除/改密已暂停。\n" +
+                    "请用「工具 → 从容器重建索引」恢复列表。",
+                    true);
             }
 
             if (svc.IndexRepairFailed && !svc.IndexRestoredFromBackup)
             {
-                MessageBox.Show("索引备份修复失败，主索引当前仍可用。请检查磁盘空间和权限，避免主索引日后损坏时无备份可回退。",
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                report.Add("索引备份修复失败",
+                    "主索引当前仍可用。请检查磁盘空间和权限，避免主索引日后损坏时无备份可回退。",
+                    true);
             }
 
             if (svc.IndexReconciled > 0)
             {
-                MessageBox.Show($"从备份恢复时发现 {svc.IndexReconciled} 条记录的容器已不存在（可能已恢复或删除），已自动剔除。",
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                report.Add("已自动剔除失效记录",
+                    $"从备份恢复时发现 {svc.IndexReconciled} 条记录的容器已不存在（可能已恢复或删除），已自动剔除。",
+                    false);
             }
 
             if (Audit.LastWriteFailed)
             {
-                MessageBox.Show("审计日志写入失败，安全事件可能无法记录。请检查数据目录权限和磁盘空间。",
-                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                report.Add("审计日志写入失败",
+                    "安全事件可能无法记录。请检查数据目录权限和磁盘空间。",
+                    true);
+            }
+
+            if (svc.LedgerDamaged)
+            {
+                report.Add("加密的文件登记表无法解开",
+                    "配置文件里的 .fvlock 登记表无法解密（配置可能被替换，或与其他数据不配套）。\n" +
+                    "为避免改密时漏掉 .fvlock，相关操作已暂停。建议先用「工具 → 从容器重建索引」确认数据，" +
+                    "再考虑导入正确的配置恢复副本。",
+                    true);
+            }
+            else if (svc.LedgerMigrated)
+            {
+                report.Add("已把旧版明文登记表升级为加密存储",
+                    "配置文件里不再保存 .fvlock 的明文路径。",
+                    false);
             }
         }
         catch (Exception ex)
         {
-            MessageBox.Show("启动恢复未能完成：" + ex.Message +
-                            "\n\n在确认恢复记录前，请勿隐藏、恢复或删除数据。",
-                "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            report.Add("启动恢复未能完成",
+                ex.Message + "\n\n在确认恢复记录前，请勿隐藏、恢复或删除数据。",
+                true);
             Audit.Log("recover", "startup-fail|" + ex.GetType().Name);
         }
+
+        report.Show("FolderVault · 启动报告");
     }
 
-    private static int UiCommand()
+    private static int UiCommand(int cleanupFailed = 0)
     {
+        // Q-24：首次启动先讲清楚怎么用、密码要注意什么、怎么留后路（只弹一次）
+        WizardForm.TryShowOnce();
+
         var svc = EnsureUnlocked();
         if (svc == null) return 3;
 
-        RunRecovery(svc);
+        RunRecovery(svc, cleanupFailed);
 
         // 程序被移动过或注册项缺失/指向错误时，按真实命令行解析结果纠正
         try
         {
             string exe = Environment.ProcessPath ?? Application.ExecutablePath;
             if (ShellMenu.NeedsRepair(exe)) ShellMenu.Register(exe);
+            // Q-24：右键菜单与快捷方式联动——程序挪位置后，已存在的快捷方式一起纠正
+            Shortcuts.RepairIfMoved(exe);
         }
         catch (Exception) { }
 
@@ -574,7 +714,7 @@ internal static class Program
             MessageBox.Show(
                 $"检测到程序正从{where}运行。\n\n" +
                 "保险箱数据不在程序旁边：配置与索引保存在本机 %LOCALAPPDATA%\\FolderVault，" +
-                "加密容器保存在各固定磁盘的 .fvaulthide 目录。\n\n" +
+                "加密容器保存在各固定磁盘的保险箱目录（每个 Windows 账户各一份）。\n\n" +
                 "换一台电脑后，同一个 U 盘上的程序无法解密原来的数据，" +
                 "除非你同时带走了 config.json 和对应的 .fv 容器。\n\n" +
                 "建议：把 FolderVault 复制到本机固定磁盘运行，U 盘只用来携带 .fvlock 和配置备份。",
@@ -601,45 +741,47 @@ internal static class Program
 
                 string? pwd = PasswordForm.AskSetPassword();
                 if (pwd == null) return null;
-                var created = VaultService.Create(pwd);
+                VaultService? created = null;
+                // 600k PBKDF2 + 配置/索引落盘，放后台进度框，避免首启窗口假死
+                BusyForm.Run(null, "正在创建保险箱…", () => created = VaultService.Create(pwd));
                 TryRegisterMenu();
-                OfferSecurityQuestions(created);
+                OfferRecoveryKey(created!);
                 return created;
             }
 
             string? error = null;
             int attempt = 0;
             int recoveryCancels = 0;
-            // 没设置密保时不显示“找回”按钮：点进去只会被告知“未设置”，等于把用户引到死路
+            // 没设置找回方式时不显示对应按钮：点进去只会被告知“未设置”，等于把用户引到死路
             bool hasSecurityQuestions = VaultService.TryGetSecurityQuestionIds(out _);
+            bool hasRecoveryKey = VaultService.TryGetRecoveryKeyConfigured();
             while (attempt < 3)
             {
-                string? pwd = PasswordForm.AskUnlock(error, hasSecurityQuestions, out bool recoveryRequested);
-                if (recoveryRequested)
+                string? pwd = PasswordForm.AskUnlock(error, hasSecurityQuestions, hasRecoveryKey,
+                    out UnlockRecovery recovery);
+                if (recovery != UnlockRecovery.None)
                 {
-                    var recovered = SecurityQuestionsForm.TryRecoverPassword();
+                    var recovered = recovery == UnlockRecovery.RecoveryKey
+                        ? RecoveryKeyForm.TryRecoverPassword()
+                        : SecurityQuestionsForm.TryRecoverPassword();
                     if (recovered != null)
                     {
                         Audit.Log("unlock", "recovered");
                         return recovered;
                     }
                     if (++recoveryCancels >= 3) return null;
-                    error = "密保找回未完成，请输入主密码。";
+                    error = "密码找回未完成，请输入主密码。";
                     continue;
                 }
                 if (pwd == null) { Audit.Log("unlock", "cancel"); return null; }
 
+                // 解锁本身也包含 600k 次 PBKDF2 和索引读写；统一放后台进度框。
+                // 有未完成的改密轮换时，这里还可能重加密大量容器。
                 VaultService? svc = null;
-                if (File.Exists(RotationManifest.FilePath))
-                {
-                    // 未完成的改密轮换可能重加密大量容器，显示进度而不是让窗口假死
-                    BusyForm.Run(null, "正在完成上次未结束的主密码轮换…",
-                        () => svc = VaultService.TryUnlock(pwd));
-                }
-                else
-                {
-                    svc = VaultService.TryUnlock(pwd);
-                }
+                string unlockText = File.Exists(RotationManifest.FilePath)
+                    ? "正在完成上次未结束的主密码轮换…"
+                    : "正在解锁保险箱…";
+                BusyForm.Run(null, unlockText, () => svc = VaultService.TryUnlock(pwd));
 
                 if (svc != null) { Audit.Log("unlock", "ok"); return svc; }
 
@@ -651,7 +793,8 @@ internal static class Program
                 if (attempt >= 3)
                 {
                     MessageBox.Show("密码错误次数过多，已退出。\n\n" +
-                                    "如果确实记不清了，重新启动后可以点「使用密保问题找回」（前提是设置过密保）。",
+                                    "如果确实记不清了，重新启动后可以点「用恢复密钥找回」或「使用密保问题找回」" +
+                                    "（前提是设置过其中一种）。",
                         "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return null;
                 }
@@ -672,17 +815,18 @@ internal static class Program
         }
     }
 
-    private static void OfferSecurityQuestions(VaultService svc)
+    private static void OfferRecoveryKey(IVaultService svc)
     {
         var choice = MessageBox.Show(
-            "是否为保险箱设置密保问题？\n\n" +
-            "设置后，忘记主密码时可以凭答案重置密码。\n" +
-            "密保问题是父亲、母亲、自己的名字，答案支持中文。\n" +
-            "但密保答案可能被离线猜测，安全性低于主密码；请使用准确、稳定的内容，并牢记填写方式。\n\n" +
-            "也可以稍后在主界面底部状态栏点击「未设置密保问题，点击设置」，或在「工具 → 设置/更新密保问题」中设置。",
-            "设置密保问题", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
-            MessageBoxDefaultButton.Button2);
-        if (choice == DialogResult.Yes) SecurityQuestionsForm.ShowSetup(null, svc);
+            "是否为保险箱准备一条后路？\n\n" +
+            "推荐现在生成一张「恢复密钥」：12 位、抄在一张纸上即可。忘记主密码时，用它可以把保险箱重新打开。\n" +
+            "• 它比密保问题更难猜，也不会因为“答案记错写法”而失效；\n" +
+            "• 程序只显示一次，请当场抄好，不要截图发给别人。\n\n" +
+            "也可以稍后在主界面底部点「未设置恢复密钥，点击设置」，或在「工具 → 设置恢复密钥」中生成。\n" +
+            "密保问题仍在「工具 → 设置/更新密保问题」中，可与恢复密钥同时使用。",
+            "设置恢复密钥", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button1);
+        if (choice == DialogResult.Yes) RecoveryKeyForm.ShowSetup(null, svc);
     }
 
     private static void TryRegisterMenu()

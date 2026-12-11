@@ -28,17 +28,67 @@ internal static class UiSmoke
         {
             var svc = VaultService.Create("smoke123456");
 
+            // A-06：UI 只依赖 IVaultService，不再直接绑定实现类
+            Check("服务实现 IVaultService", typeof(IVaultService).IsAssignableFrom(typeof(VaultService)));
+            Check("接口只暴露只读清单",
+                typeof(IVaultService).GetProperty("Items")?.PropertyType == typeof(IReadOnlyList<VaultItem>));
+            Check("接口不暴露密钥材料",
+                typeof(IVaultService).GetProperty("EncKey") == null &&
+                typeof(IVaultService).GetProperty("MacKey") == null);
+            var mainCtor = typeof(MainForm)
+                .GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                .Single(c => c.GetParameters().Length == 1);
+            Check("主界面构造接受接口", mainCtor.GetParameters()[0].ParameterType == typeof(IVaultService));
+            Check("主界面字段为接口类型",
+                typeof(MainForm).GetField("_svc", BindingFlags.NonPublic | BindingFlags.Instance)?.FieldType ==
+                typeof(IVaultService));
+            Check("健康检查页与锁管理页接受接口",
+                typeof(HealthForm).GetMethod("Show", BindingFlags.Public | BindingFlags.Static)!
+                    .GetParameters()[1].ParameterType == typeof(IVaultService) &&
+                typeof(LockManagerForm).GetMethod("Show", BindingFlags.Public | BindingFlags.Static)!
+                    .GetParameters()[1].ParameterType == typeof(IVaultService));
+
             using var form = new MainForm(svc);
             form.CreateControl();
             form.PerformLayout();
             Check("主窗口构建成功", true);
             Check("标题正确", form.Text.Contains("FolderVault"));
             Check("菜单已挂载", form.MainMenuStrip != null && form.MainMenuStrip.Items.Count == 4);
+            var toolsMenu = form.MainMenuStrip?.Items.OfType<ToolStripMenuItem>()
+                .FirstOrDefault(x => (x.Text ?? "").Contains("工具", StringComparison.Ordinal));
+            Check("工具菜单包含台账/日志维护入口",
+                toolsMenu != null && toolsMenu.DropDownItems.Cast<ToolStripItem>().Any(x =>
+                    (x.Text ?? "").Contains("扫描并登记", StringComparison.Ordinal) ||
+                    (x.Text ?? "").Contains("清理离线磁盘", StringComparison.Ordinal) ||
+                    (x.Text ?? "").Contains("处理恢复日志", StringComparison.Ordinal)));
+            Check("工具菜单包含诊断导出与入口集成",
+                toolsMenu != null && toolsMenu.DropDownItems.Cast<ToolStripItem>().Any(x =>
+                    (x.Text ?? "").Contains("导出诊断信息", StringComparison.Ordinal)) &&
+                toolsMenu.DropDownItems.Cast<ToolStripItem>().Any(x =>
+                    (x.Text ?? "").Contains("入口与集成", StringComparison.Ordinal)));
+            Check("工具菜单包含健康检查与锁管理",
+                toolsMenu != null && toolsMenu.DropDownItems.Cast<ToolStripItem>().Any(x =>
+                    (x.Text ?? "").Contains("健康检查", StringComparison.Ordinal)) &&
+                toolsMenu.DropDownItems.Cast<ToolStripItem>().Any(x =>
+                    (x.Text ?? "").Contains("防误删锁管理", StringComparison.Ordinal)));
+            var helpMenu = form.MainMenuStrip?.Items.OfType<ToolStripMenuItem>()
+                .FirstOrDefault(x => (x.Text ?? "").Contains("帮助", StringComparison.Ordinal));
+            Check("帮助菜单包含卸载与清理向导",
+                helpMenu != null && helpMenu.DropDownItems.Cast<ToolStripItem>().Any(x =>
+                    (x.Text ?? "").Contains("卸载与清理向导", StringComparison.Ordinal)));
+            Check("帮助菜单包含检查更新（A-09，默认不联网）",
+                helpMenu != null && helpMenu.DropDownItems.Cast<ToolStripItem>().Any(x =>
+                    (x.Text ?? "").Contains("检查更新", StringComparison.Ordinal)));
+            var badFeed = UpdateCheck.CheckFromFeed("http://example.com/feed/", "-----BEGIN PUBLIC KEY-----", "2.10.0");
+            Check("非 https 更新源被拒绝且不发起请求",
+                !badFeed.Ok && badFeed.Url == null && badFeed.Headline.Contains("不可用", StringComparison.Ordinal));
 
             var list = (ListView)typeof(MainForm)
                 .GetField("_list", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .GetValue(form)!;
-            Check("列表 5 列", list.Columns.Count == 5);
+            Check("列表 6 列（含备注）", list.Columns.Count == 6 &&
+                list.Columns.Cast<ColumnHeader>().Any(c => c.Text.Contains("备注", StringComparison.Ordinal)));
+            Check("列表支持多选（Q-07 批量）", list.MultiSelect);
             Check("初始 0 行", list.Items.Count == 0);
 
             string f = Path.Combine(src, "机密 文件.txt");
@@ -52,7 +102,156 @@ internal static class UiSmoke
             Check("首行类型为文件", list.Items[0].SubItems[1].Text == "文件");
             Check("首行原路径正确", list.Items[0].SubItems[3].Text == f);
 
+            // Q-07：主界面必须有"添加到保险箱"入口，且不依赖资源管理器右键
+            var allButtons = AllControls(form).OfType<Button>().ToList();
+            Check("主界面提供添加到保险箱入口", allButtons.Any(b => b.Text.Contains("添加")));
+
+            string addFile = Path.Combine(src, "add-entry.txt");
+            File.WriteAllText(addFile, "add-entry-content");
+            var addModeType = typeof(MainForm).GetNestedType("AddMode", BindingFlags.NonPublic)!;
+            var runAdd = typeof(MainForm).GetMethod("RunAdd", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var okList = new List<string>();
+            var failList = new List<string>();
+            var warnList = new List<string>();
+            runAdd.Invoke(form, new object?[]
+            {
+                Enum.ToObject(addModeType, 0),   // Hide
+                new List<string> { addFile },
+                okList, failList, warnList,
+                CancellationToken.None,
+                new Progress<string>(_ => { })
+            });
+            Check("主界面入口可完成隐藏",
+                okList.Count == 1 && failList.Count == 0 && !File.Exists(addFile));
+
+            typeof(MainForm).GetMethod("RefreshList", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .Invoke(form, null);
+            Check("主界面添加后列表变为 2 行", list.Items.Count == 2);
+
             form.Close();
+
+            // A-06 第二步：长操作走 await，不再用 ShowDialog/GetResult 阻塞调用线程。
+            // 这里用真实消息循环验证：调用立即返回 Task、等待期间窗口仍可处理消息、结束后 owner 恢复可用。
+            using (var host = new Form { Text = "async-host", Width = 320, Height = 200 })
+            {
+                host.Show();
+                using var timer = new System.Windows.Forms.Timer { Interval = 10 };
+                int ticks = 0;
+                timer.Tick += (_, _) => ticks++;
+                timer.Start();
+
+                var progressTask = BusyForm.RunProgressAsync(host, "异步测试", (_, status, bytes) =>
+                {
+                    status.Report("正在测试…");
+                    bytes.Report(new ProgressInfo(5, 10, "测试"));
+                    Thread.Sleep(150);
+                });
+                Check("异步入口立即返回 Task", !progressTask.IsCompleted);
+                Check("等待期间 owner 被临时禁用", !host.Enabled);
+
+                while (!progressTask.IsCompleted)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+                timer.Stop();
+
+                Check("异步进度框正常完成", progressTask.GetAwaiter().GetResult());
+                Check("等待期间消息循环仍在处理（窗口不假死）", ticks > 0);
+                Check("完成后 owner 恢复可用", host.Enabled);
+
+                var cancelTask = BusyForm.RunCancellableAsync(host, "取消测试",
+                    (_, _) => throw new OperationCanceledException());
+                while (!cancelTask.IsCompleted)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+                Check("取消被识别为 false 而不是异常", !cancelTask.GetAwaiter().GetResult());
+                Check("取消后 owner 同样恢复可用", host.Enabled);
+
+                // 真实服务 + 真实字节进度：确认异步链路不只是能跑空动作
+                string busyFile = Path.Combine(src, "async-hide.txt");
+                File.WriteAllText(busyFile, "async-hide-content");
+                var hideTask = BusyForm.RunProgressAsync(host, "异步隐藏",
+                    (ct, _, bytes) => svc.Hide(busyFile, bytes, ct));
+                while (!hideTask.IsCompleted)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+                Check("异步进度链路可完成真实隐藏",
+                    hideTask.GetAwaiter().GetResult() && !File.Exists(busyFile));
+
+                host.Close();
+
+                // 架构守卫：这些入口必须保持 async（改回同步会在这里失败）
+                bool IsAsync(string name) =>
+                    typeof(MainForm).GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance)?
+                        .GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>() != null;
+                Check("打开/恢复/删除/改密/重建/解锁均为异步方法",
+                    new[] { "OpenSelected", "RestoreSelected", "DeleteSelected", "ChangePassword",
+                            "RebuildIndex", "LockNow", "CheckForUpdate" }.All(IsAsync));
+            }
+
+            // Q-24：入口与集成页 + 首次启动向导（全部落在临时目录，不碰真实桌面与注册表）
+            string entryDir = Path.Combine(src, "entries");
+            Directory.CreateDirectory(entryDir);
+            string deskLink = Path.Combine(entryDir, "desktop.lnk");
+            string startLink = Path.Combine(entryDir, "start.lnk");
+            WizardForm.DesktopLinkOverride = deskLink;
+            WizardForm.StartMenuLinkOverride = startLink;
+            WizardForm.SkipShellMenuRegister = true;
+            IntegrationForm.DesktopLinkOverride = deskLink;
+            IntegrationForm.StartMenuLinkOverride = startLink;
+            IntegrationForm.SkipShellMenuActions = true;
+
+            using (var integ = new IntegrationForm())
+            {
+                integ.CreateControl();
+                Check("入口页构建成功", integ.Controls.Count >= 8);
+                Check("入口页初始显示未创建", integ.DesktopStatusText.Contains("未创建"));
+            }
+
+            using (var wiz = new WizardForm())
+            {
+                wiz.CreateControl();
+                Check("向导共 5 步", wiz.StepCount == 5);
+                Check("向导从第 1 步开始", wiz.CurrentStep == 0);
+                wiz.Next();
+                Check("向导可前进", wiz.CurrentStep == 1);
+                wiz.Back();
+                Check("向导可后退", wiz.CurrentStep == 0);
+                for (int i = 0; i < 4; i++) wiz.Next();
+                Check("向导走到最后一步并应用选择", wiz.CurrentStep == 4 && wiz.Results.Count > 0);
+            }
+            Check("向导创建了桌面快捷方式", File.Exists(deskLink));
+            Check("向导创建了开始菜单条目", File.Exists(startLink));
+
+            WizardForm.MarkSeen();
+            Check("向导已写首次启动标记", File.Exists(AppPaths.FirstRunMarker));
+
+            using (var integ2 = new IntegrationForm())
+            {
+                integ2.CreateControl();
+                Check("入口页显示已创建", integ2.DesktopStatusText.Contains("已创建"));
+            }
+
+            string other = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+            if (File.Exists(other))
+            {
+                Shortcuts.Create(deskLink, other, null, out _);
+                using var integ3 = new IntegrationForm();
+                integ3.CreateControl();
+                Check("入口页识别指向错误的快捷方式", integ3.DesktopStatusText.Contains("需要修复"));
+            }
+
+            WizardForm.DesktopLinkOverride = null;
+            WizardForm.StartMenuLinkOverride = null;
+            WizardForm.SkipShellMenuRegister = false;
+            IntegrationForm.DesktopLinkOverride = null;
+            IntegrationForm.StartMenuLinkOverride = null;
+            IntegrationForm.SkipShellMenuActions = false;
 
             var pwdType = typeof(PasswordForm);
             foreach (var confirm in new[] { true, false })
@@ -83,6 +282,46 @@ internal static class UiSmoke
                     buttons.All(b => pfRecovery.ClientRectangle.Contains(b.Bounds)));
             }
 
+            // A-03：同时提供两种找回方式时，三个按钮都要在客户区内且互不重叠
+            var bothCtor = pwdType.GetConstructor(
+                BindingFlags.NonPublic | BindingFlags.Instance, null,
+                new[] { typeof(string), typeof(string), typeof(bool), typeof(string), typeof(bool), typeof(bool) },
+                null)!;
+            using (var pfBoth = (Form)bothCtor.Invoke(new object?[] { "标题", "提示", false, null, true, true })!)
+            {
+                pfBoth.CreateControl();
+                var buttons = pfBoth.Controls.OfType<Button>().ToList();
+                var sq = buttons.FirstOrDefault(b => b.Text.Contains("密保"));
+                var rk = buttons.FirstOrDefault(b => b.Text.Contains("恢复密钥"));
+                var ok = buttons.FirstOrDefault(b => b.Text == "确定");
+                Check("解锁框同时提供密保与恢复密钥入口", sq != null && rk != null && ok != null);
+                Check("三个找回/确定按钮互不重叠",
+                    sq != null && rk != null && ok != null &&
+                    !sq.Bounds.IntersectsWith(rk.Bounds) &&
+                    !sq.Bounds.IntersectsWith(ok.Bounds) &&
+                    !rk.Bounds.IntersectsWith(ok.Bounds));
+                Check("三按钮都在客户区内",
+                    new[] { sq, rk, ok }.All(b => b != null && pfBoth.ClientRectangle.Contains(b.Bounds)));
+            }
+
+            // A-03：恢复密钥的两个表单只构建不显示
+            var rkShowType = typeof(RecoveryKeyForm);
+            var rkShowCtor = rkShowType.GetConstructor(
+                BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(string) }, null)!;
+            using (var rkForm = (Form)rkShowCtor.Invoke(new object?[] { "0123-4567-89AB" })!)
+            {
+                rkForm.CreateControl();
+                Check("恢复密钥展示页构建成功", rkForm.Controls.Count >= 8);
+            }
+            var rkInputType = typeof(RecoveryKeyInputForm);
+            var rkInputCtor = rkInputType.GetConstructor(
+                BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(string) }, null)!;
+            using (var rkInput = (Form)rkInputCtor.Invoke(new object?[] { null })!)
+            {
+                rkInput.CreateControl();
+                Check("恢复密钥找回页构建成功", rkInput.Controls.Count >= 10);
+            }
+
             var sqType = typeof(SecurityQuestionsForm);
             var sqCtor = sqType.GetConstructor(
                 BindingFlags.NonPublic | BindingFlags.Instance, null,
@@ -104,10 +343,39 @@ internal static class UiSmoke
             Check("足够长的强口令通过", !(bool)isWeak.Invoke(null, new object[] { "Correct-Horse-9Battery" })!);
             Check("首尾空格的密码被拒绝",
                 !PasswordForm.ValidateNewPassword(" Correct-Horse-9 ", null, out _));
-            Check("不足 8 位的密码被拒绝",
-                !PasswordForm.ValidateNewPassword("Ab1!xyz", null, out _));
-            Check("8 位以上普通密码通过",
-                PasswordForm.ValidateNewPassword("Zx7-Kite-42", null, out _));
+            Check("不足 12 位的密码被拒绝",
+                !PasswordForm.ValidateNewPassword("Ab1!xyz1234", null, out _));
+            Check("12 位以上普通密码通过",
+                PasswordForm.ValidateNewPassword("Zx7-Kite-4219", null, out _));
+            Check("12 位纯数字可用",
+                PasswordForm.ValidateNewPassword("739184620517", null, out _));
+
+            var strength = typeof(PasswordForm).GetMethod("EvaluateStrength",
+                BindingFlags.NonPublic | BindingFlags.Static)!;
+            int ScoreOf(string p)
+            {
+                object r = strength.Invoke(null, new object[] { p })!;
+                return (int)r.GetType().GetField("Item1")!.GetValue(r)!;
+            }
+            Check("强度评估：短密码低分", ScoreOf("abc") <= 1);
+            Check("强度评估：长密码高分", ScoreOf("Correct-Horse-9Battery") >= 3);
+            Check("强度评估：弱口令被压低", ScoreOf("password1234") <= 1);
+
+            // P1 新增页面：只构建不显示，确认布局代码不会抛异常
+            foreach (var (type, args, label) in new (Type, object?[], string)[]
+                     {
+                         (typeof(HealthForm), new object?[] { svc }, "健康检查页"),
+                         (typeof(LockManagerForm), new object?[] { svc }, "锁管理页"),
+                         (typeof(UninstallForm), new object?[] { svc }, "卸载向导"),
+                         (typeof(BatchResultForm), new object?[] { "标题", "概要", new List<BatchRow>() }, "批量结果页")
+                     })
+            {
+                var ctor = type.GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance)
+                    .First(c => c.GetParameters().Length == args.Length);
+                using var uiForm = (Form)ctor.Invoke(args)!;
+                uiForm.CreateControl();
+                Check(label + "构建成功", uiForm.Controls.Count >= 3);
+            }
         }
         catch (Exception ex)
         {
@@ -118,6 +386,7 @@ internal static class UiSmoke
         {
             TryDelete(data);
             TryDelete(src);
+            TryDelete(vaultRoot);
         }
 
         Console.WriteLine(_fail == 0 ? "\nUI SMOKE PASS" : $"\nUI SMOKE FAIL ({_fail})");
@@ -128,6 +397,15 @@ internal static class UiSmoke
     {
         if (ok) Console.WriteLine("  [PASS] " + name);
         else { _fail++; Console.WriteLine("  [FAIL] " + name); }
+    }
+
+    private static IEnumerable<Control> AllControls(Control root)
+    {
+        foreach (Control c in root.Controls)
+        {
+            yield return c;
+            foreach (var child in AllControls(c)) yield return child;
+        }
     }
 
     private static void TryDelete(string dir)
