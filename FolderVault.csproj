@@ -19,6 +19,9 @@
     <DebugType>portable</DebugType>
     <DebugSymbols>true</DebugSymbols>
     <Deterministic>true</Deterministic>
+    <!-- 远端仓库是 SHA-256：SourceLink 只接受 40 位 SHA-1 提交哈希，遇到 64 位哈希会直接让构建失败。
+         个人自用构建不需要 source link；提交号仍由源码管理查询写进 ProductVersion（build-info.txt 照常记录）。 -->
+    <EnableSourceLink>false</EnableSourceLink>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
   </PropertyGroup>

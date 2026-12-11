@@ -27,6 +27,9 @@ P3 第二项：**A-07 安装器**。目标只有一个——用户不用再去 `
   避免 `.iss` 与随包文件悄悄腐化。
 - **编码修正**：`build.ps1` 与 `tools\update-sign.ps1` 补上 UTF-8 BOM。原先是无 BOM 的 UTF-8，
   Windows PowerShell 5.1 会按 ANSI 读，中文串里的引号被吃掉导致整份脚本解析失败（`pwsh` 不受影响，所以 CI 没暴露）。
+- **构建兼容 SHA-256 仓库**：远端仓库是 SHA-256 格式，而 SDK 自带的 SourceLink 只接受 40 位 SHA-1 提交哈希，
+  遇到 64 位哈希会直接让构建失败；已在 `FolderVault.csproj` 关闭 SourceLink（`EnableSourceLink=false`），
+  提交号仍由源码管理查询写进 ProductVersion 与 `build-info.txt`。
 
 ### 约定
 
