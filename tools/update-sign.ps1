@@ -132,6 +132,6 @@ Write-Host @"
 
 下一步：
 1. 把 update.json 与 update.json.sig 放到 HTTPS 目录（清单地址 + /update.json）。
-2. 把 update.pub 放到发布包同目录，或构建前复制到源码根目录以便内嵌。
+2. 把 update.pub 放到发布包同目录，或构建前复制到工程目录 src\FolderVault\ 以便内嵌。
 3. 客户端「帮助 → 检查更新」或数据目录 update-feed.txt 指向该地址即可。
 "@ -ForegroundColor Cyan

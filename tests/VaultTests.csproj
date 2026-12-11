@@ -13,36 +13,36 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\Crypto.cs" />
-    <Compile Include="..\ErrorGuide.cs" />
-    <Compile Include="..\Store.cs" />
-    <Compile Include="..\Journal.cs" />
-    <Compile Include="..\Container.cs" />
-    <Compile Include="..\ContainerV3.cs" />
-    <Compile Include="..\Audit.cs" />
-    <Compile Include="..\SecurityUtil.cs" />
-    <Compile Include="..\SecurityQuestions.cs" />
-    <Compile Include="..\RecoveryKey.cs" />
-    <Compile Include="..\VaultService.*.cs" />
-    <Compile Include="..\IVaultService.cs" />
-    <Compile Include="..\UpdateCheck.cs" />
-    <Compile Include="..\FileLock.cs" />
-    <Compile Include="..\ShellNative.cs" />
-    <Compile Include="..\Shortcuts.cs" />
-    <Compile Include="..\PasswordPolicy.cs" />
-    <Compile Include="..\Progress.cs" />
-    <Compile Include="..\ItemQuery.cs" />
-    <Compile Include="..\LockLedger.cs" />
-    <Compile Include="..\LockService.cs" />
-    <Compile Include="..\Uninstall.cs" />
-    <Compile Include="..\ShellMenu.cs" />
-    <Compile Include="..\HealthCheck.cs" />
-    <Compile Include="..\EnvironmentCheck.cs" />
-    <Compile Include="..\BatchOps.cs" />
-    <Compile Include="..\PipeStream.cs" />
-    <Compile Include="..\Rotation.cs" />
-    <Compile Include="..\VaultService.cs" />
-    <Compile Include="..\ConfigImport.cs" />
+    <Compile Include="..\src\FolderVault\Core\Crypto.cs" />
+    <Compile Include="..\src\FolderVault\UI\ErrorGuide.cs" />
+    <Compile Include="..\src\FolderVault\Core\Store.cs" />
+    <Compile Include="..\src\FolderVault\Core\Journal.cs" />
+    <Compile Include="..\src\FolderVault\Core\Container.cs" />
+    <Compile Include="..\src\FolderVault\Core\ContainerV3.cs" />
+    <Compile Include="..\src\FolderVault\Core\Audit.cs" />
+    <Compile Include="..\src\FolderVault\Core\SecurityUtil.cs" />
+    <Compile Include="..\src\FolderVault\Core\SecurityQuestions.cs" />
+    <Compile Include="..\src\FolderVault\Core\RecoveryKey.cs" />
+    <Compile Include="..\src\FolderVault\Services\VaultService.*.cs" />
+    <Compile Include="..\src\FolderVault\Services\IVaultService.cs" />
+    <Compile Include="..\src\FolderVault\Services\UpdateCheck.cs" />
+    <Compile Include="..\src\FolderVault\Services\FileLock.cs" />
+    <Compile Include="..\src\FolderVault\Shell\ShellNative.cs" />
+    <Compile Include="..\src\FolderVault\Shell\Shortcuts.cs" />
+    <Compile Include="..\src\FolderVault\Core\PasswordPolicy.cs" />
+    <Compile Include="..\src\FolderVault\Core\Progress.cs" />
+    <Compile Include="..\src\FolderVault\Core\ItemQuery.cs" />
+    <Compile Include="..\src\FolderVault\Services\LockLedger.cs" />
+    <Compile Include="..\src\FolderVault\Services\LockService.cs" />
+    <Compile Include="..\src\FolderVault\Services\Uninstall.cs" />
+    <Compile Include="..\src\FolderVault\Shell\ShellMenu.cs" />
+    <Compile Include="..\src\FolderVault\Services\HealthCheck.cs" />
+    <Compile Include="..\src\FolderVault\Services\EnvironmentCheck.cs" />
+    <Compile Include="..\src\FolderVault\Services\BatchOps.cs" />
+    <Compile Include="..\src\FolderVault\Core\PipeStream.cs" />
+    <Compile Include="..\src\FolderVault\Core\Rotation.cs" />
+    <Compile Include="..\src\FolderVault\Services\VaultService.cs" />
+    <Compile Include="..\src\FolderVault\Services\ConfigImport.cs" />
     <Compile Include="Program.cs" />
   </ItemGroup>
 

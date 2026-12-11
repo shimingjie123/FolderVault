@@ -51,7 +51,7 @@ param(
 $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$project = Join-Path $root "FolderVault.csproj"
+$project = Join-Path $root "src\FolderVault\FolderVault.csproj"
 
 # A-09：定位 signtool（Windows SDK Signing Tools）。找不到就返回 $null，由调用方决定是否报错。
 function Find-SignTool {

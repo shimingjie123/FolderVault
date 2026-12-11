@@ -1044,7 +1044,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish
 
 | 编号 | 落地内容 | 主要改动文件 |
 | --- | --- | --- |
-| Q-22 | 先补基准（`bench/Bench.csproj`：500/5000 条下的全量快照、增量保存、读取、2.7.0 基线、PBKDF2 与 AES 吞吐），再按数据做**唯一一处**定向优化：`Persist` 把锁内已读到的磁盘列表作为基线传给 `SaveIndex`，省掉保存前重复的解密 + JSON 解析 + WAL 回放。5000 条规模：一次操作索引成本 89 ms → **36 ms**（保存 46 → 6 ms）；500 条：27.7 → 14.2 ms | `Store.cs`（`SaveIndex(items, knownBase, …)`）、`VaultService.cs`（`Persist`）、`bench/Bench.csproj`（新增）、`bench/Bench.cs`（新增）、`docs/PERF_2.8.1_索引IO基准.md`（新增）、`tests/Program.cs` |
+| Q-22 | 先补基准（`bench/Bench.csproj`：500/5000 条下的全量快照、增量保存、读取、2.7.0 基线、PBKDF2 与 AES 吞吐），再按数据做**唯一一处**定向优化：`Persist` 把锁内已读到的磁盘列表作为基线传给 `SaveIndex`，省掉保存前重复的解密 + JSON 解析 + WAL 回放。5000 条规模：一次操作索引成本 89 ms → **36 ms**（保存 46 → 6 ms）；500 条：27.7 → 14.2 ms | `Store.cs`（`SaveIndex(items, knownBase, …)`）、`VaultService.cs`（`Persist`）、`bench/Bench.csproj`（新增）、`bench/Bench.cs`（新增）、`docs/perf/PERF_2.8.1_索引IO基准.md`（新增）、`tests/Program.cs` |
 
 经验与结论：
 

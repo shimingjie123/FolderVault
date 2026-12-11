@@ -2,7 +2,7 @@
 
 本地文件夹/文件的“右键加密 + 密码门禁 + 防误删锁定”工具。三种用法：把项目**移出原位并加密**（隐藏到保险箱）、在原位置生成 `.fvlock` 加密文件（加密文件/文件夹）、或用 NTFS 权限防止误删（不加密）。忘记主密码时，可用提前抄下的**恢复密钥**（推荐）或密保问题答案重置密码。
 
-当前版本 **2.13.0**（2026-12-10）：**A-07 安装器** 落地——提供每用户安装包（不需要管理员权限、桌面与开始菜单快捷方式、「程序和功能」里的卸载项），免安装便携版照常保留；安装包同样未签名。2.12.0 落地 **A-01 容器格式 v3**——元数据独立认证、内容 1 MiB 分块 AES-256-GCM，重建索引/扫描台账/改密预检只读 KB 级头部；哈希口径与 v2 完全一致，索引无需迁移，旧容器仍可读，改密轮换自动升级。2.11.0 完成 A-06 第二步（长操作 `await`）；2.10.x 补齐 A-09 工程化尾部；2.9.0 拆出 `IVaultService` 契约；2.8.1 索引采用「明文头 + 加密 payload + 增量 WAL」，5000 条规模下一次操作索引成本 89 ms → 36 ms（见 [索引 IO 基准](docs/PERF_2.8.1_索引IO基准.md)）；2.7.0 新增**恢复密钥**。
+当前版本 **2.13.0**（2026-12-10）：**A-07 安装器** 落地——提供每用户安装包（不需要管理员权限、桌面与开始菜单快捷方式、「程序和功能」里的卸载项），免安装便携版照常保留；安装包同样未签名。2.12.0 落地 **A-01 容器格式 v3**——元数据独立认证、内容 1 MiB 分块 AES-256-GCM，重建索引/扫描台账/改密预检只读 KB 级头部；哈希口径与 v2 完全一致，索引无需迁移，旧容器仍可读，改密轮换自动升级。2.11.0 完成 A-06 第二步（长操作 `await`）；2.10.x 补齐 A-09 工程化尾部；2.9.0 拆出 `IVaultService` 契约；2.8.1 索引采用「明文头 + 加密 payload + 增量 WAL」，5000 条规模下一次操作索引成本 89 ms → 36 ms（见 [索引 IO 基准](docs/perf/PERF_2.8.1_索引IO基准.md)）；2.7.0 新增**恢复密钥**。
 
 ### 2.13.0 主要变更
 
@@ -22,7 +22,7 @@
 - **尾部结构自检**：分块数、明文长度、元数据偏移必须与文件长度自洽，只读头部也能拒绝被截断/拼接的文件。
 - **哈希口径不变**：`FullHash = SHA256(元数据帧 + 内容)`、`PayloadHash = SHA256(内容)`，与 v2 逐字节一致，索引里的旧哈希继续有效。
 - **迁移**：新建容器一律 v3；旧 v2 容器继续可读；修改主密码时轮换会把 v2 重写成 v3。
-- 详细布局与威胁模型见 [容器格式 v3](docs/FORMAT_2.12.0_容器格式v3.md)。
+- 详细布局与威胁模型见 [容器格式 v3](docs/format/FORMAT_2.12.0_容器格式v3.md)。
 - 测试：606 项集成自测（新增 17 项 v3 专项）+ 73 项 UI 冒烟 + 48 项 xUnit 全绿，主工程 0 警告。
 
 ### 2.11.0 主要变更
@@ -56,7 +56,7 @@
 - **保存不再重复读索引**：`Persist` 锁内已读到的磁盘列表直接作为保存基线，省掉一次解密 + JSON 解析 + WAL 回放。5000 条：一次操作 **89 ms → 36 ms**（其中保存 46 → 6 ms）；500 条：27.7 → 14.2 ms。
 - **明确不做的事**：不用明文常驻缓存、不拆索引分片、不上 SQLite——理由与拒绝过的方案都写在基准文档里。
 
-P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs/REVIEW_2.5.0_审查与桌面化升级方案.md)。
+P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs/review/REVIEW_2.5.0_审查与桌面化升级方案.md)。
 
 ### 2.8.0 主要变更
 
@@ -655,7 +655,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Dotnet D:\Develop\dotnet-s
 只做发布等价于：
 
 ```
-dotnet publish FolderVault.csproj -c Release -r win-x64 ^
+dotnet publish src/FolderVault/FolderVault.csproj -c Release -r win-x64 ^
   --self-contained true -p:PublishSingleFile=true ^
   -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist
 ```
@@ -703,7 +703,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Sign -Thumbprint 
 
 程序默认**不联网**。要让「帮助 → 检查更新」可用，需要两样东西：
 
-1. **发布方公钥**：数据目录下 `update.pub`（PEM），或构建前把 `update.pub` 放到源码根目录（`FolderVault.csproj` 会在存在时把它嵌进程序）。
+1. **发布方公钥**：数据目录下 `update.pub`（PEM），或构建前把 `update.pub` 放到工程目录 `src/FolderVault/`（`FolderVault.csproj` 会在存在时把它嵌进程序）。
 2. **清单地址**：数据目录下 `update-feed.txt`（单行 https 地址），强制 https。
 
 清单与签名放在该地址下：
@@ -789,57 +789,88 @@ dotnet run -c Release --project bench\Bench.csproj                    # 索引 I
 
 ## 源码结构
 
+源码按职责分四层，放在 `src/FolderVault/` 下（命名空间仍是 `FolderVault`，移动只改路径）：
+
 ```
-Crypto.cs         容器格式分派与加解密（v2 流式 CBC+HMAC / v3 分块 GCM）
-Store.cs          路径约定、配置/索引双副本、索引明文头 + 增量 WAL、文件锁、原子写、schema 校验
-Journal.cs        每操作加密恢复日志与绑定校验
-Container.cs      容器元数据帧、全量/头部两种读取入口（含安全描述符）
-ContainerV3.cs    v3 容器格式：独立认证元数据、1 MiB 分块 AEAD、尾部哈希与结构自检
-SecurityUtil.cs   ACL/owner 捕获恢复、EFS 检测、临时目录私有 ACL
-SecurityQuestions.cs      密保题库、答案规范化与 KDF
-SecurityQuestionsForm.cs  密保设置 / 找回界面
-RecoveryKey.cs            恢复密钥：Crockford Base32 生成/规范化、PBKDF2 派生
-RecoveryKeyForm.cs        恢复密钥展示页（只显示一次）/ 找回输入页
-VaultService.RecoveryKey.cs  设置、校验、找回与"新密码重包裹"（partial）
-Rotation.cs       改密时数据密钥轮换、可续做清单、容器重加密
-VaultService.cs                 门面：结果类型、字段/属性、构造（实现 IVaultService）
-IVaultService.cs                界面与命令行的服务契约（只读状态 / 操作 / 静态入口三分）
-VaultService.Unlock.cs          创建、解锁、KDF 迁移、密保问题（partial）
-VaultService.Ledger.cs          .fvlock 台账、失效登记清理与撤销、日志隔离、登记扫描、备注
-VaultService.Hide.cs            隐藏 / 原地加密（两阶段提交）
-VaultService.Restore.cs         恢复原位 / 取消加密（no-clobber + 崩溃核对）
-VaultService.Delete.cs          彻底删除 / 移除失效记录
-VaultService.Open.cs            打开（解密到临时目录后用默认程序）
-VaultService.TempWorkspace.cs   临时明文目录的登记、保留与清理
-VaultService.Internal.cs        底层工具与源快照（路径解析、容器定位、属性还原）
-VaultService.Recovery.cs        崩溃恢复与恢复日志收尾
-VaultService.Rebuild.cs         从容器重建索引、目录加固（Q-01）
-VaultService.FileOps.cs         无覆盖移动、唯一命名、删除与只读清理
-IVaultService.cs                界面/命令行的服务契约（2.9.0）
-UpdateCheck.cs                  更新清单解析、ECDSA 验签、版本比较（2.10.0）
-ErrorGuide.cs     异常 → 中文原因 + 处理步骤（主界面与右键命令行共用）
-FileLock.cs       NTFS 防误删锁定/解除（只读：拒绝改写/新建/删除/改名）
-ShellNative.cs    回收站 API（含中止与存在性复核）
-ShellMenu.cs      HKCU 右键菜单、.fvlock 文件关联、图标注册
-Shortcuts.cs      桌面 / 开始菜单快捷方式（IShellLink）、指向校验与自动修复
-AppIcon.cs        应用图标加载
-app.ico           程序与右键菜单图标
-PasswordForm.cs   设置密码 / 解锁（≥12 位、可用纯数字与弱口令检查、双找回入口）
-MainForm.cs       主界面、后台重建、配置导出
-WizardForm.cs     首次启动 5 步新手引导
-IntegrationForm.cs 「入口与集成」状态页（右键菜单 / 桌面 / 开始菜单）
-BusyForm.cs       后台进度框（可取消；同步/异步两套入口）
-HealthCheck.cs / HealthForm.cs   三方对账健康检查与修复页
-EnvironmentCheck.cs / EnvironmentForm.cs  环境体检（文件系统/空间/OneDrive/排除建议）
-Program.cs        入口与 --hide / --protect / --lock / --unlock / --open-locked / --restore-locked / --register / --unregister
-build.ps1         一键构建/测试/发布（-Test / -Publish / -Sign + -Pfx|-Thumbprint）
-tools/update-sign.ps1  生成更新密钥对、生成并签名 update.json、发布前验签
-.github/workflows/ci.yml   GitHub Actions：windows-latest 上构建 + 全量自测
-CHANGELOG.md      版本变更记录
-tests/            48 项 xUnit 单测（tests/UnitTests）+ 606 项核心自测 + 73 项 UI 冒烟
+src/FolderVault/
+  Program.cs                 入口与 --hide / --protect / --lock / --unlock / --open-locked / --restore-locked / --register / --unregister
+  FolderVault.csproj         工程文件（app.ico / app.manifest / 可选 update.pub 都在这一层）
+
+  Core/                      加密、容器格式与落盘
+    Crypto.cs                容器格式分派与加解密（v2 流式 CBC+HMAC / v3 分块 GCM）
+    Container.cs             容器元数据帧、全量/头部两种读取入口（含安全描述符）
+    ContainerV3.cs           v3 容器格式：独立认证元数据、1 MiB 分块 AEAD、尾部哈希与结构自检
+    Store.cs                 路径约定、配置/索引双副本、索引明文头 + 增量 WAL、文件锁、原子写、schema 校验
+    Journal.cs               每操作加密恢复日志与绑定校验
+    Rotation.cs              改密时数据密钥轮换、可续做清单、容器重加密
+    SecurityUtil.cs          ACL/owner 捕获恢复、EFS 检测、临时目录私有 ACL
+    SecurityQuestions.cs     密保题库、答案规范化与 KDF
+    RecoveryKey.cs           恢复密钥：Crockford Base32 生成/规范化、PBKDF2 派生
+    PasswordPolicy.cs        口令下限、弱口令与键盘序列判定、强度评分
+    Progress.cs              进度 / 速度 / ETA 与可取消的进度流
+    PipeStream.cs            解密流直接喂给 TarReader 的阻塞管道
+    ItemQuery.cs             列表搜索（多关键词全命中）与排序
+    Audit.cs                 审计日志（不写完整路径）、崩溃日志脱敏与诊断信息导出
+    AppIcon.cs               应用图标加载
+
+  Services/                  业务逻辑（服务层）
+    IVaultService.cs         界面与命令行的服务契约（只读状态 / 操作 / 静态入口三分）
+    VaultService.cs          门面：结果类型、字段/属性、构造（实现 IVaultService）
+    VaultService.Unlock.cs   创建、解锁、KDF 迁移、密保问题（partial）
+    VaultService.Hide.cs     隐藏 / 原地加密（两阶段提交）
+    VaultService.Restore.cs  恢复原位 / 取消加密（no-clobber + 崩溃核对）
+    VaultService.Delete.cs   彻底删除 / 移除失效记录
+    VaultService.Open.cs     打开（解密到临时目录后用默认程序）
+    VaultService.TempWorkspace.cs   临时明文目录的登记、保留与清理
+    VaultService.Internal.cs 底层工具与源快照（路径解析、容器定位、属性还原）
+    VaultService.Recovery.cs 崩溃恢复与恢复日志收尾
+    VaultService.Rebuild.cs  从容器重建索引、目录加固（Q-01）
+    VaultService.Ledger.cs   .fvlock 台账、失效登记清理与撤销、日志隔离、登记扫描、备注
+    VaultService.FileOps.cs  无覆盖移动、唯一命名、删除与只读清理
+    VaultService.RecoveryKey.cs  设置、校验、找回与「新密码重包裹」（partial）
+    LockService.cs           防误删锁台账的加载、登记与批量解除（partial，Q-19）
+    LockLedger.cs            防误删锁的加密台账文件格式
+    FileLock.cs              NTFS 防误删锁定/解除（只读：拒绝改写/新建/删除/改名）
+    BatchOps.cs              批量恢复/删除的结果类型与汇总
+    HealthCheck.cs           配置/索引/容器/台账/卷/临时目录三方对账与一键修复
+    EnvironmentCheck.cs      环境体检（各卷文件系统、剩余空间、OneDrive 重定向、杀软排除建议）
+    ConfigImport.cs          从恢复副本导入配置（先证明能打开容器，再备份、原子替换）
+    UpdateCheck.cs           更新清单解析、ECDSA 验签、版本比较
+    Uninstall.cs             卸载向导的检查与清理动作
+
+  UI/                        窗体与面向用户的文案
+    MainForm.cs              主界面、后台重建、配置导出
+    PasswordForm.cs          设置密码 / 解锁（≥12 位、弱口令检查、双找回入口）
+    SecurityQuestionsForm.cs 密保设置 / 找回界面
+    RecoveryKeyForm.cs       恢复密钥展示页（只显示一次）/ 找回输入页
+    WizardForm.cs            首次启动 5 步新手引导
+    IntegrationForm.cs       「入口与集成」状态页（右键菜单 / 桌面 / 开始菜单）
+    BusyForm.cs              后台进度框（可取消；同步/异步两套入口）
+    HealthForm.cs            健康检查页
+    EnvironmentForm.cs       环境体检页
+    LockManagerForm.cs       防误删锁管理页
+    UninstallForm.cs         卸载与清理向导
+    BatchResultForm.cs       批量操作结果页
+    ErrorCardForm.cs         三段式错误卡（发生了什么 / 数据是否安全 / 下一步）
+    ErrorGuide.cs            异常 → 中文原因 + 处理步骤（主界面与右键命令行共用）
+    PromptForm.cs            轻量文本输入框（备注等一次性输入）
+
+  Shell/                     资源管理器集成
+    ShellMenu.cs             HKCU 右键菜单、.fvlock 文件关联、图标注册
+    ShellNative.cs           回收站 API（含中止与存在性复核）
+    Shortcuts.cs             桌面 / 开始菜单快捷方式（IShellLink）、指向校验与自动修复
+
+tests/            54 项 xUnit 单测（tests/UnitTests）+ 606 项核心自测 + 73 项 UI 冒烟
 bench/            索引 IO 基准（Q-22），不参与发布
-docs/PERF_2.8.1_索引IO基准.md  基准方法与结果、未采纳的优化方案
+installer/        Inno Setup 脚本、随包使用说明、简体中文语言文件
+tools/            update-sign.ps1（更新密钥对、清单签名、发布前验签）
+docs/format/      容器格式 v3
+docs/perf/        索引 IO 基准的方法与结果、未采纳的优化方案
+docs/review/      2.5.0 审查与桌面化升级方案（含各批次落地记录）
 docs/security/    历史与当前安全审查/审计报告
+build.ps1         一键构建/测试/发布（-Test / -Publish / -Installer / -Sign）
+.github/workflows/ci.yml   GitHub Actions：windows-latest 上构建 + 全量自测 + 编译安装包
+CHANGELOG.md      版本变更记录
 ```
 
 ## 开发目录防误删（仅对 `E:\FolderVault` 仓库）
