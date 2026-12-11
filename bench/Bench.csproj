@@ -10,6 +10,8 @@
     <DefineConstants>$(DefineConstants);FOLDERVAULT_TESTHOOK</DefineConstants>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <!-- 远端仓库是 SHA-256：SourceLink 只接受 40 位 SHA-1 提交哈希，会让构建失败（同 FolderVault.csproj）。 -->
+    <EnableSourceLink>false</EnableSourceLink>
   </PropertyGroup>
 
   <ItemGroup>
