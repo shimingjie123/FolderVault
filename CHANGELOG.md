@@ -48,8 +48,7 @@ P3 第二项：**A-07 安装器**。目标只有一个——用户不用再去 `
   静默卸载 → 安装目录、开始菜单组、卸载项全部清除，`%LOCALAPPDATA%\FolderVault` 完整保留，全程没有弹窗卡住。
 - 路径感知注销实机验证：注册指向 `dist` 时卸载临时安装版 → `dist` 的右键菜单与 `.fvlock` 关联原样保留；
   注册指向被卸载的那份时 → 对应注册项与 `.fvlock` 关联都被清掉。
-- 产物（未签名）：`dist\FolderVault.exe` SHA256 `478108A9…DA3D2`，
-  `dist\FolderVault-Setup-2.13.0.exe` SHA256 `7A9A7AF4…2BBBF`。
+- 产物（未签名）：哈希会随提交变化（ProductVersion 内嵌提交号），以 `dist\build-info.txt` 与同目录的 `.sha256` 为准。
 
 ### 已知限制
 
