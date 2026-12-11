@@ -34,8 +34,10 @@ internal sealed class MainForm : Form
         Font = new Font("Microsoft YaHei UI", 9F);
         Icon = AppIcon.Get();
 
-        BuildSearchBar();
+        // 先加列表再加搜索栏：WinForms 按加入顺序的逆序停靠，搜索栏后加才会排在列表上方，
+        // 否则会被 Fill 的列表整块盖住（搜索框实际点不到）。
         BuildList();
+        BuildSearchBar();
         BuildToolbar();
         BuildStatus();
         BuildMenu();
@@ -61,6 +63,7 @@ internal sealed class MainForm : Form
             SizeColumns();
         };
         RefreshList();
+        UiScale.Apply(this);
     }
 
     /// <summary>避免高 DPI 下默认窗口大于屏幕工作区，导致底部按钮或边缘不可见。</summary>

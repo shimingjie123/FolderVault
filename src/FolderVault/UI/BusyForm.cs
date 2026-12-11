@@ -93,6 +93,7 @@ internal sealed class BusyForm : Form
             };
             Controls.Add(_cancel);
         }
+        UiScale.Apply(this);
     }
 
     private void UpdateText(string text)

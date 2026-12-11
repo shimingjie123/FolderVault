@@ -7,6 +7,8 @@ namespace FolderVault;
 /// Q-24：首次启动向导。只展示一次（写 firstrun.done 标记），分 5 步讲清
 /// 「能做什么 / 主密码注意事项 / 留后路 / 怎么打开 / 已经准备好了」。
 /// 全部用大白话，不出现"容器/台账/KDF"之类的术语。
+/// <para>布局原则：窗口可缩放；文字标签自动高度并按宽度换行；内容区可滚动；
+/// 固定像素的间距与最小尺寸走 <see cref="UiScale"/> 换算（运行时窗体不会 AutoScale）。</para>
 /// </summary>
 internal sealed class WizardForm : Form
 {
@@ -18,6 +20,10 @@ internal sealed class WizardForm : Form
 #pragma warning restore CS0649
 
     private readonly Panel[] _steps;
+    private readonly FlowLayoutPanel[] _flows;
+    private readonly List<Label> _wrapping = new();
+    private readonly Panel _content = new();
+    private readonly Panel _bar = new();
     private readonly Label _indicator = new();
     private readonly Button _back = new();
     private readonly Button _next = new();
@@ -25,8 +31,10 @@ internal sealed class WizardForm : Form
     private readonly CheckBox _chkDesktop = new();
     private readonly CheckBox _chkStart = new();
     private readonly CheckBox _chkShell = new();
-    private readonly Label _doneBody = new();
+    private readonly Label _doneBody;
     private readonly List<string> _results = new();
+    private readonly int _pad;
+    private readonly int _gap;
     private int _step;
     private bool _applied;
 
@@ -62,18 +70,39 @@ internal sealed class WizardForm : Form
 
     public WizardForm()
     {
-        AutoScaleMode = AutoScaleMode.Dpi;
-        AutoScaleDimensions = new SizeF(96F, 96F);
+        // 自己做 DPI 换算：运行时创建的窗体不会触发 AutoScale（见 UiScale）。
+        AutoScaleMode = AutoScaleMode.None;
         Text = "FolderVault · 新手引导";
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        MaximizeBox = false;
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MaximizeBox = true;
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(560, 430);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        Font = new Font("Microsoft YaHei UI", 10F);
         Icon = AppIcon.Get();
         BackColor = Color.White;
+
+        _pad = UiScale.Px(28);
+        _gap = UiScale.Px(12);
+
+        // 默认尺寸按 96 DPI 设计，再受屏幕工作区限制（小屏不会被默认尺寸顶出屏幕）
+        Rectangle work = Screen.PrimaryScreen?.WorkingArea
+                         ?? new Rectangle(Point.Empty, SystemInformation.PrimaryMonitorSize);
+        int w = Math.Min(UiScale.Px(760), (int)(work.Width * 0.85));
+        int h = Math.Min(UiScale.Px(580), (int)(work.Height * 0.85));
+        ClientSize = new Size(w, h);
+        MinimumSize = new Size(Math.Min(UiScale.Px(600), w), Math.Min(UiScale.Px(460), h));
+
+        _indicator.Dock = DockStyle.Top;
+        _indicator.Height = UiScale.Px(40);
+        _indicator.Padding = new Padding(_pad, UiScale.Px(10), 0, 0);
+        _indicator.TextAlign = ContentAlignment.MiddleLeft;
+        _indicator.ForeColor = Color.FromArgb(120, 120, 120);
+
+        _content.Dock = DockStyle.Fill;
+        _content.AutoScroll = true;
+        _content.Padding = new Padding(_pad, UiScale.Px(4), _pad, UiScale.Px(12));
+        _content.Resize += (_, _) => UpdateWrapWidth();
 
         _steps = new[]
         {
@@ -105,105 +134,120 @@ internal sealed class WizardForm : Form
             BuildStep("准备好了",
                 "")
         };
+        _flows = _steps.Select(p => (FlowLayoutPanel)p.Controls[0]).ToArray();
 
         // 第 4 步的勾选项
-        Panel entry = _steps[3];
         _chkDesktop.Text = "在桌面创建快捷方式（双击就能打开主界面）";
         _chkStart.Text = "添加到开始菜单";
         _chkShell.Text = "注册右键菜单（右键文件或文件夹 → FolderVault）";
-        foreach (var (chk, top) in new[] { (_chkDesktop, 92), (_chkStart, 122), (_chkShell, 152) })
+        foreach (var chk in new[] { _chkDesktop, _chkStart, _chkShell })
         {
-            chk.Left = 28;
-            chk.Top = top;
-            chk.Width = 500;
-            chk.Height = 24;
+            chk.AutoSize = true;
             chk.Checked = true;
-            entry.Controls.Add(chk);
+            chk.Margin = new Padding(0, UiScale.Px(4), 0, UiScale.Px(10));
+            _flows[3].Controls.Add(chk);
         }
-        var note = new Label
-        {
-            Text = "右键菜单和快捷方式都会跟着程序走：以后把程序挪了位置，会自动修正指向。\n" +
-                   "想改随时可以在「工具 → 入口与集成」里调整。",
-            Left = 28,
-            Top = 192,
-            Width = 504,
-            Height = 70,
-            ForeColor = Color.FromArgb(90, 90, 90)
-        };
-        entry.Controls.Add(note);
+        _flows[3].Controls.Add(NewWrappingLabel(
+            "右键菜单和快捷方式都会跟着程序走：以后把程序挪了位置，会自动修正指向。\n" +
+            "想改随时可以在「工具 → 入口与集成」里调整。",
+            Color.FromArgb(90, 90, 90)));
 
         // 第 5 步的结果区
-        _doneBody.Left = 28;
-        _doneBody.Top = 76;
-        _doneBody.Width = 504;
-        _doneBody.Height = 220;
-        _doneBody.ForeColor = Color.FromArgb(60, 60, 60);
-        _steps[4].Controls.Add(_doneBody);
+        _doneBody = NewWrappingLabel("", Color.FromArgb(60, 60, 60));
+        _flows[4].Controls.Add(_doneBody);
 
-        _indicator.Left = 28;
-        _indicator.Top = 14;
-        _indicator.Width = 200;
-        _indicator.Height = 20;
-        _indicator.ForeColor = Color.FromArgb(120, 120, 120);
-        Controls.Add(_indicator);
-
+        // 底部按钮条：左「上一步」，右「跳过 / 下一步」，位置由 LayoutButtons 跟随宽度重算
+        foreach (var b in new[] { _back, _next, _skip })
+        {
+            b.AutoSize = true;
+            b.MinimumSize = new Size(UiScale.Px(108), UiScale.Px(36));
+            b.Padding = new Padding(UiScale.Px(10), 0, UiScale.Px(10), 0);
+        }
         _back.Text = "上一步";
-        _back.Left = 28;
-        _back.Top = 384;
-        _back.Width = 96;
-        _back.Height = 32;
         _back.Click += (_, _) => Back();
-
         _next.Text = "下一步";
-        _next.Left = 436;
-        _next.Top = 384;
-        _next.Width = 96;
-        _next.Height = 32;
         _next.Click += (_, _) => Next();
-
         _skip.Text = "跳过";
-        _skip.Left = 330;
-        _skip.Top = 384;
-        _skip.Width = 96;
-        _skip.Height = 32;
         _skip.Click += (_, _) => Close();
 
-        Controls.AddRange(new Control[] { _back, _next, _skip });
-        foreach (var p in _steps) Controls.Add(p);
+        _bar.Dock = DockStyle.Bottom;
+        _bar.BackColor = Color.White;
+        _bar.Controls.AddRange(new Control[] { _back, _next, _skip });
+        _bar.Resize += (_, _) => LayoutButtons();
 
+        // 先加填充区再加分栏：底栏与指示条各占一边，内容区拿剩下的空间
+        Controls.Add(_content);
+        Controls.Add(_indicator);
+        Controls.Add(_bar);
+        foreach (var p in _steps) _content.Controls.Add(p);
+
+        _bar.Height = Math.Max(UiScale.Px(58), _next.PreferredSize.Height + UiScale.Px(22));
+        LayoutButtons();
+        UpdateWrapWidth();
         ShowStep(0);
     }
 
-    private static Panel BuildStep(string title, string body)
+    private Panel BuildStep(string title, string body)
     {
-        var panel = new Panel { Left = 0, Top = 0, Width = 560, Height = 370, Visible = false };
-
-        var lblTitle = new Label
+        var panel = new Panel
         {
-            Text = title,
-            Left = 28,
-            Top = 40,
-            Width = 504,
-            Height = 30,
-            Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(30, 30, 30)
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Visible = false
         };
-        panel.Controls.Add(lblTitle);
+
+        var flow = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Dock = DockStyle.Top,
+            Margin = new Padding(0)
+        };
+        panel.Controls.Add(flow);
+
+        var lblTitle = NewWrappingLabel(title, Color.FromArgb(30, 30, 30),
+            new Font("Microsoft YaHei UI", 15F, FontStyle.Bold));
+        lblTitle.Margin = new Padding(0, UiScale.Px(10), 0, UiScale.Px(16));
+        flow.Controls.Add(lblTitle);
 
         if (body.Length > 0)
-        {
-            var lblBody = new Label
-            {
-                Text = body,
-                Left = 28,
-                Top = 78,
-                Width = 504,
-                Height = 280,
-                ForeColor = Color.FromArgb(60, 60, 60)
-            };
-            panel.Controls.Add(lblBody);
-        }
+            flow.Controls.Add(NewWrappingLabel(body, Color.FromArgb(60, 60, 60)));
+
         return panel;
+    }
+
+    /// <summary>自动高度的文字标签：宽度由 <see cref="UpdateWrapWidth"/> 约束，超过就换行而不是被裁掉。</summary>
+    private Label NewWrappingLabel(string text, Color color, Font? font = null)
+    {
+        var lbl = new Label
+        {
+            Text = text,
+            AutoSize = true,
+            ForeColor = color,
+            Margin = new Padding(0, 0, 0, UiScale.Px(12))
+        };
+        if (font != null) lbl.Font = font;
+        _wrapping.Add(lbl);
+        return lbl;
+    }
+
+    private void UpdateWrapWidth()
+    {
+        int width = Math.Max(UiScale.Px(240),
+            _content.ClientSize.Width - _content.Padding.Horizontal - UiScale.Px(6));
+        foreach (var lbl in _wrapping) lbl.MaximumSize = new Size(width, 0);
+    }
+
+    private void LayoutButtons()
+    {
+        int top = Math.Max(2, (_bar.ClientSize.Height - _next.Height) / 2);
+        int right = _bar.ClientSize.Width - _pad;
+        _next.Location = new Point(Math.Max(0, right - _next.Width), top);
+        _skip.Location = new Point(Math.Max(0, _next.Left - _gap - _skip.Width), top);
+        _back.Location = new Point(_pad, top);
     }
 
     private void ShowStep(int index)
@@ -215,6 +259,7 @@ internal sealed class WizardForm : Form
         _back.Enabled = _step > 0;
         _skip.Visible = _step < _steps.Length - 1;
         _next.Text = _step == _steps.Length - 1 ? "完成" : "下一步";
+        LayoutButtons();
 
         if (_step == _steps.Length - 1 && !_applied) ApplyChoices();
     }

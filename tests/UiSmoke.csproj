@@ -38,6 +38,7 @@
     <Compile Include="..\src\FolderVault\Shell\ShellMenu.cs" />
     <Compile Include="..\src\FolderVault\Shell\Shortcuts.cs" />
     <Compile Include="..\src\FolderVault\UI\WizardForm.cs" />
+    <Compile Include="..\src\FolderVault\UI\UiScale.cs" />
     <Compile Include="..\src\FolderVault\UI\IntegrationForm.cs" />
     <Compile Include="..\src\FolderVault\UI\PasswordForm.cs" />
     <Compile Include="..\src\FolderVault\Core\PasswordPolicy.cs" />

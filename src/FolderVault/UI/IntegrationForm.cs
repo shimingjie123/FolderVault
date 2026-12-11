@@ -91,6 +91,7 @@ internal sealed class IntegrationForm : Form
         CancelButton = close;
 
         RefreshStatus();
+        UiScale.Apply(this, resizable: true);
     }
 
     private void AddRow(string name, Label status, Button action, int top, EventHandler onClick)

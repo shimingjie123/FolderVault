@@ -109,6 +109,7 @@ internal sealed class EnvironmentForm : Form
         CancelButton = close;
 
         Shown += (_, _) => RunCheck();
+        UiScale.Apply(this);
     }
 
     private void RunCheck()

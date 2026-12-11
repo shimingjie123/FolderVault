@@ -73,6 +73,7 @@ internal sealed class LockManagerForm : Form
         CancelButton = close;
 
         Load += (_, _) => Reload();
+        UiScale.Apply(this);
     }
 
     private static Button MakeButton(string text, Action action)

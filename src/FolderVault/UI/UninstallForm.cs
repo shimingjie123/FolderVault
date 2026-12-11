@@ -105,6 +105,7 @@ internal sealed class UninstallForm : Form
         Controls.Add(close);
         CancelButton = close;
         ClientSize = new Size(720, y + 58);
+        UiScale.Apply(this);
     }
 
     private static CheckBox NewCheck() => new()

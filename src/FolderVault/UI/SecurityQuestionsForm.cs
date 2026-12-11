@@ -156,6 +156,7 @@ internal sealed class SecurityQuestionsForm : Form
             FitToWorkingArea();
             _answerBoxes[0].Focus();
         };
+        UiScale.Apply(this, resizable: true);
     }
 
     /// <summary>屏幕较矮（例如 150% 缩放的小屏）时，缩小窗体并允许滚动，保证底部按钮可达。</summary>

@@ -72,7 +72,7 @@ internal sealed class HealthForm : Form
         _run.Text = "重新检查";
         _run.Width = 110;
         _run.Height = 32;
-        _run.Left = 470;
+        _run.Left = 428;
         _run.Top = 504;
         _run.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         _run.Click += (_, _) => RunCheck();
@@ -81,7 +81,7 @@ internal sealed class HealthForm : Form
         _fix.Text = "修复";
         _fix.Width = 96;
         _fix.Height = 32;
-        _fix.Left = 590;
+        _fix.Left = 546;
         _fix.Top = 504;
         _fix.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         _fix.Enabled = false;
@@ -93,7 +93,7 @@ internal sealed class HealthForm : Form
             Text = "复制报告",
             Width = 100,
             Height = 32,
-            Left = 694,
+            Left = 650,
             Top = 504,
             Anchor = AnchorStyles.Right | AnchorStyles.Bottom,
             Enabled = false
@@ -119,7 +119,7 @@ internal sealed class HealthForm : Form
             Text = "关闭",
             Width = 88,
             Height = 32,
-            Left = 800,
+            Left = 758,
             Top = 504,
             DialogResult = DialogResult.Cancel,
             Anchor = AnchorStyles.Right | AnchorStyles.Bottom
@@ -129,6 +129,7 @@ internal sealed class HealthForm : Form
         _copyButton = copy;
 
         Shown += (_, _) => RunCheck();
+        UiScale.Apply(this);
     }
 
     private readonly Button _copyButton;

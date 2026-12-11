@@ -165,6 +165,7 @@ internal sealed class RecoveryKeyForm : Form
         CancelButton = cancel;
 
         Shown += (_, _) => _confirm.Focus();
+        UiScale.Apply(this, resizable: true);
     }
 
     /// <summary>
@@ -349,6 +350,7 @@ internal sealed class RecoveryKeyInputForm : Form
         Controls.Add(cancel);
         AcceptButton = ok;
         CancelButton = cancel;
+        UiScale.Apply(this, resizable: true);
     }
 
     internal string Code => _code.Text;

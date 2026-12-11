@@ -161,65 +161,17 @@ internal sealed class PasswordForm : Form
 
         ok.Click += OnOk;
 
-        // 布局全部按"实际首选尺寸"倒推：AutoSize 按钮配硬编码 Left，一旦用户开了
-        // Windows 的“文本大小”放大，找回按钮就会压住“确定”。这里先量宽高再排，
-        // 放不下就把窗体加宽/加高，永远不重叠。
-        Size okSize = ok.PreferredSize;
-        Size cancelSize = cancel.PreferredSize;
-        if (okSize.Width < 80) okSize.Width = 80;
-        if (okSize.Height < 30) okSize.Height = 30;
-        if (cancelSize.Width < 80) cancelSize.Width = 80;
-        if (cancelSize.Height < 30) cancelSize.Height = 30;
-
-        const int margin = 20;
-        const int gap = 8;
-
-        var recoverySizes = new List<Size>();
-        foreach (var b in recoveryButtons)
-        {
-            Size size = b.PreferredSize;
-            if (size.Width < 160) size.Width = 160;
-            if (size.Height < 30) size.Height = 30;
-            recoverySizes.Add(size);
-        }
-
-        int width = ClientSize.Width;
-        int needWidth = margin * 2 + okSize.Width + gap + cancelSize.Width;
-        foreach (var size in recoverySizes)
-            needWidth = Math.Max(needWidth, margin * 2 + size.Width);
-        if (needWidth > width) width = needWidth;
-
-        int stackHeight = 0;
-        foreach (var size in recoverySizes) stackHeight += size.Height + gap;
-
-        int needH = _err.Bottom + 12 + okSize.Height + 12 + stackHeight;
-        if (needH > ClientSize.Height || width > ClientSize.Width)
-            ClientSize = new Size(width, Math.Max(needH, ClientSize.Height));
-
-        int actionTop = ClientSize.Height - 12 - okSize.Height;
-        int cancelLeft = ClientSize.Width - margin - cancelSize.Width;
-        int okLeft = cancelLeft - gap - okSize.Width;
-
-        int stackTop = actionTop - gap;
-        for (int i = 0; i < recoveryButtons.Count; i++)
-        {
-            var b = recoveryButtons[i];
-            Size size = recoverySizes[i];
-            stackTop -= size.Height;
-            b.Size = size;
-            b.Location = new Point(margin, stackTop);
-            stackTop -= gap;
-            Controls.Add(b);
-        }
-
-        ok.Size = okSize;
-        ok.Location = new Point(okLeft, actionTop);
-        cancel.Size = cancelSize;
-        cancel.Location = new Point(cancelLeft, actionTop);
+        // 按钮按文字自动撑开（AutoSize），所以这一排不能写死像素：先让 UiScale 换算固定控件，
+        // 再用真实像素排按钮，放不下就把窗体加宽/加高，永远不重叠。
+        foreach (var b in recoveryButtons) Controls.Add(b);
         Controls.Add(ok);
         Controls.Add(cancel);
         AcceptButton = ok;
         CancelButton = cancel;
+
+        UiScale.Apply(this, resizable: true);
+        LayoutActions(ok, cancel, recoveryButtons);
+        Resize += (_, _) => LayoutActions(ok, cancel, recoveryButtons);
 
         Shown += (_, _) =>
         {
@@ -229,6 +181,39 @@ internal sealed class PasswordForm : Form
         Activated += (_, _) => UpdateCapsHint();
         _pwd.KeyUp += (_, _) => UpdateCapsHint();
         _pwd2.KeyUp += (_, _) => UpdateCapsHint();
+    }
+
+    /// <summary>按真实像素排底部按钮与找回入口；窗体放不下就加宽/加高。</summary>
+    private void LayoutActions(Button ok, Button cancel, List<Button> recoveryButtons)
+    {
+        int margin = UiScale.Px(20);
+        int gap = UiScale.Px(8);
+
+        int width = ClientSize.Width;
+        int needWidth = margin * 2 + ok.Width + gap + cancel.Width;
+        foreach (var b in recoveryButtons)
+            needWidth = Math.Max(needWidth, margin * 2 + b.Width);
+
+        int stackHeight = 0;
+        foreach (var b in recoveryButtons) stackHeight += b.Height + gap;
+
+        int needH = _err.Bottom + UiScale.Px(12) + ok.Height + UiScale.Px(12) + stackHeight;
+        if (needH > ClientSize.Height || needWidth > width)
+            ClientSize = new Size(Math.Max(needWidth, width), Math.Max(needH, ClientSize.Height));
+
+        int actionTop = ClientSize.Height - UiScale.Px(12) - ok.Height;
+        int cancelLeft = ClientSize.Width - margin - cancel.Width;
+        cancel.Location = new Point(cancelLeft, actionTop);
+        ok.Location = new Point(cancelLeft - gap - ok.Width, actionTop);
+
+        int stackTop = actionTop - gap;
+        for (int i = recoveryButtons.Count - 1; i >= 0; i--)
+        {
+            var b = recoveryButtons[i];
+            stackTop -= b.Height;
+            b.Location = new Point(margin, stackTop);
+            stackTop -= gap;
+        }
     }
 
     private static Button MakeRecoveryButton(string text, DialogResult result)

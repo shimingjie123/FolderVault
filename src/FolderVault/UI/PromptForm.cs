@@ -75,6 +75,7 @@ internal sealed class PromptForm : Form
         Controls.AddRange(new Control[] { label, _box, counter, ok, cancel });
         AcceptButton = ok;
         CancelButton = cancel;
+        UiScale.Apply(this, resizable: true);
     }
 
     /// <summary>返回 null 表示取消。</summary>

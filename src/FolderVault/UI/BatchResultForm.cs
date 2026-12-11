@@ -90,6 +90,7 @@ internal sealed class BatchResultForm : Form
         Controls.Add(close);
         AcceptButton = close;
         CancelButton = close;
+        UiScale.Apply(this);
     }
 
     private void Copy()

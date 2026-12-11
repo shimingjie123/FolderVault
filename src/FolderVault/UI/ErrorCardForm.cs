@@ -138,6 +138,7 @@ internal sealed class ErrorCardForm : Form
         Controls.Add(ok);
         AcceptButton = ok;
         CancelButton = ok;
+        UiScale.Apply(this, resizable: true);
     }
 
     private static string StepsText(IReadOnlyList<string> steps)
@@ -152,7 +153,7 @@ internal sealed class ErrorCardForm : Form
         _detailShown = !_detailShown;
         _detail.Visible = _detailShown;
         _detailLink.Text = _detailShown ? "收起技术细节" : "技术细节（排查时用）";
-        if (_detailShown) Height = Math.Max(Height, 520);
+        if (_detailShown) Height = Math.Max(Height, UiScale.Px(520));
     }
 
     private void CopyDiagnostics()
