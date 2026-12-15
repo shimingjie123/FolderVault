@@ -874,13 +874,14 @@ src/FolderVault/
     ShellNative.cs           回收站 API（含中止与存在性复核）
     Shortcuts.cs             桌面 / 开始菜单快捷方式（IShellLink）、指向校验与自动修复
 
-tests/            54 项 xUnit 单测（tests/UnitTests）+ 606 项核心自测 + 73 项 UI 冒烟
+tests/            54 项 xUnit 单测（tests/UnitTests）+ 607 项核心自测 + 86 项 UI 冒烟
 bench/            索引 IO 基准（Q-22），不参与发布
 installer/        Inno Setup 脚本、随包使用说明、简体中文语言文件
 tools/            update-sign.ps1（更新密钥对、清单签名、发布前验签）
 docs/format/      容器格式 v3
 docs/perf/        索引 IO 基准的方法与结果、未采纳的优化方案
 docs/review/      2.5.0 审查与桌面化升级方案（含各批次落地记录）
+docs/design/      专项设计方案（A-11 保险箱数据目录可迁移）
 docs/security/    历史与当前安全审查/审计报告
 build.ps1         一键构建/测试/发布（-Test / -Publish / -Installer / -Sign）
 .github/workflows/ci.yml   GitHub Actions：windows-latest 上构建 + 全量自测 + 编译安装包
