@@ -18,15 +18,8 @@ internal sealed partial class VaultService
         return full;
     }
 
-    private static readonly string[] BlockedTrees =
-    {
-        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-    };
+    // A-11：根目录校验与"隐藏项目"校验共用同一份系统目录黑名单
+    private static readonly string[] BlockedTrees = VaultRootPolicy.BlockedTrees;
 
     /// <summary>把卷根记进配置：改密时据此发现"曾用过但当前离线"的磁盘，避免漏掉未入索引的容器。</summary>
     private void RememberVolume(string fullPath)

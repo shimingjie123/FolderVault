@@ -171,6 +171,18 @@ internal interface IVaultService
     /// <summary>从容器重建索引。</summary>
     RebuildResult RebuildFromContainers(IProgress<string>? progress = null, CancellationToken ct = default);
 
+    // ---------- A-11：数据位置 ----------
+
+    /// <summary>当前容器存放位置摘要（默认逐卷布局或自定义根目录）。</summary>
+    VaultRootStatus CurrentRootStatus();
+
+    /// <summary>更换数据位置前的预览：合法性、要搬多少、目标盘空间。</summary>
+    MovePreview PreviewMove(string newRoot);
+
+    /// <summary>把容器搬到新根目录（复制 → 校验 → 改索引 → 删旧）。</summary>
+    MoveResult MoveVaultRoot(string newRoot, IProgress<ProgressInfo>? progress = null,
+        CancellationToken ct = default);
+
     /// <summary>校验单个条目的容器完整性（HMAC + 元数据绑定）。</summary>
     (bool Ok, string Error) VerifyItemIntegrity(VaultItem item);
 

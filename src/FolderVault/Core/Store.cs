@@ -53,6 +53,19 @@ internal sealed class VaultConfig
     /// <summary>曾存放过保险箱容器的卷根（如 C:\）。改密前用它检查离线卷，避免未入索引的容器被漏掉。</summary>
     public List<string> KnownVolumes { get; set; } = new();
 
+    // ---------- A-11：自定义保险箱根目录 ----------
+    /// <summary>
+    /// 用户指定的保险箱根目录；空表示沿用默认的"每卷一个 .fvaulthide-u-&lt;账户键&gt;"。
+    /// 容器仍放在它下面的 <c>.fvaulthide-u-&lt;账户键&gt;</c> 子目录里。
+    /// </summary>
+    public string VaultRoot { get; set; } = "";
+
+    /// <summary>曾经用过的根目录（迁移过的旧位置）。只用于扩大扫描/改密范围，不参与"有效位置"判断。</summary>
+    public List<string> VaultRoots { get; set; } = new();
+
+    /// <summary>根目录所在卷的序列号（8 位十六进制）；用于识别"盘符漂移"，读不到时为空。</summary>
+    public string VaultRootSerial { get; set; } = "";
+
     /// <summary>
     /// Q-03：受保护的 .fvlock 台账，Base64（内部是用数据密钥加密的 JSON 数组）。
     /// 配置文件本身不再出现任何 .fvlock 明文路径。
@@ -136,6 +149,63 @@ internal static class AppPaths
         return false;
     }
 
+    // ---------- A-11：自定义根目录（解锁前也要能读到） ----------
+
+    private static string _customRoot = "";
+    private static List<string> _rootHistory = new();
+
+    /// <summary>当前生效的自定义根目录；空表示默认的"每卷一个保险箱目录"。</summary>
+    public static string CustomRoot => _customRoot;
+
+    /// <summary>历史根目录（迁移过的旧位置），用于扩大扫描与改密范围。</summary>
+    public static IReadOnlyList<string> RootHistory => _rootHistory;
+
+    /// <summary>
+    /// 设置自定义根目录。传空表示回到默认布局。
+    /// 只做字符串规范化，合法性由 <see cref="VaultRootPolicy"/> 判定——这里抛异常会让程序读不到自己的数据。
+    /// </summary>
+    public static void SetCustomRoot(string? root, IEnumerable<string>? history = null)
+    {
+        _customRoot = NormalizeRoot(root);
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (history != null)
+        {
+            foreach (var h in history)
+            {
+                string n = NormalizeRoot(h);
+                if (n.Length > 0 && !string.Equals(n, _customRoot, StringComparison.OrdinalIgnoreCase) && seen.Add(n))
+                    list.Add(n);
+            }
+        }
+        _rootHistory = list;
+    }
+
+    /// <summary>供 <see cref="VaultRootPolicy"/> 复用的路径规范化（去引号/展开 8.3/去尾部分隔符）。</summary>
+    internal static string NormalizeRootPublic(string? root) => NormalizeRoot(root);
+
+    private static string NormalizeRoot(string? root)
+    {
+        if (string.IsNullOrWhiteSpace(root)) return "";
+        string p = root.Trim().Trim('"');
+        if (p.Length == 0) return "";
+        try
+        {
+            p = Path.GetFullPath(p);
+        }
+        catch (Exception) { return ""; }
+        p = PathSafety.ExpandLongPath(p);
+        if (p.Length > 3) p = p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return p;
+    }
+
+    /// <summary>从配置文件读取根目录（不校验、不解密、不抛异常）。启动早期调用。</summary>
+    public static void ReloadCustomRoot()
+    {
+        var (root, history) = Store.ReadVaultRootQuietly();
+        SetCustomRoot(root, history);
+    }
+
     public static string Root
     {
         get
@@ -173,6 +243,9 @@ internal static class AppPaths
 
     public static string VaultDirFor(string fullPath)
     {
+        // A-11：用户指定了根目录时，所有容器都收在它下面的账户子目录里
+        if (_customRoot.Length > 0)
+            return Path.Combine(_customRoot, UserVaultDirName);
 #if FOLDERVAULT_TESTHOOK
         // 测试时把所有容器收进隔离目录，避免污染真实磁盘根目录
         string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
@@ -186,6 +259,8 @@ internal static class AppPaths
     /// <summary>A-04：2.5.0 及更早版本使用的共用路径；只读兼容，不再写入新容器。</summary>
     public static string LegacyVaultDirFor(string fullPath)
     {
+        if (_customRoot.Length > 0)
+            return Path.Combine(_customRoot, VaultDirName);
 #if FOLDERVAULT_TESTHOOK
         string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
         if (!string.IsNullOrWhiteSpace(testRoot)) return Path.Combine(testRoot!, "vault");
@@ -194,28 +269,73 @@ internal static class AppPaths
         return Path.Combine(root, VaultDirName);
     }
 
-    /// <summary>同一卷上属于当前账户的保险箱目录（新布局优先）与旧共用目录。</summary>
+    /// <summary>
+    /// 可能与某个源路径相关的保险箱目录：自定义根（若配置）、本卷新布局、本卷旧共用目录。
+    /// 判断"容器是不是放在合法位置"时使用，迁移前后都要成立。
+    /// </summary>
     public static IEnumerable<string> VaultDirsFor(string fullPath)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var dir in new[] { VaultDirFor(fullPath), LegacyVaultDirFor(fullPath) })
+        if (_customRoot.Length > 0)
+        {
+            string customUser = Path.Combine(_customRoot, UserVaultDirName);
+            if (seen.Add(customUser)) yield return customUser;
+            string customLegacy = Path.Combine(_customRoot, VaultDirName);
+            if (seen.Add(customLegacy)) yield return customLegacy;
+        }
+
+        foreach (var dir in new[] { VolumeVaultDirFor(fullPath), VolumeLegacyVaultDirFor(fullPath) })
         {
             if (seen.Add(dir)) yield return dir;
         }
     }
 
-    /// <summary>某个目录是否是当前账户的保险箱目录（新布局或旧共用目录）。</summary>
+    /// <summary>A-11：某路径所在磁盘的"默认"保险箱目录（回到默认布局时按它归位）。</summary>
+    public static string DefaultVaultDirFor(string fullPath) => VolumeVaultDirFor(fullPath);
+
+    private static string VolumeVaultDirFor(string fullPath)
+    {
+#if FOLDERVAULT_TESTHOOK
+        string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
+        if (!string.IsNullOrWhiteSpace(testRoot))
+            return Path.Combine(testRoot!, "vault", UserVaultDirName);
+#endif
+        string root = Path.GetPathRoot(fullPath) ?? throw new IOException("无法识别磁盘根目录。");
+        return Path.Combine(root, UserVaultDirName);
+    }
+
+    private static string VolumeLegacyVaultDirFor(string fullPath)
+    {
+#if FOLDERVAULT_TESTHOOK
+        string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
+        if (!string.IsNullOrWhiteSpace(testRoot)) return Path.Combine(testRoot!, "vault");
+#endif
+        string root = Path.GetPathRoot(fullPath) ?? throw new IOException("无法识别磁盘根目录。");
+        return Path.Combine(root, VaultDirName);
+    }
+
+    /// <summary>某个目录是否是当前账户的保险箱目录（自定义根、新布局或旧共用目录）。</summary>
     public static bool IsOwnVaultDirectory(string dir, string fullPathForVolume)
     {
         try
         {
             string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar);
-            string user = Path.GetFullPath(VaultDirFor(fullPathForVolume)).TrimEnd(Path.DirectorySeparatorChar);
-            if (string.Equals(full, user, StringComparison.OrdinalIgnoreCase)) return true;
-            string legacy = Path.GetFullPath(LegacyVaultDirFor(fullPathForVolume)).TrimEnd(Path.DirectorySeparatorChar);
-            return string.Equals(full, legacy, StringComparison.OrdinalIgnoreCase);
+            return VaultDirsFor(fullPathForVolume)
+                .Any(d => string.Equals(Path.GetFullPath(d).TrimEnd(Path.DirectorySeparatorChar),
+                    full, StringComparison.OrdinalIgnoreCase));
         }
         catch (Exception) { return false; }
+    }
+
+    /// <summary>
+    /// A-11：给界面/CLI 文案用的一句话"文件藏哪了"。
+    /// 自定义根目录下仍保留账户子目录，所以两种布局的描述对得上实际路径。
+    /// </summary>
+    public static string VaultLocationHint()
+    {
+        if (_customRoot.Length > 0)
+            return "你指定的文件夹 " + Path.Combine(_customRoot, UserVaultDirName) + "（隐藏的系统目录）";
+        return "磁盘上的加密存放目录 X:\\" + UserVaultDirName + "（每块磁盘一个，隐藏的系统目录）";
     }
 
     public static void EnsureRoot()
@@ -382,6 +502,45 @@ internal static class Store
     }
 
     // ---------- 配置 ----------
+
+    /// <summary>
+    /// A-11：只取"保险箱根目录"，不校验、不解密、不抛异常。
+    /// 目录加固、初始化防覆盖、改密扫描都在解锁之前运行，必须能在持有密钥之前知道数据放在哪。
+    /// </summary>
+    public static (string Root, List<string> History) ReadVaultRootQuietly()
+    {
+        var history = new List<string>();
+        foreach (string path in new[] { AppPaths.ConfigFile, AppPaths.ConfigBackup })
+        {
+            try
+            {
+                if (!File.Exists(path)) continue;
+                string text = Encoding.UTF8.GetString(ReadAllBytesWithRetry(path)).TrimStart('\uFEFF');
+                if (text.Length == 0) continue;
+
+                using var doc = JsonDocument.Parse(text);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) continue;
+                if (!doc.RootElement.TryGetProperty("VaultRoot", out var rootEl) ||
+                    rootEl.ValueKind != JsonValueKind.String)
+                    continue;
+
+                string root = rootEl.GetString() ?? "";
+                if (doc.RootElement.TryGetProperty("VaultRoots", out var listEl) &&
+                    listEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in listEl.EnumerateArray())
+                        if (item.ValueKind == JsonValueKind.String)
+                            history.Add(item.GetString() ?? "");
+                }
+                return (root, history);
+            }
+            catch (Exception)
+            {
+                // 配置损坏/被占用时退回"默认布局"，真正的报错留给正式读取路径
+            }
+        }
+        return ("", history);
+    }
 
     public static VaultConfig? LoadConfig() => LoadConfig(out _);
 
@@ -688,6 +847,9 @@ internal static class Store
         // 先写同内容备份，再写主配置：任何一步失败都不会留下“备份仍是旧密钥”的状态
         WriteAtomic(AppPaths.ConfigBackup, bytes);
         WriteAtomic(AppPaths.ConfigFile, bytes);
+
+        // 落盘成功后再让运行时路径跟着配置走（失败时保持旧值，避免"配置没写进去但路径变了"）
+        AppPaths.SetCustomRoot(cfg.VaultRoot, cfg.VaultRoots);
     }
 
     /// <summary>备份是否存在且与当前有效配置一致；不一致时应在解锁后重写备份。</summary>

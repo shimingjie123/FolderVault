@@ -71,6 +71,29 @@ internal static class UiSmoke
                     (x.Text ?? "").Contains("健康检查", StringComparison.Ordinal)) &&
                 toolsMenu.DropDownItems.Cast<ToolStripItem>().Any(x =>
                     (x.Text ?? "").Contains("防误删锁管理", StringComparison.Ordinal)));
+            // A-11：数据位置可迁移
+            var moveItem = toolsMenu?.DropDownItems.Cast<ToolStripItem>()
+                .FirstOrDefault(x => (x.Text ?? "").Contains("更改保险箱数据位置", StringComparison.Ordinal));
+            Check("工具菜单包含更改数据位置入口", moveItem != null);
+            using (var move = new MoveVaultForm(svc))
+            {
+                move.CreateControl();
+                move.PerformLayout();
+                Check("更改位置页构建成功", move.Controls.Count >= 2);
+                Check("更改位置页显示当前位置", move.CurrentText.Contains("位置", StringComparison.Ordinal));
+                Check("默认状态可开始（无容器时只改设置）", move.CanStart);
+                string occupied = Path.Combine(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+                    @"..\..\..\..\..")), ".screenshots", "_ui-move",
+                    Guid.NewGuid().ToString("N")[..6], "occupied");
+                Directory.CreateDirectory(occupied);
+                File.WriteAllText(Path.Combine(occupied, "keep.txt"), "x");
+                move.SetNewRoot(occupied);
+                Check("已有内容的文件夹不能作为新位置", !move.CanStart);
+                Check("拒绝时给出原因", move.PreviewText.Contains("其它内容", StringComparison.Ordinal));
+                move.SetNewRoot("");
+                Check("留空等于回到默认位置", move.CanStart &&
+                    move.PreviewText.Contains("默认位置", StringComparison.Ordinal));
+            }
             var helpMenu = form.MainMenuStrip?.Items.OfType<ToolStripMenuItem>()
                 .FirstOrDefault(x => (x.Text ?? "").Contains("帮助", StringComparison.Ordinal));
             Check("帮助菜单包含卸载与清理向导",

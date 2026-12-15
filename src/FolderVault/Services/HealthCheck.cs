@@ -69,6 +69,9 @@ internal sealed partial class VaultService
         progress?.Report("检查磁盘可用性…");
         CheckVolumes(report);
 
+        progress?.Report("检查数据位置…");
+        CheckVaultRoot(report);
+
         progress?.Report("检查临时残留与防误删锁…");
         CheckTempAndLocks(report);
 
@@ -392,6 +395,86 @@ internal sealed partial class VaultService
         {
             item.Status = "warn";
             item.Detail = "无法读取卷登记：" + ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// A-11：数据位置是否可用、索引里的容器是否都落在已知位置。
+    /// 配置被回滚（用了旧 config.json.bak）时，库能打开但扫描/改密看不到新位置的容器，
+    /// 这项检查就是专门用来提前发现这种情况的。
+    /// </summary>
+    private void CheckVaultRoot(HealthReport report)
+    {
+        var item = new HealthItem { Key = "vaultroot", Title = "保险箱数据位置" };
+        report.Items.Add(item);
+        try
+        {
+            string root = AppPaths.CustomRoot;
+            var lines = new List<string>();
+            lines.Add(root.Length == 0
+                ? "位置：默认（每个磁盘根目录各一个 .fvaulthide-u-<账户>）"
+                : "位置：" + root);
+
+            if (root.Length > 0)
+            {
+                bool exists;
+                try { exists = Directory.Exists(root); }
+                catch (Exception) { exists = false; }
+
+                if (!exists)
+                {
+                    item.Status = "warn";
+                    lines.Add("自定义目录当前不存在或无法访问。如果是磁盘没接上，请接回后再操作。");
+                }
+                else
+                {
+                    var cfg = LoadConfigWithLedger();
+                    string saved = cfg.VaultRootSerial ?? "";
+                    string now = PathSafety.VolumeSerialOf(root);
+                    if (saved.Length > 0 && now.Length > 0 &&
+                        !string.Equals(saved, now, StringComparison.OrdinalIgnoreCase))
+                    {
+                        item.Status = "warn";
+                        lines.Add("目录所在磁盘的卷序列号与登记不一致（常见于盘符变了）。" +
+                                  "请用「工具 → 更改保险箱数据位置…」重新指向同一块盘。");
+                    }
+                }
+            }
+
+            var scopes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var s in EnumerateVaultDirScopes(true))
+            {
+                try { scopes.Add(Path.GetFullPath(s.Path)); } catch (Exception) { }
+            }
+
+            int outside = 0;
+            foreach (var it in Items)
+            {
+                if (it.Protected || string.IsNullOrEmpty(it.ContainerPath)) continue;
+                try
+                {
+                    string? dir = Path.GetDirectoryName(it.ContainerPath);
+                    if (string.IsNullOrEmpty(dir)) continue;
+                    if (!scopes.Contains(Path.GetFullPath(dir))) outside++;
+                }
+                catch (Exception) { }
+            }
+            if (outside > 0)
+            {
+                item.Status = "warn";
+                lines.Add("有 " + outside + " 条记录的容器不在已知数据位置（可能配置被回滚过）。" +
+                          "这些容器仍能打开/恢复，但重建与改密可能漏掉，请用「更改保险箱数据位置…」重新指向。");
+            }
+
+            if (AppPaths.RootHistory.Count > 0)
+                lines.Add("历史位置（仍会被扫描）：" + string.Join("、", AppPaths.RootHistory));
+
+            item.Detail = string.Join("\n", lines);
+        }
+        catch (Exception ex)
+        {
+            item.Status = "warn";
+            item.Detail = "无法检查数据位置：" + ex.Message;
         }
     }
 

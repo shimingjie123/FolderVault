@@ -363,16 +363,37 @@ internal sealed partial class VaultService
     /// </summary>
     private readonly record struct VaultDirScope(string Path, bool Legacy);
 
+    /// <summary>
+    /// A-11：扫描作用域＝自定义根（当前 + 历史）+ 各固定卷的默认布局。
+    /// 重建、目录加固、part 清理、初始化防覆盖、改密收集容器全部走这一个入口。
+    /// </summary>
     private static IEnumerable<VaultDirScope> EnumerateVaultDirScopes(bool includeRemovable)
     {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 1) 自定义根：当前根优先，其次历史上用过的根（迁移后旧位置可能还有孤儿容器）
+        var roots = new List<string>();
+        if (AppPaths.CustomRoot.Length > 0) roots.Add(AppPaths.CustomRoot);
+        roots.AddRange(AppPaths.RootHistory);
+        foreach (var root in roots)
+        {
+            foreach (var scope in ScopesUnderRoot(root))
+            {
+                bool exists;
+                try { exists = Directory.Exists(scope.Path); }
+                catch (Exception) { exists = false; }
+                if (exists && seen.Add(scope.Path)) yield return scope;
+            }
+        }
+
 #if FOLDERVAULT_TESTHOOK
         string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
         if (!string.IsNullOrWhiteSpace(testRoot))
         {
             string baseDir = Path.Combine(testRoot!, "vault");
             string userDir = Path.Combine(baseDir, AppPaths.UserVaultDirName);
-            if (Directory.Exists(userDir)) yield return new VaultDirScope(userDir, false);
-            if (Directory.Exists(baseDir)) yield return new VaultDirScope(baseDir, true);
+            if (Directory.Exists(userDir) && seen.Add(userDir)) yield return new VaultDirScope(userDir, false);
+            if (Directory.Exists(baseDir) && seen.Add(baseDir)) yield return new VaultDirScope(baseDir, true);
             yield break;
         }
 #endif
@@ -410,9 +431,17 @@ internal sealed partial class VaultService
                 bool exists;
                 try { exists = Directory.Exists(scope.Path); }
                 catch (Exception) { exists = false; }
-                if (exists) yield return scope;
+                if (exists && seen.Add(scope.Path)) yield return scope;
             }
         }
+    }
+
+    /// <summary>某个根目录下属于本工具的两种目录：按账户隔离的新布局与 2.5.0 的旧共用布局。</summary>
+    private static IEnumerable<VaultDirScope> ScopesUnderRoot(string root)
+    {
+        if (string.IsNullOrWhiteSpace(root)) yield break;
+        yield return new VaultDirScope(Path.Combine(root, AppPaths.UserVaultDirName), false);
+        yield return new VaultDirScope(Path.Combine(root, AppPaths.VaultDirName), true);
     }
 
     /// <summary>初始化防误覆盖需要看所有已就绪磁盘（含可移动盘上的旧容器）。</summary>

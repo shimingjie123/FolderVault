@@ -297,8 +297,9 @@ internal static class EnvironmentCheck
         try
         {
             dataDir = AppPaths.Root;
-            var dirs = new List<string> { AppPaths.UserVaultDirName };
-            vaultDirs = "各磁盘根目录下的 " + string.Join(" / ", dirs);
+            vaultDirs = AppPaths.CustomRoot.Length > 0
+                ? Path.Combine(AppPaths.CustomRoot, AppPaths.UserVaultDirName)
+                : "各磁盘根目录下的 " + AppPaths.UserVaultDirName;
         }
         catch (Exception) { return; }
 

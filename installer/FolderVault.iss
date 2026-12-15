@@ -1,4 +1,4 @@
-﻿; FolderVault 安装器（A-07）。由 build.ps1 -Publish -Installer 调用 ISCC.exe 编译。
+; FolderVault 安装器（A-07）。由 build.ps1 -Publish -Installer 调用 ISCC.exe 编译。
 ; 需要 Inno Setup 6.3 或更新（用到 ArchitecturesAllowed=x64compatible 与 {userpf}）。
 ; 本文件含中文，必须保存为带 BOM 的 UTF-8，否则 ISCC 会按 ANSI 解析成乱码。
 ;
@@ -10,7 +10,7 @@
 ;   - 永不删除保险箱数据：%LOCALAPPDATA%\FolderVault 与各盘 .fvaulthide-u-* 一律原样保留。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.13.0"
+  #define MyAppVersion "2.14.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"

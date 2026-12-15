@@ -68,7 +68,7 @@ internal sealed class GuideForm : Form
         AddSection(stack, ref row, "一、隐藏的文件在哪里？",
             "· 就在 FolderVault 主界面的列表里：解锁后看到的每一行，就是一个被藏起来的文件或文件夹。\n" +
             "· 原位置（例如 D:\\工作\\报告.docx）已经没有了，所以在资源管理器里搜不到——这是正常的。\n" +
-            "· 磁盘上还有一份加密数据包，放在 X:\\.fvaulthide-u-<你的账户>（隐藏的系统目录）。" +
+            "· 磁盘上还有一份加密数据包，放在 " + AppPaths.VaultLocationHint() + "。" +
             "它是解密唯一的来源，请不要手动删除、改名或移动。\n" +
             "· 如果你用的是「原地加密」：文件没有被藏起来，只是变成同目录下的「名字.fvlock」。");
 

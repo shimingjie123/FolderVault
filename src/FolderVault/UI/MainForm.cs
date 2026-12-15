@@ -231,7 +231,7 @@ internal sealed class MainForm : Form
             MaximumSize = new Size(640, 0),
             Font = new Font("Microsoft YaHei UI", 8.5F),
             ForeColor = Color.FromArgb(150, 150, 150),
-            Text = "磁盘上的加密存放目录 X:\\.fvaulthide-u-<你的账户> 是隐藏的系统目录，请不要手动删除或改名。"
+            Text = AppPaths.VaultLocationHint() + "，请不要手动删除或改名。"
         };
 
         card.Controls.Add(_emptyTitle, 0, 0);
@@ -567,6 +567,7 @@ internal sealed class MainForm : Form
         tools.DropDownItems.Add("设置/更新密保问题(&S)", null, (_, _) => ConfigureSecurityQuestions());
         tools.DropDownItems.Add("设置恢复密钥(&Y)…", null, (_, _) => ConfigureRecoveryKey());
         tools.DropDownItems.Add("从容器重建索引(&B)", null, (_, _) => _ = RebuildIndex());
+        tools.DropDownItems.Add("更改保险箱数据位置(&R)…", null, (_, _) => ShowMoveVaultRoot());
         tools.DropDownItems.Add(new ToolStripSeparator());
         tools.DropDownItems.Add("扫描并登记 .fvlock(&L)…", null, (_, _) => ScanProtected());
         tools.DropDownItems.Add("清理离线磁盘/失效登记(&V)…", null, (_, _) => DiscardUnavailable());
@@ -1602,7 +1603,7 @@ internal sealed class MainForm : Form
             Audit.Log("config", "export-ok");
             Info("配置恢复副本已导出。\n\n它只包含用主密码包裹的数据密钥，不包含容器本体，也不包含明文数据。" +
                  "\n请把它和主密码分开保管；拿到副本的人仍需要主密码才能解密。" +
-                 "\n恢复时还需各磁盘保险箱目录（.fvaulthide*）下的 .fv 容器，请一并备份。");
+                 "\n恢复时还需保险箱数据目录下的 .fv 容器（" + AppPaths.VaultLocationHint() + "），请一并备份。");
         }
         catch (Exception ex)
         {
@@ -1681,6 +1682,24 @@ internal sealed class MainForm : Form
     }
 
     private void ShowLockManager() => LockManagerForm.Show(this, _svc);
+
+    /// <summary>A-11：更换数据位置。迁移期间停掉闲置自动锁定，避免搬一半被自己锁上。</summary>
+    private void ShowMoveVaultRoot()
+    {
+        _idle.Stop();
+        try
+        {
+            MoveVaultForm.Show(this, _svc, () =>
+            {
+                RefreshList();
+                _statusLabel.Text = "数据位置已更新";
+            });
+        }
+        finally
+        {
+            _idle.Start();
+        }
+    }
 
     private void ShowUninstall()
     {

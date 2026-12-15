@@ -855,6 +855,7 @@ internal static class TestProgram
         TestHealthCheck(svc, work);
         TestBatchOps(svc, work);
         TestContainerV3(svc, work);
+        TestVaultRootMigration(svc, work, password);
     }
 
     /// <summary>A-01：v3 容器——头部可独立认证、内容分块 AEAD、v2 仍可读。</summary>
@@ -1718,6 +1719,149 @@ internal static class TestProgram
         File.Delete(ownLegacyPath);
         svc.PurgeMissing(ownItem);
         File.Delete(foreignPath);
+    }
+
+    /// <summary>A-11：自定义保险箱根目录（配置 + 校验 + 同卷迁移 + 中断续跑 + 切回默认）。</summary>
+    private static void TestVaultRootMigration(VaultService svc, string work, string password)
+    {
+        Console.WriteLine("== A-11 自定义数据位置 / 迁移 ==");
+
+        string userDirName = AppPaths.UserVaultDirName;
+        // 自定义根目录不能放在程序目录里（真实产品也这么拒绝），
+        // 所以这里放到仓库根的 .screenshots 下（已 gitignore），与测试输出目录不同卷层。
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\.."));
+        string sandbox = Path.Combine(repoRoot, ".screenshots", "_a11-tests", Guid.NewGuid().ToString("N")[..8]);
+        string root1 = Path.Combine(sandbox, "root1");
+        string root2 = Path.Combine(sandbox, "root2");
+        Directory.CreateDirectory(root1);
+        Directory.CreateDirectory(root2);
+
+        // 前置：把前面用例留下的"文件已不在"的记录清掉，否则迁移会被拒绝
+        svc.RefreshFromDisk();
+        foreach (var stale in svc.Items.Where(x => !x.Protected && !File.Exists(x.ContainerPath)).ToList())
+            svc.PurgeMissing(stale);
+        Check("A-11 前置：列表里的容器都在", svc.Items.Where(x => !x.Protected).All(x => File.Exists(x.ContainerPath)));
+
+        // ---- 根目录校验规则 ----
+        Check("拒绝已有其它内容的文件夹", !svc.PreviewMove(Path.Combine(work, "src")).Ok);
+        Check("拒绝与数据目录重叠", !svc.PreviewMove(AppPaths.Root).Ok);
+        Check("拒绝磁盘根目录", !svc.PreviewMove((Path.GetPathRoot(work) ?? "C:\\").TrimEnd('\\')).Ok);
+        Check("拒绝保险箱目录自身", !svc.PreviewMove(AppPaths.VaultDirFor(work)).Ok);
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (windows.Length > 0)
+            Check("拒绝系统目录", !svc.PreviewMove(Path.Combine(windows, "vault-a11")).Ok);
+
+        // ---- 先在默认布局放一个文件 ----
+        string sample = Path.Combine(work, "a11-file.txt");
+        File.WriteAllText(sample, "a11-payload");
+        Check("A-11 样本隐藏成功", svc.Hide(sample).Ok);
+        var item = svc.Items.First(x => x.Name == "a11-file.txt");
+        string defaultDir = AppPaths.DefaultVaultDirFor(item.OriginalPath);
+        Check("默认布局：容器在磁盘保险箱目录",
+            string.Equals(Path.GetDirectoryName(item.ContainerPath), defaultDir, StringComparison.OrdinalIgnoreCase));
+
+        // ---- 预览 ----
+        var preview = svc.PreviewMove(root1);
+        Check("空文件夹可作为新位置", preview.Ok);
+        Check("预览无阻塞项", preview.Blockers.Count == 0);
+        Check("预览统计到要搬的容器", preview.Containers >= 1);
+        Check("预览判定为同卷（改名即可）", preview.SameVolume);
+
+        // ---- 同卷迁移 ----
+        string oldPath = item.ContainerPath;
+        var moved = svc.MoveVaultRoot(root1);
+        Check("迁移成功", moved.Ok);
+        Check("容器已在新根目录下",
+            File.Exists(item.ContainerPath) &&
+            item.ContainerPath.StartsWith(root1, StringComparison.OrdinalIgnoreCase));
+        Check("索引记录已指向新路径",
+            string.Equals(item.ContainerPath, Path.Combine(root1, userDirName, item.Id + ".fv"),
+                StringComparison.OrdinalIgnoreCase));
+        Check("旧位置的容器已删除", !File.Exists(oldPath));
+        Check("配置文件记录了新根目录",
+            string.Equals(Store.ReadVaultRootQuietly().Root, Path.GetFullPath(root1), StringComparison.OrdinalIgnoreCase));
+        Check("运行时根目录已同步", string.Equals(AppPaths.CustomRoot, Path.GetFullPath(root1),
+            StringComparison.OrdinalIgnoreCase));
+        Check("迁移日志已清除", !MoveJournal.Exists);
+
+        // ---- 之后新加的文件直接落到自定义根 ----
+        string sample2 = Path.Combine(work, "a11-file2.txt");
+        File.WriteAllText(sample2, "a11-payload-2");
+        Check("A-11 第二个样本隐藏成功", svc.Hide(sample2).Ok);
+        var item2 = svc.Items.First(x => x.Name == "a11-file2.txt");
+        Check("新容器落在自定义根目录",
+            item2.ContainerPath.StartsWith(Path.Combine(root1, userDirName), StringComparison.OrdinalIgnoreCase));
+
+        // ---- 未入索引的容器一起搬 ----
+        string orphanDir = Path.Combine(root1, userDirName);
+        string orphanPath = WriteRawContainer(orphanDir, SecurityUtil.CurrentUserKey, work, "a11-orphan.txt", svc, out _);
+        var preview2 = svc.PreviewMove(root2);
+        Check("预览计入未入索引的容器", preview2.Orphans >= 1);
+        var moved2 = svc.MoveVaultRoot(root2);
+        Check("第二次迁移成功", moved2.Ok);
+        string orphanNew = Path.Combine(root2, userDirName, Path.GetFileName(orphanPath));
+        Check("未入索引的容器也一起搬走", File.Exists(orphanNew));
+        Check("旧位置没有留下孤儿容器", !File.Exists(orphanPath));
+
+        // ---- 健康检查能报出数据位置 ----
+        var health = svc.RunHealthCheck(false);
+        var rootItem = health.Items.FirstOrDefault(i => i.Key == "vaultroot");
+        Check("健康检查包含数据位置项", rootItem != null);
+        Check("自定义位置时数据位置项正常", rootItem?.Status == "ok");
+
+        // ---- 中断在复制阶段：启动续跑要清掉未完成的副本 ----
+        string keepId = item2.Id;
+        string from = item2.ContainerPath;
+        string toDir = Path.Combine(root1, userDirName);
+        Directory.CreateDirectory(toDir);
+        string halfCopy = Path.Combine(toDir, Path.GetFileName(from));
+        File.Copy(from, halfCopy);
+        var plan = new MovePlan
+        {
+            Phase = MoveJournal.PhaseCopying,
+            OldRoot = Path.GetFullPath(root2),
+            NewRoot = Path.GetFullPath(root1)
+        };
+        plan.Items.Add(new MoveEntry
+        {
+            Id = keepId,
+            OriginalPath = item2.OriginalPath,
+            From = from,
+            To = halfCopy,
+            Size = new FileInfo(from).Length
+        });
+        MoveJournal.Save(plan, svc.EncKey, svc.MacKey);
+        Check("迁移日志可写入", MoveJournal.Exists);
+        svc.RecoverAll();
+        Check("中断后未完成的副本被清理", !File.Exists(halfCopy));
+        Check("中断后原容器仍在", File.Exists(from));
+        Check("中断后续跑清除了迁移日志", !MoveJournal.Exists);
+
+        // ---- 切回默认逐卷布局 ----
+        var back = svc.MoveVaultRoot("");
+        Check("可切回默认布局", back.Ok);
+        Check("容器回到默认保险箱目录",
+            File.Exists(item2.ContainerPath) &&
+            string.Equals(Path.GetDirectoryName(item2.ContainerPath),
+                AppPaths.DefaultVaultDirFor(item2.OriginalPath), StringComparison.OrdinalIgnoreCase));
+        Check("配置已清空自定义根", Store.ReadVaultRootQuietly().Root.Length == 0);
+        Check("回到默认后没有残留自定义根", AppPaths.CustomRoot.Length == 0);
+
+        // 已经在默认布局时再点一次「恢复默认」：什么都不用搬，也不能报错
+        var again = svc.MoveVaultRoot("");
+        Check("已在默认布局时再切默认不报错", again.Ok);
+
+        // ---- 重新解锁：配置持久化生效，记录可读 ----
+        var reopened = VaultService.TryUnlock(password);
+        Check("搬完后仍能用主密码解锁", reopened != null);
+        var reopenedItem = reopened!.Items.FirstOrDefault(x => string.Equals(x.Id, keepId, StringComparison.OrdinalIgnoreCase));
+        Check("解锁后记录指向默认目录",
+            reopenedItem != null && string.Equals(Path.GetDirectoryName(reopenedItem.ContainerPath),
+                AppPaths.DefaultVaultDirFor(item2.OriginalPath), StringComparison.OrdinalIgnoreCase));
+
+        // ---- 收尾 ----
+        if (File.Exists(orphanNew)) TryDelete(orphanNew);
+        TryDelete(sandbox);
     }
 
     /// <summary>Q-25：环境体检至少能给出结论、可复制，且不会把 NTFS 误判为阻塞项。</summary>

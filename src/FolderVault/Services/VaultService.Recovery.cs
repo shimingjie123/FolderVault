@@ -93,6 +93,9 @@ internal sealed partial class VaultService
 
         CleanupContainerParts();
 
+        // A-11：上次更换数据位置没跑完（崩溃/断电）时在这里收尾
+        ResumeMoveIfAny(report);
+
         // Q-09：本次运行里删不掉的日志也要上报，不能静默吞掉
         foreach (var (path, reason) in Journal.TakeClearFailures())
             report.AddUnclean(path + "（" + reason + "）");

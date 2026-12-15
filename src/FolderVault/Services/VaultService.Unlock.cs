@@ -157,6 +157,9 @@ internal sealed partial class VaultService
         var cfg = Store.LoadConfig(out cfgFromBackup);
         if (cfg == null) return null;
 
+        // A-11：以正式配置为准同步"数据放在哪"，覆盖启动时那次宽松读取的结果
+        AppPaths.SetCustomRoot(cfg.VaultRoot, cfg.VaultRoots);
+
         byte[] salt;
         try { salt = Convert.FromBase64String(cfg.Salt); }
         catch (FormatException) { throw new InvalidDataException("配置中的 Salt 不是合法 Base64。"); }

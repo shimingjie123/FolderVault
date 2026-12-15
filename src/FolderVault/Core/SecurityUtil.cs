@@ -465,6 +465,33 @@ internal static class PathSafety
 
     private static readonly Guid DownloadsFolderId = new("374DE290-123F-4565-9164-39C4925E467B");
 
+    /// <summary>
+    /// 目录/文件所在卷的序列号（8 位十六进制）；读不到时返回空串。
+    /// A-11：用来识别"盘符漂移"（同一块盘从 D: 变成 E:），而不是把数据判成丢失。
+    /// </summary>
+    public static string VolumeSerialOf(string path)
+    {
+        IntPtr h = IntPtr.Zero;
+        try
+        {
+            h = CreateFileW(path, 0, FileShareReadWriteDelete, IntPtr.Zero, OpenExisting,
+                FileFlagBackupSemantics, IntPtr.Zero);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) return "";
+            using var safe = new Microsoft.Win32.SafeHandles.SafeFileHandle(h, ownsHandle: false);
+            return GetFileInformationByHandle(safe, out var info)
+                ? info.VolumeSerialNumber.ToString("X8", System.Globalization.CultureInfo.InvariantCulture)
+                : "";
+        }
+        catch (Exception)
+        {
+            return "";
+        }
+        finally
+        {
+            if (h != IntPtr.Zero && h != new IntPtr(-1)) CloseHandle(h);
+        }
+    }
+
     /// <summary>硬链接数；无法读取时按 1 处理（不阻断普通文件）。</summary>
     public static uint GetHardLinkCount(string path)
     {

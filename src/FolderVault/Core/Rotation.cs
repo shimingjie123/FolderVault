@@ -573,6 +573,19 @@ internal sealed partial class VaultService
             }
         }
 
+        // A-11：自定义根（当前 + 历史）所在磁盘不可用时，其上可能还有未入索引的容器
+        foreach (var root in new[] { AppPaths.CustomRoot }.Concat(AppPaths.RootHistory))
+        {
+            if (string.IsNullOrEmpty(root)) continue;
+            bool exists;
+            try { exists = Directory.Exists(root); }
+            catch (Exception) { exists = false; }
+            if (exists) continue;
+            if (IsVolumeReady(root)) continue; // 目录被删但磁盘在：容器确实不在了，不阻断
+            throw new IOException("保险箱数据目录 " + root + " 所在磁盘不可用。" +
+                                  "请接回该磁盘后再修改主密码，以免未入索引的旧密钥容器被永久锁死。");
+        }
+
         // 索引 + .fvlock 台账都是"必须存在且必须轮换"的容器。
         // 任何缺失都中止，不能跳过——否则旧密钥销毁后它们永久打不开。
         var expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

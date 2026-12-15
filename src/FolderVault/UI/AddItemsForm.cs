@@ -375,7 +375,9 @@ internal sealed class AddItemsForm : Form
 
         if (AppPaths.IsVaultDirectoryPath(full))
         {
-            error = "这是保险箱内部目录（.fvaulthide…），请不要直接操作它。";
+            error = "这是保险箱的存放目录（" +
+                    (AppPaths.CustomRoot.Length > 0 ? AppPaths.CustomRoot : ".fvaulthide…") +
+                    "），请不要直接把文件放进去。";
             return false;
         }
         if (!File.Exists(full) && !Directory.Exists(full))

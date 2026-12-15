@@ -41,6 +41,8 @@
     <Compile Include="..\..\src\FolderVault\Shell\Shortcuts.cs" />
     <Compile Include="..\..\src\FolderVault\Core\PasswordPolicy.cs" />
     <Compile Include="..\..\src\FolderVault\Core\Progress.cs" />
+    <Compile Include="..\..\src\FolderVault\Core\VaultRootPolicy.cs" />
+    <Compile Include="..\..\src\FolderVault\Core\MoveJournal.cs" />
     <Compile Include="..\..\src\FolderVault\Core\ItemQuery.cs" />
     <Compile Include="..\..\src\FolderVault\Services\LockLedger.cs" />
     <Compile Include="..\..\src\FolderVault\Services\LockService.cs" />

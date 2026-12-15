@@ -27,6 +27,10 @@ internal static class Program
         {
             Audit.Log("startup", Application.ProductVersion);
 
+            // A-11：先把自定义数据位置读进来（不校验、不抛异常）。
+            // 解锁、CLI 与启动加固都要看它，否则自定义位置上的容器会被当成"不存在"。
+            try { AppPaths.ReloadCustomRoot(); } catch (Exception) { }
+
             string exe = Environment.ProcessPath ?? Application.ExecutablePath;
             string first = args.Length > 0 ? args[0].Trim().ToLowerInvariant() : "";
 
@@ -602,7 +606,7 @@ internal static class Program
             if (svc.IndexDamaged)
             {
                 report.Add("索引已损坏且没有可用备份",
-                    "容器文件仍完整保存在各磁盘的保险箱目录（.fvaulthide*）中，" +
+                    "容器文件仍完整保存在" + AppPaths.VaultLocationHint() + "中，" +
                     "请用「工具 → 从容器重建索引」恢复列表。",
                     true);
             }
