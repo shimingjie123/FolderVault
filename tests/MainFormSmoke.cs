@@ -75,25 +75,96 @@ internal static class UiSmoke
             var moveItem = toolsMenu?.DropDownItems.Cast<ToolStripItem>()
                 .FirstOrDefault(x => (x.Text ?? "").Contains("更改保险箱数据位置", StringComparison.Ordinal));
             Check("工具菜单包含更改数据位置入口", moveItem != null);
+
+            string shotBase = Path.Combine(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+                @"..\..\..\..\..")), ".screenshots", "_ui-move", Guid.NewGuid().ToString("N")[..6]);
             using (var move = new MoveVaultForm(svc))
             {
                 move.CreateControl();
                 move.PerformLayout();
                 Check("更改位置页构建成功", move.Controls.Count >= 2);
                 Check("更改位置页显示当前位置", move.CurrentText.Contains("位置", StringComparison.Ordinal));
-                Check("默认状态可开始（无容器时只改设置）", move.CanStart);
-                string occupied = Path.Combine(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
-                    @"..\..\..\..\..")), ".screenshots", "_ui-move",
-                    Guid.NewGuid().ToString("N")[..6], "occupied");
+
+                // A-11 收尾 1：默认布局下「恢复默认」是禁用态，原因就地写在按钮旁边
+                Check("默认布局时恢复默认不可点", !move.ResetEnabled);
+                Check("默认布局时就地说明已是默认位置",
+                    move.ResetHint.Contains("当前已经是默认位置", StringComparison.Ordinal));
+
+                // A-11 收尾 1b：没有可搬的东西时不给可点的开始按钮
+                Check("留空且无容器时没有可点的开始", !move.StartEnabled && !move.CanStart);
+                Check("无搬迁时预览说明原因",
+                    move.PreviewText.Contains("没有需要搬迁的容器", StringComparison.Ordinal));
+                move.ResetToDefault();
+                Check("恢复默认后仍是「无搬迁」状态", !move.StartEnabled && move.NewRoot.Length == 0);
+
+                string emptyTarget = Path.Combine(shotBase, "empty");
+                Directory.CreateDirectory(emptyTarget);
+                move.SetNewRoot(emptyTarget);
+                Check("选到空文件夹后可开始（无容器时只改设置）", move.CanStart && move.StartEnabled);
+
+                string occupied = Path.Combine(shotBase, "occupied");
                 Directory.CreateDirectory(occupied);
                 File.WriteAllText(Path.Combine(occupied, "keep.txt"), "x");
                 move.SetNewRoot(occupied);
                 Check("已有内容的文件夹不能作为新位置", !move.CanStart);
                 Check("拒绝时给出原因", move.PreviewText.Contains("其它内容", StringComparison.Ordinal));
+
                 move.SetNewRoot("");
-                Check("留空等于回到默认位置", move.CanStart &&
+                Check("留空回到默认位置且不再可开始", !move.CanStart &&
                     move.PreviewText.Contains("默认位置", StringComparison.Ordinal));
+
+                // A-11 收尾 2：进度必须能看出"第几个、搬哪个文件、到几成"
+                move.ApplyProgress(new ProgressInfo(2_500_000, 10_000_000, "搬迁", "机密资料.zip", 3, 8));
+                Check("进度行显示第几个", move.StatusText.Contains("3/8", StringComparison.Ordinal));
+                Check("进度行显示当前文件名", move.StatusText.Contains("机密资料.zip", StringComparison.Ordinal));
+                Check("进度行显示百分比", move.StatusText.Contains("25%", StringComparison.Ordinal));
+                Check("进度条同步到 25%", move.BarVisible && move.BarValue == 250);
+                Check("没有批次信息时不写 0/0",
+                    !MoveVaultForm.DescribeProgress(new ProgressInfo(1, 2, "校验", "a.fv"))
+                        .Contains("0/0", StringComparison.Ordinal));
+
+                // A-11 收尾 2b：中止/结束走同一条恢复路径——进度区收起、按钮复位、能立刻再来一次
+                move.SetNewRoot(emptyTarget);
+                move.ApplyProgress(new ProgressInfo(1, 2, "搬迁", "a.fv", 1, 2));
+                typeof(MoveVaultForm).GetMethod("EndBusy", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .Invoke(move, null);
+                Check("搬迁结束后进度区收起", !move.BarVisible);
+                Check("搬迁结束后取消按钮复位",
+                    move.CancelButtonControl.Text == "取消" && move.CancelButtonControl.Enabled);
+                Check("搬迁结束后输入框恢复可用", move.PathBoxEnabled);
+                Check("搬迁结束后可以立即再次开始", move.StartEnabled);
+
+                // A-11 收尾 3：最小窗口下底部按钮不重叠、都在底栏内、输入框仍可用
+                move.Size = move.MinimumSize;
+                move.PerformLayout();
+                var startBtn = move.StartButtonControl;
+                var cancelBtn = move.CancelButtonControl;
+                Check("最小窗口下开始/取消不重叠", !startBtn.Bounds.IntersectsWith(cancelBtn.Bounds));
+                Check("最小窗口下两个按钮都在底栏内",
+                    startBtn.Parent != null &&
+                    startBtn.Parent.ClientRectangle.Contains(startBtn.Bounds) &&
+                    startBtn.Parent.ClientRectangle.Contains(cancelBtn.Bounds));
+                Check("最小窗口下位置输入框仍可用", move.PathBoxWidth >= 120);
             }
+
+            // A-11 收尾 1c：自定义位置下「恢复默认」恢复可点，点一下就能搬回默认布局
+            string customRoot = Path.Combine(shotBase, "custom");
+            Directory.CreateDirectory(customRoot);
+            Check("切到自定义位置成功", svc.MoveVaultRoot(customRoot).Ok);
+            using (var moveBack = new MoveVaultForm(svc))
+            {
+                moveBack.CreateControl();
+                moveBack.PerformLayout();
+                Check("自定义位置时恢复默认可点", moveBack.ResetEnabled);
+                Check("自定义位置时不显示已是默认的提示", moveBack.ResetHint.Length == 0);
+                moveBack.SetNewRoot(customRoot);
+                Check("指向当前所在的自定义位置时不给可开始",
+                    !moveBack.CanStart && !moveBack.StartEnabled);
+                moveBack.ResetToDefault();
+                Check("点恢复默认后可以搬回默认布局",
+                    moveBack.NewRoot.Length == 0 && moveBack.CanStart && moveBack.StartEnabled);
+            }
+            Check("搬回默认布局成功", svc.MoveVaultRoot("").Ok);
             var helpMenu = form.MainMenuStrip?.Items.OfType<ToolStripMenuItem>()
                 .FirstOrDefault(x => (x.Text ?? "").Contains("帮助", StringComparison.Ordinal));
             Check("帮助菜单包含卸载与清理向导",
@@ -493,3 +564,5 @@ internal static class UiSmoke
         try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch (Exception) { }
     }
 }
+
+

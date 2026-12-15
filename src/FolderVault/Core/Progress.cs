@@ -3,7 +3,10 @@ using System.Globalization;
 namespace FolderVault;
 
 /// <summary>Q-12：真实字节进度。Stage 是"校验/解密/加密/解压"，ItemName 只用于显示。</summary>
-internal readonly record struct ProgressInfo(long BytesDone, long BytesTotal, string Stage, string ItemName = "")
+/// <param name="Index">当前处理的是第几个对象（1 起，0 表示不区分批次）。</param>
+/// <param name="Total">本次一共要处理多少个对象（0 表示不区分批次）。</param>
+internal readonly record struct ProgressInfo(long BytesDone, long BytesTotal, string Stage, string ItemName = "",
+    int Index = 0, int Total = 0)
 {
     public double Fraction => BytesTotal > 0 ? Math.Clamp((double)BytesDone / BytesTotal, 0d, 1d) : 0d;
 

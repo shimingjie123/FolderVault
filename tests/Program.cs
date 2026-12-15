@@ -1792,6 +1792,19 @@ internal static class TestProgram
         Check("新容器落在自定义根目录",
             item2.ContainerPath.StartsWith(Path.Combine(root1, userDirName), StringComparison.OrdinalIgnoreCase));
 
+        // ---- 取消（预取消令牌）：数据留在原地，且不留下会让下次预览卡住的迁移日志 ----
+        string root3 = Path.Combine(sandbox, "root3");
+        Directory.CreateDirectory(root3);
+        var canceled = svc.MoveVaultRoot(root3, null, new CancellationToken(true));
+        Check("预取消的迁移报告为已取消", canceled.Cancelled && !canceled.Ok);
+        Check("取消后容器仍在原位置",
+            svc.Items.Where(x => !x.Protected).All(x => File.Exists(x.ContainerPath)));
+        Check("取消后运行时根目录没变",
+            string.Equals(AppPaths.CustomRoot, Path.GetFullPath(root1), StringComparison.OrdinalIgnoreCase));
+        Check("取消后没有残留迁移日志", !MoveJournal.Exists);
+        var afterCancel = svc.PreviewMove(root2);
+        Check("取消后能立刻重新开始（预览不被日志挡住）", afterCancel.CanProceed);
+
         // ---- 未入索引的容器一起搬 ----
         string orphanDir = Path.Combine(root1, userDirName);
         string orphanPath = WriteRawContainer(orphanDir, SecurityUtil.CurrentUserKey, work, "a11-orphan.txt", svc, out _);
@@ -1850,6 +1863,10 @@ internal static class TestProgram
         // 已经在默认布局时再点一次「恢复默认」：什么都不用搬，也不能报错
         var again = svc.MoveVaultRoot("");
         Check("已在默认布局时再切默认不报错", again.Ok);
+        var nothing = svc.PreviewMove("");
+        Check("默认布局下预览判定为无需搬迁", nothing.Ok && nothing.NothingToDo);
+        Check("无需搬迁的预览给出人话解释",
+            nothing.Describe().Contains("没有需要搬迁的容器", StringComparison.Ordinal));
 
         // ---- 重新解锁：配置持久化生效，记录可读 ----
         var reopened = VaultService.TryUnlock(password);

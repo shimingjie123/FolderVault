@@ -35,13 +35,25 @@ internal sealed class MovePreview
     public long Bytes { get; init; }
     public long FreeBytes { get; init; }
     public bool SameVolume { get; init; }
+    /// <summary>目标位置与当前生效的位置是否同一个（空对空也算相同）。</summary>
+    public bool SameAsCurrent { get; init; }
     public string NewRootSerial { get; init; } = "";
     public List<string> Blockers { get; init; } = new();
     public bool CanProceed => Ok && Blockers.Count == 0;
 
+    /// <summary>
+    /// 位置没变、也没有容器要搬：按下去只会写一遍配置，等于什么也没做。
+    /// 界面据此禁掉「开始搬迁」，否则用户会以为按钮坏了或者搬了但没生效。
+    /// </summary>
+    public bool NothingToDo => CanProceed && Containers == 0 && Orphans == 0 && SameAsCurrent;
+
     public string Describe()
     {
         if (!Ok) return Error;
+        if (NothingToDo)
+            return ToDefault
+                ? "当前就在默认位置（每个磁盘各一个），没有需要搬迁的容器。"
+                : "当前就放在这个位置，没有需要搬迁的容器。";
         string where = ToDefault ? "默认位置（每个磁盘各一个）" : NewRoot;
         string text = "搬到 " + where + "：容器 " + Containers + " 个（约 " + ProgressInfo.FormatBytes(Bytes) + "）";
         if (Orphans > 0) text += "，另有 " + Orphans + " 个未入索引的容器一起搬";
@@ -179,6 +191,9 @@ internal sealed partial class VaultService
             Bytes = bytes,
             FreeBytes = free,
             SameVolume = sameVolume,
+            SameAsCurrent = toDefault
+                ? AppPaths.CustomRoot.Length == 0
+                : string.Equals(normalized, AppPaths.CustomRoot, StringComparison.OrdinalIgnoreCase),
             NewRootSerial = toDefault ? "" : PathSafety.VolumeSerialOf(normalized),
             Blockers = blockers
         };
@@ -251,8 +266,10 @@ internal sealed partial class VaultService
             MoveJournal.Save(journal, EncKey, MacKey);
 
             // ---------- 阶段 1：搬运 + 全量校验 ----------
-            foreach (var e in journal.Items)
+            int total = journal.Items.Count;
+            for (int i = 0; i < total; i++)
             {
+                var e = journal.Items[i];
                 ct.ThrowIfCancellationRequested();
 
                 if (File.Exists(e.To))
@@ -260,18 +277,22 @@ internal sealed partial class VaultService
 
                 bool sameVolume = string.Equals(Path.GetPathRoot(e.From), Path.GetPathRoot(e.To),
                     StringComparison.OrdinalIgnoreCase);
+                string name = Path.GetFileName(e.From);
 
                 if (sameVolume)
                 {
+                    progress?.Report(new ProgressInfo(doneBytes, totalBytes, "搬迁", name, i + 1, total));
                     Store.MoveFileWithRetry(e.From, e.To);
                     e.Renamed = true;
                     doneBytes += e.Size;
                     progress?.Report(new ProgressInfo(Math.Min(doneBytes, totalBytes), totalBytes, "搬迁",
-                        Path.GetFileName(e.From)));
+                        name, i + 1, total));
                 }
                 else
                 {
-                    CopyWithProgress(e.From, e.To, totalBytes, ref doneBytes, progress, ct);
+                    CopyWithProgress(e.From, e.To, totalBytes, ref doneBytes, progress, i + 1, total, ct);
+                    progress?.Report(new ProgressInfo(Math.Min(doneBytes, totalBytes), totalBytes, "校验",
+                        name, i + 1, total));
                     VerifyMovedContainer(e, e.To);
                 }
 
@@ -301,10 +322,14 @@ internal sealed partial class VaultService
 
             // ---------- 阶段 3：删旧 ----------
             int deleteFailed = 0;
-            foreach (var e in journal.Items)
+            int toDelete = journal.Items.Count;
+            for (int i = 0; i < toDelete; i++)
             {
+                var e = journal.Items[i];
                 ct.ThrowIfCancellationRequested();
                 if (!File.Exists(e.From)) continue;
+                progress?.Report(new ProgressInfo(totalBytes, totalBytes, "清理旧文件",
+                    Path.GetFileName(e.From), i + 1, toDelete));
                 if (!TryDeleteFile(e.From)) deleteFailed++;
             }
 
@@ -421,11 +446,14 @@ internal sealed partial class VaultService
                 warnings.Add("回退时未能恢复 " + Path.GetFileName(e.From) + "：" + ex.Message);
             }
         }
-        MoveJournal.Clear();
+        // 日志删不掉时不能让异常冒出去：界面会以为"取消失败"，而且用户会以为数据只搬了一半。
+        // 留着日志，下次启动的续跑会按 planned/copying 阶段清掉未完成的副本。
+        try { MoveJournal.Clear(); }
+        catch (Exception ex) { warnings.Add("迁移日志暂时删不掉（下次启动会自动收尾）：" + ex.Message); }
     }
 
     private static void CopyWithProgress(string from, string to, long totalBytes, ref long doneBytes,
-        IProgress<ProgressInfo>? progress, CancellationToken ct)
+        IProgress<ProgressInfo>? progress, int index, int count, CancellationToken ct)
     {
         using var input = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
         using var output = new FileStream(to, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20,
@@ -438,7 +466,7 @@ internal sealed partial class VaultService
             output.Write(buffer, 0, n);
             doneBytes += n;
             progress?.Report(new ProgressInfo(Math.Min(doneBytes, totalBytes), totalBytes, "搬迁",
-                Path.GetFileName(from)));
+                Path.GetFileName(from), index, count));
         }
         output.Flush(true);
     }
