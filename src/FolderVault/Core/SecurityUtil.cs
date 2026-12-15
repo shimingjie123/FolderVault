@@ -261,15 +261,25 @@ internal static class SecurityUtil
     /// </summary>
     public static bool FileOwnedByCurrentUser(string path)
     {
-        SecurityIdentifier? sid = WindowsIdentity.GetCurrent().User;
+        WindowsIdentity identity = WindowsIdentity.GetCurrent();
+        SecurityIdentifier? sid = identity.User;
         if (sid == null) return true;
         try
         {
             var sec = new FileInfo(path).GetAccessControl(AccessControlSections.Owner);
-            return sec.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier owner && owner.Equals(sid);
+            if (sec.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner) return true;
+            if (owner.Equals(sid)) return true;
+
+            // 提权令牌（UAC 关闭 / CI runner / 服务）创建的文件默认属主是 BUILTIN\Administrators，
+            // 而不是用户 SID。只比用户 SID 会把这类进程自己写的旧容器误判成"别人的"，
+            // 导致重建索引跳过自己的数据、CanInitialize 误放行初始化。用令牌默认属主再比一次。
+            SecurityIdentifier? defaultOwner = _defaultOwner ??= identity.Owner;
+            return defaultOwner != null && owner.Equals(defaultOwner);
         }
         catch (Exception) { return true; }
     }
+
+    private static SecurityIdentifier? _defaultOwner;
 
     /// <summary>把保险箱目录收紧为"仅当前用户 + SYSTEM"（关闭继承，容器文件随之继承）。</summary>
     public static bool SecureVaultDirectory(string dir)
