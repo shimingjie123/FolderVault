@@ -873,9 +873,9 @@ build.ps1         一键构建/测试/发布（-Test / -Publish / -Installer / -
 CHANGELOG.md      版本变更记录
 ```
 
-## 开发目录防误删（仅对 `E:\FolderVault` 仓库）
+## 开发目录防误删（仅对 `D:\APP\FolderVault` 仓库）
 
-`E:\FolderVault` 已加了一条**拒绝删除**的 ACL（只作用于目录对象本身，不继承给子项）：
+`D:\APP\FolderVault` 已加了一条**拒绝删除**的 ACL（只作用于目录对象本身，不继承给子项）：
 
 - 资源管理器里删这个文件夹 → 直接"拒绝访问"，不进回收站；
 - `Remove-Item -Recurse`、`Directory.Delete` 等调用 → 整体失败，**子文件不会被牵连清空**；
@@ -884,5 +884,5 @@ CHANGELOG.md      版本变更记录
 撤销（想整体删掉或移动项目时**必须先撤**）：
 
 ```
-icacls E:\FolderVault /remove:d "%USERNAME%"
+icacls D:\APP\FolderVault /remove:d "%USERNAME%"
 ```

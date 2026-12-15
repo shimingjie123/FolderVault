@@ -825,7 +825,10 @@ internal static class TestProgram
         Check("记录了 open 事件", logText.Contains("\topen\t"));
         Check("记录了 rotate 事件", logText.Contains("\trotate\t"));
         Check("记录了 recover 事件", logText.Contains("\trecover\t"));
-        Check("日志不含完整路径", !logText.Contains(@"E:\FolderVault", StringComparison.OrdinalIgnoreCase));
+        // 从测试输出目录回到仓库根（tests\bin\VaultTests\Release\net10.0），避免写死盘符
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+            @"..\..\..\..\.."));
+        Check("日志不含完整路径", !logText.Contains(repoRoot, StringComparison.OrdinalIgnoreCase));
 
         Console.WriteLine("== P3 配置不泄露口令校验字段 ==");
         string cfgText = File.ReadAllText(AppPaths.ConfigFile);
