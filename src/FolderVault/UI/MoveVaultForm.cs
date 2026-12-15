@@ -14,6 +14,8 @@ internal sealed class MoveVaultForm : Form
     // 测试用：跳过确认弹窗（只在测试工程里赋值）
 #pragma warning disable CS0649
     internal static bool SkipConfirm;
+    // 测试用：跳过结果弹窗（同上）。没有这个开关，冒烟测试会被模态框挂住
+    internal static bool SkipResultDialogs;
 #pragma warning restore CS0649
 
     private readonly IVaultService _svc;
@@ -55,11 +57,10 @@ internal sealed class MoveVaultForm : Form
     // Control.Visible 在窗口尚未显示时恒为 false（取的是"有效可见性"），
     // 所以这里用自己记的状态，断言才和用户在屏幕上看到的一致。
     internal string ResetHint => _currentIsDefault ? _resetHint.Text : "";
-    internal bool BarVisible => _progressShown;
+    internal bool ProgressVisible => _progressShown;
     internal int BarValue => _bar.Value;
     internal string StatusText => _status.Text;
     internal Button StartButtonControl => _start;
-    internal Button ResetButtonControl => _reset;
     internal Button CancelButtonControl => _cancel;
     internal int PathBoxWidth => _path.Width;
     internal bool PathBoxEnabled => _path.Enabled;
@@ -453,8 +454,6 @@ internal sealed class MoveVaultForm : Form
             EndBusy();
         }
 
-        _bar.Visible = false;
-
         // 搬迁中点了关闭：收尾完成后直接关窗，不再让用户为一次被自己中止的操作点确认
         if (_closeAfterCancel)
         {
@@ -477,25 +476,41 @@ internal sealed class MoveVaultForm : Form
             LoadCurrent();
             RefreshPreview();
 
-            MessageBox.Show(this,
-                result.Message + "\n\n" +
-                "建议现在做两件事：\n" +
-                "1. 随便打开一两个文件，确认能正常解密；\n" +
-                "2. 跑一次「工具 → 健康检查」，看「保险箱数据位置」这一项是否正常。\n\n" +
-                (result.Warnings.Count > 0 ? "另外还有需要留意的：\n· " + string.Join("\n· ", result.Warnings) : ""),
-                "更改保险箱数据位置", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            Alert(result.Message + "\n\n" +
+                  "建议现在做两件事：\n" +
+                  "1. 随便打开一两个文件，确认能正常解密；\n" +
+                  "2. 跑一次「工具 → 健康检查」，看「保险箱数据位置」这一项是否正常。\n\n" +
+                  (result.Warnings.Count > 0 ? "另外还有需要留意的：\n· " + string.Join("\n· ", result.Warnings) : ""),
+                MessageBoxIcon.Information);
             DialogResult = DialogResult.OK;
             Close();
             return;
         }
 
+        ShowMoveFailure(result);
+        RefreshPreview();
+    }
+
+    /// <summary>
+    /// 把一次失败/中止的结论留在界面上。必须先点亮进度区——<see cref="EndBusy"/> 刚把它收起来了，
+    /// 否则用户关掉弹窗后看不到任何"发生了什么"，只剩一个位置没变的空界面。
+    /// 进度条停在被打断的那一格，比清零更诚实：走到几成就是几成。
+    /// </summary>
+    private void ShowMoveFailure(MoveResult result)
+    {
         _status.ForeColor = result.Cancelled ? Color.FromArgb(150, 90, 0) : Color.FromArgb(176, 0, 32);
         _status.Text = result.Cancelled
             ? result.Message + "\n位置没有变化，可以重新选一个文件夹再开始。"
             : result.Message;
-        MessageBox.Show(this, _status.Text, "更改保险箱数据位置", MessageBoxButtons.OK,
-            result.Cancelled ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
-        RefreshPreview();
+        _progressShown = true;
+        _progressHost.Visible = true;
+        Alert(_status.Text, result.Cancelled ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+    }
+
+    private void Alert(string text, MessageBoxIcon icon)
+    {
+        if (SkipResultDialogs) return;
+        MessageBox.Show(this, text, "更改保险箱数据位置", MessageBoxButtons.OK, icon);
     }
 
     /// <summary>
@@ -584,6 +599,9 @@ internal sealed class MoveBar : Control
                  ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         BackColor = Color.White;
         TabStop = false;
+        // 自绘控件对读屏软件是"空白"，补上角色与名字
+        AccessibleRole = AccessibleRole.ProgressBar;
+        AccessibleName = "搬迁进度";
     }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]

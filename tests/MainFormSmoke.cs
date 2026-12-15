@@ -118,7 +118,7 @@ internal static class UiSmoke
                 Check("进度行显示第几个", move.StatusText.Contains("3/8", StringComparison.Ordinal));
                 Check("进度行显示当前文件名", move.StatusText.Contains("机密资料.zip", StringComparison.Ordinal));
                 Check("进度行显示百分比", move.StatusText.Contains("25%", StringComparison.Ordinal));
-                Check("进度条同步到 25%", move.BarVisible && move.BarValue == 250);
+                Check("进度条同步到 25%", move.ProgressVisible && move.BarValue == 250);
                 Check("没有批次信息时不写 0/0",
                     !MoveVaultForm.DescribeProgress(new ProgressInfo(1, 2, "校验", "a.fv"))
                         .Contains("0/0", StringComparison.Ordinal));
@@ -128,11 +128,30 @@ internal static class UiSmoke
                 move.ApplyProgress(new ProgressInfo(1, 2, "搬迁", "a.fv", 1, 2));
                 typeof(MoveVaultForm).GetMethod("EndBusy", BindingFlags.NonPublic | BindingFlags.Instance)!
                     .Invoke(move, null);
-                Check("搬迁结束后进度区收起", !move.BarVisible);
+                Check("搬迁结束后进度区收起", !move.ProgressVisible);
                 Check("搬迁结束后取消按钮复位",
                     move.CancelButtonControl.Text == "取消" && move.CancelButtonControl.Enabled);
                 Check("搬迁结束后输入框恢复可用", move.PathBoxEnabled);
                 Check("搬迁结束后可以立即再次开始", move.StartEnabled);
+
+                // 中止/失败：结论必须留在界面上（不能只剩一个空界面），且能马上重来
+                MoveVaultForm.SkipResultDialogs = true;
+                try
+                {
+                    typeof(MoveVaultForm).GetMethod("ShowMoveFailure", BindingFlags.NonPublic | BindingFlags.Instance)!
+                        .Invoke(move, new object[]
+                        {
+                            new MoveResult { Ok = false, Cancelled = true, Message = "已取消：数据仍在原来的位置。" }
+                        });
+                }
+                finally
+                {
+                    MoveVaultForm.SkipResultDialogs = false;
+                }
+                Check("中止后进度区重新点亮", move.ProgressVisible);
+                Check("中止后结论留在界面上",
+                    move.StatusText.Contains("已取消", StringComparison.Ordinal) &&
+                    move.StatusText.Contains("位置没有变化", StringComparison.Ordinal));
 
                 // A-11 收尾 3：最小窗口下底部按钮不重叠、都在底栏内、输入框仍可用
                 move.Size = move.MinimumSize;

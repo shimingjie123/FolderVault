@@ -16,7 +16,7 @@
 - **位置校验**：拒绝网络盘/U 盘/FAT、系统目录、程序目录、数据目录、整个磁盘根目录、非空文件夹（避免和你的文件混在一起）、保险箱目录自身；路径过长也会拒绝（给容器名留余量）。
 - **改密、重建、健康检查都认得新位置**：扫描范围包含当前与历史位置，改密时会连同历史位置里的孤儿容器一起轮换；历史位置离线则阻止改密。健康检查新增「保险箱数据位置」一项，能报出「目录不见了」「盘符变了（卷序列号不一致）」「索引里有容器落在已知位置之外」。
 - **兼容**：容器格式仍为 v3、索引结构与 `IVaultService` 契约不变；`config.json` 只追加 `VaultRoot / VaultRoots / VaultRootSerial` 三个可选字段（不写即旧布局，旧版本读到会忽略），不升 `Version`。
-- 迁移前后的差异与取舍见 [A-11 设计文档](docs/design/DESIGN_A-11_保险箱数据目录可迁移方案.md)；测试：652 项集成自测（新增 45 项）+ 116 项 UI 冒烟（新增 30 项）+ 66 项 xUnit（新增 12 项）全绿，主工程 0 警告。
+- 迁移前后的差异与取舍见 [A-11 设计文档](docs/design/DESIGN_A-11_保险箱数据目录可迁移方案.md)；测试：652 项集成自测（新增 45 项）+ 118 项 UI 冒烟（新增 32 项）+ 66 项 xUnit（新增 12 项）全绿，主工程 0 警告。
 
 ### 2.13.0 主要变更
 
@@ -811,7 +811,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 ```
 dotnet test -c Release tests\UnitTests\FolderVault.UnitTests.csproj   # 66 项纯逻辑（xUnit）
 dotnet run -c Release --project tests\VaultTests.csproj               # 652 项核心逻辑（集成）
-dotnet run -c Release --project tests\UiSmoke.csproj                  # 116 项 UI 冒烟
+dotnet run -c Release --project tests\UiSmoke.csproj                  # 118 项 UI 冒烟
 dotnet run -c Release --project bench\Bench.csproj                    # 索引 IO 基准（Q-22，可选）
 ```
 
@@ -925,7 +925,7 @@ src/FolderVault/
     ShellNative.cs           回收站 API（含中止与存在性复核）
     Shortcuts.cs             桌面 / 开始菜单快捷方式（IShellLink）、指向校验与自动修复
 
-tests/            66 项 xUnit 单测（tests/UnitTests）+ 652 项核心自测 + 116 项 UI 冒烟
+tests/            66 项 xUnit 单测（tests/UnitTests）+ 652 项核心自测 + 118 项 UI 冒烟
 bench/            索引 IO 基准（Q-22），不参与发布
 installer/        Inno Setup 脚本、随包使用说明、简体中文语言文件
 tools/            update-sign.ps1（更新密钥对、清单签名、发布前验签）
@@ -952,5 +952,6 @@ CHANGELOG.md      版本变更记录
 ```
 icacls D:\APP\FolderVault /remove:d "%USERNAME%"
 ```
+
 
 
