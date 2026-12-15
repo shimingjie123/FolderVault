@@ -851,7 +851,9 @@ internal static class Store
         if (hasMain && hasBackup && gMain >= 0 && gBackup >= 0)
         {
             var first = gBackup > gMain ? AppPaths.IndexBackup : AppPaths.IndexFile;
-            var second = ReferenceEquals(first, AppPaths.IndexFile) ? AppPaths.IndexBackup : AppPaths.IndexFile;
+            var second = string.Equals(first, AppPaths.IndexFile, StringComparison.OrdinalIgnoreCase)
+                ? AppPaths.IndexBackup
+                : AppPaths.IndexFile;
             Exception? firstError = null;
             try
             {

@@ -2572,9 +2572,9 @@ internal static class TestProgram
             File.WriteAllBytes(AppPaths.IndexFile, broken);
             Check("payload 损坏时明文头仍可读（不解密）",
                 Store.TryReadIndexHeader(AppPaths.IndexFile, mac, out long gen1, out _, out _) && gen1 == 1);
-            bool threw = false;
-            try { Store.LoadIndex(enc, mac); } catch (Exception) { threw = true; }
-            Check("payload 损坏时读取会失败而不是读出错数据", threw);
+            var fallbackItems = Store.LoadIndex(enc, mac, out bool usedBackupAfterCorrupt);
+            Check("payload 损坏时回退到同代际备份",
+                usedBackupAfterCorrupt && fallbackItems.Count == 1 && fallbackItems[0].Name == "item1.txt");
             File.WriteAllBytes(AppPaths.IndexFile, keep);
 
             // 小改动走增量
@@ -2661,24 +2661,51 @@ internal static class TestProgram
 
     private static void TestKdfMigration(VaultService svc)
     {
-        byte[] salt = Crypto.NewSalt();
-        var (kekEnc, kekMac) = Crypto.DeriveKeys("test123456", salt, Crypto.LegacyIterations);
-        byte[] wrapped = Crypto.EncryptBytes(Concat(svc.EncKey, svc.MacKey), kekEnc, kekMac);
-        var legacy = new VaultConfig
+        // 本用例会临时改写主配置和备份；结束时必须换回原配置，后面的用例还要继续用同一个保险箱
+        byte[] originalConfig = File.ReadAllBytes(AppPaths.ConfigFile);
+        byte[]? originalBackup = File.Exists(AppPaths.ConfigBackup)
+            ? File.ReadAllBytes(AppPaths.ConfigBackup)
+            : null;
+        try
         {
-            Version = 3,
-            Salt = Convert.ToBase64String(salt),
-            WrappedKey = Convert.ToBase64String(wrapped),
-            CreatedAt = DateTime.Now
-        };
-        File.WriteAllBytes(AppPaths.ConfigFile, JsonSerializer.SerializeToUtf8Bytes(legacy));
+            byte[] salt = Crypto.NewSalt();
+            var (kekEnc, kekMac) = Crypto.DeriveKeys("test123456", salt, Crypto.LegacyIterations);
+            byte[] wrapped = Crypto.EncryptBytes(Concat(svc.EncKey, svc.MacKey), kekEnc, kekMac);
+            // A-03：旧配置可能已经设置过恢复密钥；升级 KDF/配置版本时这些字段必须原样保留
+            string rkSalt = Convert.ToBase64String(Crypto.NewSalt());
+            string rkDummy = Convert.ToBase64String(new byte[80]);
+            DateTime rkCreatedAt = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Local);
+            var legacy = new VaultConfig
+            {
+                Version = 3,
+                Salt = Convert.ToBase64String(salt),
+                WrappedKey = Convert.ToBase64String(wrapped),
+                RkSalt = rkSalt,
+                RkKdfIterations = Crypto.LegacyIterations,
+                RkWrappedSecret = rkDummy,
+                SecretWrappedByDataKey = rkDummy,
+                DataKeyWrappedBySecret = rkDummy,
+                RkCreatedAt = rkCreatedAt,
+                CreatedAt = DateTime.Now
+            };
+            File.WriteAllBytes(AppPaths.ConfigFile, JsonSerializer.SerializeToUtf8Bytes(legacy));
 
-        var upgraded = VaultService.TryUnlock("test123456");
-        Check("旧 v3 配置仍可解锁", upgraded != null);
-        var cfg = JsonSerializer.Deserialize<VaultConfig>(File.ReadAllBytes(AppPaths.ConfigFile))!;
-        Check("配置已升级到 v4", cfg.Version == 4);
-        Check("KDF 迭代次数已提升", cfg.KdfIterations == Crypto.DefaultIterations);
-        Check("旧配置会生成新的配置代际", !string.IsNullOrEmpty(upgraded!.ConfigId));
+            var upgraded = VaultService.TryUnlock("test123456");
+            Check("旧 v3 配置仍可解锁", upgraded != null);
+            var cfg = JsonSerializer.Deserialize<VaultConfig>(File.ReadAllBytes(AppPaths.ConfigFile))!;
+            Check("配置已升级到 v4", cfg.Version == 4);
+            Check("KDF 迭代次数已提升", cfg.KdfIterations == Crypto.DefaultIterations);
+            Check("旧配置会生成新的配置代际", !string.IsNullOrEmpty(upgraded!.ConfigId));
+            Check("升级后恢复密钥字段仍完整",
+                cfg.RkSalt == rkSalt && cfg.RkWrappedSecret == rkDummy &&
+                cfg.RkKdfIterations == Crypto.LegacyIterations && cfg.RkCreatedAt == rkCreatedAt);
+        }
+        finally
+        {
+            File.WriteAllBytes(AppPaths.ConfigFile, originalConfig);
+            if (originalBackup != null) File.WriteAllBytes(AppPaths.ConfigBackup, originalBackup);
+            else if (File.Exists(AppPaths.ConfigBackup)) File.Delete(AppPaths.ConfigBackup);
+        }
     }
 
     private static void TestConfigSafety(string work, string src)

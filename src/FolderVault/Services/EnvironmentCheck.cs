@@ -228,8 +228,14 @@ internal static class EnvironmentCheck
         bool dataOnCloud = false;
         try
         {
-            if (!string.IsNullOrWhiteSpace(oneDrive))
-                dataOnCloud = AppPaths.Root.StartsWith(oneDrive!, StringComparison.OrdinalIgnoreCase);
+            string? cloudRoot = oneDrive?.TrimEnd('\\');
+            if (!string.IsNullOrEmpty(cloudRoot))
+            {
+                // 按目录边界判断：C:\Users\me\OneDrive2 不属于 C:\Users\me\OneDrive
+                dataOnCloud = string.Equals(AppPaths.Root.TrimEnd('\\'), cloudRoot,
+                                   StringComparison.OrdinalIgnoreCase) ||
+                              AppPaths.Root.StartsWith(cloudRoot + "\\", StringComparison.OrdinalIgnoreCase);
+            }
         }
         catch (Exception) { }
 
@@ -263,6 +269,8 @@ internal static class EnvironmentCheck
     private static string? RedirectedLibraryOnCloud(string? oneDrive)
     {
         if (string.IsNullOrWhiteSpace(oneDrive)) return null;
+        string cloudRoot = oneDrive.TrimEnd('\\');
+        if (cloudRoot.Length == 0) return null;
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(
@@ -272,8 +280,10 @@ internal static class EnvironmentCheck
             foreach (var (name, label) in new[] { ("Desktop", "桌面"), ("Personal", "文档"), ("My Pictures", "图片") })
             {
                 if (key.GetValue(name) is not string raw || raw.Length == 0) continue;
-                string path = Environment.ExpandEnvironmentVariables(raw);
-                if (path.StartsWith(oneDrive, StringComparison.OrdinalIgnoreCase)) return label;
+                string path = Environment.ExpandEnvironmentVariables(raw).TrimEnd('\\');
+                if (string.Equals(path, cloudRoot, StringComparison.OrdinalIgnoreCase) ||
+                    path.StartsWith(cloudRoot + "\\", StringComparison.OrdinalIgnoreCase))
+                    return label;
             }
         }
         catch (Exception) { }

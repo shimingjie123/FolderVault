@@ -536,6 +536,12 @@ internal sealed partial class VaultService
                     QaWrappedSecret = cfg.QaWrappedSecret,
                     SecretWrappedByDataKey = cfg.SecretWrappedByDataKey,
                     DataKeyWrappedBySecret = cfg.DataKeyWrappedBySecret,
+                    // A-03：恢复密钥与主密码/KDF 无关，升级配置时必须原样带过去，
+                    // 否则旧配置一升级就会静默丢掉用户抄在纸上的恢复密钥。
+                    RkSalt = cfg.RkSalt,
+                    RkKdfIterations = cfg.RkKdfIterations,
+                    RkWrappedSecret = cfg.RkWrappedSecret,
+                    RkCreatedAt = cfg.RkCreatedAt,
                     CreatedAt = cfg.CreatedAt
                 };
                 SaveConfigSealed(upgraded);
