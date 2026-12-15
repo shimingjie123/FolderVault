@@ -91,6 +91,19 @@ internal static class UiSmoke
             Check("列表支持多选（Q-07 批量）", list.MultiSelect);
             Check("初始 0 行", list.Items.Count == 0);
 
+            // A-10：空列表引导卡 + 状态栏「怎么找回？」（必须在隐藏任何项目之前检查）
+            var emptyGuide = (Panel)typeof(MainForm)
+                .GetField("_emptyGuide", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(form)!;
+            Check("空列表显示新手引导卡", form.EmptyGuideShown);
+            Check("引导卡说明怎么取回",
+                AllControls(emptyGuide).OfType<Label>().Any(l =>
+                    l.Text.Contains("恢复原位", StringComparison.Ordinal)));
+            var strip = form.Controls.OfType<StatusStrip>().FirstOrDefault();
+            Check("状态栏提供怎么找回入口",
+                strip != null && strip.Items.OfType<ToolStripStatusLabel>().Any(i =>
+                    (i.Text ?? "").Contains("找回", StringComparison.Ordinal)));
+
             string f = Path.Combine(src, "机密 文件.txt");
             File.WriteAllText(f, "secret-content");
             Check("隐藏成功", svc.Hide(f).Ok);
@@ -102,20 +115,63 @@ internal static class UiSmoke
             Check("首行类型为文件", list.Items[0].SubItems[1].Text == "文件");
             Check("首行原路径正确", list.Items[0].SubItems[3].Text == f);
 
-            // Q-07：主界面必须有"添加到保险箱"入口，且不依赖资源管理器右键
+            // A-10：主界面必须有"选择文件/文件夹"入口，且不依赖资源管理器右键
             var allButtons = AllControls(form).OfType<Button>().ToList();
-            Check("主界面提供添加到保险箱入口", allButtons.Any(b => b.Text.Contains("添加")));
+            Check("主界面提供选择文件入口", allButtons.Any(b => b.Text.Contains("选择文件")));
+            var fileMenu = form.MainMenuStrip?.Items.OfType<ToolStripMenuItem>()
+                .FirstOrDefault(x => (x.Text ?? "").Contains("文件", StringComparison.Ordinal));
+            Check("文件菜单提供添加文件/文件夹入口",
+                fileMenu != null && fileMenu.DropDownItems.Cast<ToolStripItem>().Any(x =>
+                    (x.Text ?? "").Contains("添加文件", StringComparison.Ordinal)));
+
+            // A-10：一站式选择对话框——先选对象、再选操作，且拒绝保险箱内部目录
+            using (var picker = new AddItemsForm(null))
+            {
+                picker.CreateControl();
+                Check("选择对话框默认隐藏模式", picker.SelectedMode == AddMode.Hide);
+                Check("选择对话框空列表不能开始", !picker.CanStart);
+                Check("选择对话框三种方式齐全",
+                    AllControls(picker).OfType<RadioButton>().Count() == 3);
+
+                string probe = Path.Combine(src, "picker.txt");
+                File.WriteAllText(probe, "picker");
+                Check("选择对话框可加入文件",
+                    picker.TryAddPath(probe, out _) && picker.PathCount == 1 && picker.CanStart);
+
+                string vaultProbe = Path.Combine(src, ".fvaulthide-u-test", "a.txt");
+                Directory.CreateDirectory(Path.GetDirectoryName(vaultProbe)!);
+                File.WriteAllText(vaultProbe, "vault");
+                Check("选择对话框拒绝保险箱内部目录", !picker.TryAddPath(vaultProbe, out _));
+
+                // A-10 走查修复：高 DPI 下 SizeColumns 的结果曾被 ScaleExtras 二次放大，
+                // 「位置」列整列被挤到可视区外（200% DPI 实机可见）。
+                picker.ClientSize = new Size(900, 700);
+                picker.PerformLayout();
+                var pickerList = AllControls(picker).OfType<ListView>().First();
+                int colSum = pickerList.Columns.Cast<ColumnHeader>().Sum(c => c.Width);
+                Check("选择对话框列宽不超出可视宽度",
+                    pickerList.ClientSize.Width < 80 || colSum <= pickerList.ClientSize.Width + 4);
+            }
+
+            using (var guide = new GuideForm(null))
+            {
+                guide.CreateControl();
+                guide.PerformLayout();
+                Check("找回引导页构建成功", guide.Controls.Count >= 2);
+                Check("找回引导页包含藏哪了与取回步骤",
+                    AllControls(guide).OfType<Label>().Any(l => l.Text.Contains("fvaulthide", StringComparison.Ordinal)) &&
+                    AllControls(guide).OfType<Label>().Any(l => l.Text.Contains("恢复原位", StringComparison.Ordinal)));
+            }
 
             string addFile = Path.Combine(src, "add-entry.txt");
             File.WriteAllText(addFile, "add-entry-content");
-            var addModeType = typeof(MainForm).GetNestedType("AddMode", BindingFlags.NonPublic)!;
             var runAdd = typeof(MainForm).GetMethod("RunAdd", BindingFlags.NonPublic | BindingFlags.Instance)!;
             var okList = new List<string>();
             var failList = new List<string>();
             var warnList = new List<string>();
             runAdd.Invoke(form, new object?[]
             {
-                Enum.ToObject(addModeType, 0),   // Hide
+                AddMode.Hide,
                 new List<string> { addFile },
                 okList, failList, warnList,
                 CancellationToken.None,
@@ -127,6 +183,7 @@ internal static class UiSmoke
             typeof(MainForm).GetMethod("RefreshList", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .Invoke(form, null);
             Check("主界面添加后列表变为 2 行", list.Items.Count == 2);
+            Check("有记录后引导卡自动隐藏", !form.EmptyGuideShown);
 
             form.Close();
 

@@ -45,6 +45,9 @@
     <Compile Include="..\src\FolderVault\Core\Progress.cs" />
     <Compile Include="..\src\FolderVault\Core\ItemQuery.cs" />
     <Compile Include="..\src\FolderVault\UI\PromptForm.cs" />
+    <Compile Include="..\src\FolderVault\UI\AddMode.cs" />
+    <Compile Include="..\src\FolderVault\UI\AddItemsForm.cs" />
+    <Compile Include="..\src\FolderVault\UI\GuideForm.cs" />
     <Compile Include="..\src\FolderVault\Services\LockLedger.cs" />
     <Compile Include="..\src\FolderVault\Services\LockService.cs" />
     <Compile Include="..\src\FolderVault\UI\LockManagerForm.cs" />

@@ -7,12 +7,24 @@ namespace FolderVault;
 
 internal sealed class MainForm : Form
 {
-    /// <summary>Q-07：主界面直接添加项目的三种方式。</summary>
-    private enum AddMode { Hide, ProtectInPlace, LockOnly }
+    private const string EmptyTitle = "这里就是「藏起来的东西」的列表";
+    private const string EmptyBody =
+        "① 把文件藏起来：点左下角「＋ 选择文件 / 文件夹…」，选好后选「隐藏到保险箱」，输入主密码。\n\n" +
+        "② 藏到哪去了：原位置已经没有它了，只会出现在这个列表里（资源管理器里看不到是正常的）。\n\n" +
+        "③ 怎么取回：在列表里选中那一行，点下方「恢复原位」，文件就会回到原来的位置。";
+    private const string EmptyFilteredTitle = "没有匹配的记录";
+    private const string EmptyFilteredBody =
+        "顶部搜索框还有筛选词，清空后再看。隐藏的文件不会因为搜索而消失，点「刷新」也能重新加载。";
 
     private IVaultService _svc;
     private readonly ListView _list = new();
+    private readonly Panel _listHost = new();
+    private readonly Panel _emptyGuide = new();
+    private readonly Label _emptyTitle = new();
+    private readonly Label _emptyBody = new();
+    private Button _emptyAddButton = new();
     private readonly ToolStripStatusLabel _statusLabel = new();
+    private readonly ToolStripStatusLabel _howLink = new();
     private readonly ToolStripStatusLabel _qaLink = new();
     private readonly ToolStripStatusLabel _rkLink = new();
     private readonly System.Windows.Forms.Timer _idle = new() { Interval = 5 * 60 * 1000 };
@@ -20,6 +32,10 @@ internal sealed class MainForm : Form
     private string _sortKey = "hidden";
     private bool _sortAsc;
     private bool _busy;
+    private bool _emptyGuideShown;
+
+    /// <summary>测试用：空列表引导卡是否处于显示状态（Control.Visible 还取决于窗体本身是否已显示）。</summary>
+    internal bool EmptyGuideShown => _emptyGuideShown;
 
     public MainForm(IVaultService svc)
     {
@@ -140,8 +156,90 @@ internal sealed class MainForm : Form
         _list.AllowDrop = true;
         _list.DragEnter += OnDragEnter;
         _list.DragDrop += OnDragDrop;
-        Controls.Add(_list);
+
+        // A-10：列表为空时在同一区域显示新手引导卡（盖在列表上，不改变停靠顺序）
+        BuildEmptyGuide();
+        _listHost.Dock = DockStyle.Fill;
+        _listHost.Controls.Add(_emptyGuide);
+        _listHost.Controls.Add(_list);
+        Controls.Add(_listHost);
         SizeColumns();
+    }
+
+    /// <summary>A-10：空列表引导卡——第一次用的人不点菜单也知道文件藏哪了、怎么取回。</summary>
+    private void BuildEmptyGuide()
+    {
+        _emptyGuide.Dock = DockStyle.Fill;
+        _emptyGuide.BackColor = Color.White;
+        _emptyGuide.Visible = false;
+        _emptyGuide.AllowDrop = true;
+        _emptyGuide.DragEnter += OnDragEnter;
+        _emptyGuide.DragDrop += OnDragDrop;
+
+        var outer = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 1,
+            BackColor = Color.White
+        };
+        outer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        outer.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+        var card = new TableLayoutPanel
+        {
+            ColumnCount = 1,
+            RowCount = 4,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Anchor = AnchorStyles.None,
+            BackColor = Color.White
+        };
+        card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        for (int i = 0; i < 4; i++) card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _emptyTitle.AutoSize = true;
+        _emptyTitle.Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold);
+        _emptyTitle.ForeColor = Color.FromArgb(40, 40, 40);
+        _emptyTitle.Text = EmptyTitle;
+        _emptyTitle.Margin = new Padding(0, 0, 0, 10);
+
+        _emptyBody.AutoSize = true;
+        _emptyBody.MaximumSize = new Size(640, 0);
+        _emptyBody.ForeColor = Color.FromArgb(70, 70, 70);
+        _emptyBody.Text = EmptyBody;
+        _emptyBody.Margin = new Padding(0, 0, 0, 14);
+
+        var actions = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 12)
+        };
+        _emptyAddButton = ActionButton("＋ 选择文件 / 文件夹…", () => ShowAddDialog());
+        _emptyAddButton.Margin = new Padding(0, 2, 10, 2);
+        var guideButton = ActionButton("看详细步骤（藏哪了 / 怎么找回）",
+            () => GuideForm.Show(this, () => ShowAddDialog()));
+        guideButton.Margin = new Padding(0, 2, 0, 2);
+        actions.Controls.Add(_emptyAddButton);
+        actions.Controls.Add(guideButton);
+
+        var foot = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            Font = new Font("Microsoft YaHei UI", 8.5F),
+            ForeColor = Color.FromArgb(150, 150, 150),
+            Text = "磁盘上的加密存放目录 X:\\.fvaulthide-u-<你的账户> 是隐藏的系统目录，请不要手动删除或改名。"
+        };
+
+        card.Controls.Add(_emptyTitle, 0, 0);
+        card.Controls.Add(_emptyBody, 0, 1);
+        card.Controls.Add(actions, 0, 2);
+        card.Controls.Add(foot, 0, 3);
+        outer.Controls.Add(card, 0, 0);
+        _emptyGuide.Controls.Add(outer);
     }
 
     /// <summary>按可用宽度分配列宽，避免高 DPI 或窄窗口下表头被截断。</summary>
@@ -220,8 +318,9 @@ internal sealed class MainForm : Form
         normal.Controls.Add(ActionButton("恢复原位", RestoreSelected));
         normal.Controls.Add(ActionButton("刷新", RefreshList));
 
-        // Q-07：核心功能必须在主界面有入口，不能只能回资源管理器右键（Win11 还把它折叠在"显示更多选项"里）
-        var addBtn = ActionButton("+ 添加到保险箱", () => ShowAddMenu());
+        // A-10：核心功能必须在主界面有入口，而且第一步就是"选文件"，不是先选操作
+        // （Win11 还把右键菜单折叠在"显示更多选项"里，不能只依赖它）
+        var addBtn = ActionButton("＋ 选择文件 / 文件夹…", () => ShowAddDialog());
         addBtn.Margin = new Padding(0, 2, 16, 2);
         normal.Controls.Add(addBtn);
         normal.Controls.SetChildIndex(addBtn, 0);
@@ -261,71 +360,31 @@ internal sealed class MainForm : Form
         return b;
     }
 
-    // ---------- Q-07 添加到保险箱 ----------
+    // ---------- A-10 选择文件 / 文件夹 ----------
 
-    private static void ShowMenu(IEnumerable<(string Text, Action Action)> items)
-    {
-        var menu = new ContextMenuStrip();
-        foreach (var (text, action) in items)
-        {
-            Action captured = action;
-            menu.Items.Add(text, null, (_, _) => captured());
-        }
-        menu.Show(Cursor.Position);
-    }
-
-    private void ShowAddMenu(List<string>? dropped = null)
+    /// <summary>
+    /// 主界面唯一入口：先选文件/文件夹，再决定隐藏、加密码还是只锁定。
+    /// 对话框期间暂停闲置锁定，避免后台清屏后对话框还在继续操作。
+    /// </summary>
+    private async void ShowAddDialog(List<string>? initial = null)
     {
         if (_busy) return;
         Touch();
-        ShowMenu(new (string, Action)[]
-        {
-            ("隐藏到保险箱（推荐）", () => StartAdd(AddMode.Hide, dropped)),
-            ("原地加密（生成 .fvlock）", () => StartAdd(AddMode.ProtectInPlace, dropped)),
-            ("仅锁定防误删（不加密）", () => StartAdd(AddMode.LockOnly, dropped))
-        });
-    }
 
-    private async void StartAdd(AddMode mode, List<string>? dropped)
-    {
-        if (!await EnsureIndexReady()) return;
-        if (dropped != null && dropped.Count > 0)
+        _idle.Stop();
+        try
         {
-            await RunAddFlow(mode, dropped);
-            return;
-        }
-        ShowMenu(new (string, Action)[]
-        {
-            ("选择文件…（可多选）", () => PickAndAdd(mode, false)),
-            ("选择文件夹…", () => PickAndAdd(mode, true))
-        });
-    }
+            var request = AddItemsForm.Show(this, initial);
+            if (request is not { } picked) return;
 
-    private async void PickAndAdd(AddMode mode, bool folder)
-    {
-        List<string> targets;
-        if (folder)
-        {
-            using var dlg = new FolderBrowserDialog
-            {
-                Description = "选择要添加到保险箱的文件夹",
-                ShowNewFolderButton = false
-            };
-            if (dlg.ShowDialog(this) != DialogResult.OK) return;
-            targets = new List<string> { dlg.SelectedPath };
+            // 只锁定不写索引；隐藏/加密前必须先确认索引可用
+            if (picked.Mode != AddMode.LockOnly && !await EnsureIndexReady()) return;
+            await RunAddFlow(picked.Mode, picked.Paths);
         }
-        else
+        finally
         {
-            using var dlg = new OpenFileDialog
-            {
-                Multiselect = true,
-                Title = "选择要添加到保险箱的文件",
-                CheckFileExists = true
-            };
-            if (dlg.ShowDialog(this) != DialogResult.OK) return;
-            targets = dlg.FileNames.ToList();
+            if (!_busy) _idle.Start();
         }
-        await RunAddFlow(mode, targets);
     }
 
     private async Task RunAddFlow(AddMode mode, List<string> targets)
@@ -354,7 +413,17 @@ internal sealed class MainForm : Form
 
         var lines = new List<string>();
         if (!completed) lines.Add("操作已取消：已完成的项会保留，未完成的项保持原样。");
-        if (ok.Count > 0) lines.Add($"成功 {ok.Count} 项：\n" + string.Join("\n", ok.Take(10)));
+        if (ok.Count > 0)
+        {
+            lines.Add($"成功 {ok.Count} 项：\n" + string.Join("\n", ok.Take(10)));
+            // A-10：成功之后第一件事是讲清楚"东西去哪了、怎么拿回来"
+            lines.Add(mode switch
+            {
+                AddMode.Hide => "隐藏的文件都在本窗口的列表里。想取回：选中它 → 点下方「恢复原位」。",
+                AddMode.ProtectInPlace => "原位置现在是「名字.fvlock」。想还原：双击查看，或在这里选中后点「恢复原位」。",
+                _ => "锁定只防误删，文件仍在原处；要修改请先右键「解除防误删锁定」。"
+            });
+        }
         if (fail.Count > 0) lines.Add($"失败 {fail.Count} 项：\n" + string.Join("\n", fail.Take(10)));
         if (warnings.Count > 0) lines.Add("注意：\n" + string.Join("\n", warnings.Distinct().Take(5)));
         if (lines.Count == 0) lines.Add("没有处理任何项目。");
@@ -411,9 +480,9 @@ internal sealed class MainForm : Form
 
     private static string ModeExplain(AddMode mode) => mode switch
     {
-        AddMode.Hide => "原位置不再有它，只有本程序输入主密码才能取回。",
-        AddMode.ProtectInPlace => "文件会留在原目录，但变成同名的 .fvlock，必须输入主密码才能查看。",
-        _ => "只防止误删/误改，内容仍然可以正常打开（不加密）。"
+        AddMode.Hide => "原位置不再有它，只有本程序输入主密码才能打开或取回。",
+        AddMode.ProtectInPlace => "文件留在原目录，但会变成同名的 .fvlock，必须输入主密码才能查看。",
+        _ => "只防止误删/误改，内容仍可正常打开（不加密）。"
     };
 
     private void OnDragEnter(object? sender, DragEventArgs e)
@@ -433,7 +502,7 @@ internal sealed class MainForm : Form
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         if (list.Count == 0) return;
-        ShowAddMenu(list);
+        ShowAddDialog(list);
     }
 
     private void BuildStatus()
@@ -447,6 +516,12 @@ internal sealed class MainForm : Form
         _qaLink.Visible = false;
         _qaLink.Click += (_, _) => ConfigureSecurityQuestions();
 
+        // A-10：常驻找回入口，新手不用翻菜单也知道文件藏哪了
+        _howLink.Text = "怎么找回？";
+        _howLink.ToolTipText = "查看：隐藏的文件在哪、怎么恢复原位（含图文步骤）";
+        _howLink.IsLink = true;
+        _howLink.Click += (_, _) => GuideForm.Show(this, () => ShowAddDialog());
+
         // A-03：忘记主密码时最可靠的后路，值得在状态栏常驻提醒
         _rkLink.Text = "未设置恢复密钥，点击设置";
         _rkLink.ToolTipText = "生成一张 12 位恢复密钥，忘记主密码时用它重置";
@@ -456,6 +531,7 @@ internal sealed class MainForm : Form
 
         strip.Items.Add(_statusLabel);
         strip.Items.Add(new ToolStripStatusLabel { Spring = true });
+        strip.Items.Add(_howLink);
         strip.Items.Add(_rkLink);
         strip.Items.Add(_qaLink);
         Controls.Add(strip);
@@ -466,6 +542,8 @@ internal sealed class MainForm : Form
         var menu = new MenuStrip();
 
         var file = new ToolStripMenuItem("文件(&F)");
+        file.DropDownItems.Add("添加文件/文件夹(&A)…", null, (_, _) => ShowAddDialog());
+        file.DropDownItems.Add(new ToolStripSeparator());
         file.DropDownItems.Add("刷新(&R)", null, (_, _) => RefreshList());
         file.DropDownItems.Add("立即锁定(&L)", null, (_, _) => LockNow());
         file.DropDownItems.Add("打开数据目录(&D)", null, (_, _) => OpenDataFolder());
@@ -505,6 +583,9 @@ internal sealed class MainForm : Form
         tools.DropDownItems.Add("打开恢复日志目录(&J)", null, (_, _) => OpenJournalFolder());
 
         var help = new ToolStripMenuItem("帮助(&H)");
+        help.DropDownItems.Add("隐藏的文件在哪 / 怎么找回(&W)…", null,
+            (_, _) => GuideForm.Show(this, () => ShowAddDialog()));
+        help.DropDownItems.Add(new ToolStripSeparator());
         help.DropDownItems.Add("检查更新(&C)…", null, (_, _) => CheckForUpdate());
         help.DropDownItems.Add(new ToolStripSeparator());
         help.DropDownItems.Add("使用说明(&H)", null, (_, _) => ShowHelp());
@@ -744,6 +825,17 @@ internal sealed class MainForm : Form
         }
 
         _qaLink.Visible = !_svc.SecurityQuestionsConfigured;
+        // 之前只在设置完成后重新计算，导致「未设置恢复密钥」的提醒初始永远不显示
+        _rkLink.Visible = !VaultService.TryGetRecoveryKeyConfigured();
+
+        // A-10：空列表时给第一次用的人一张"藏哪了 / 怎么取回"的引导卡
+        bool filtered = !string.IsNullOrWhiteSpace(_search.Text);
+        _emptyTitle.Text = filtered ? EmptyFilteredTitle : EmptyTitle;
+        _emptyBody.Text = filtered ? EmptyFilteredBody : EmptyBody;
+        _emptyAddButton.Visible = !filtered;
+        _emptyGuideShown = visible.Count == 0;
+        _emptyGuide.Visible = _emptyGuideShown;
+        if (_emptyGuideShown) _emptyGuide.BringToFront();
     }
 
     private VaultItem? Selected()
@@ -1597,13 +1689,15 @@ internal sealed class MainForm : Form
 
     private static void ShowHelp()    {
         MessageBox.Show(
-            "1) 隐藏：右键文件/文件夹 →「显示更多选项」→「隐藏到保险箱（FolderVault）」，输入密码后即可。\n" +
+            "1) 添加：主界面左下角「＋ 选择文件 / 文件夹…」，选好文件或文件夹后，再选「隐藏到保险箱」「原地加密」或「只锁定防误删」。" +
+            "也可以把文件/文件夹直接拖进窗口，或右键文件 →「显示更多选项」→「隐藏到保险箱（FolderVault）」。\n" +
             "仅支持 NTFS 固定磁盘；硬链接、EFS、符号链接/目录联接、以及带第三方备用数据流（ADS）的文件会被拒绝。\n\n" +
             "2) 查看：本窗口列出所有已隐藏项；点「刷新」会重新读取磁盘索引，可看到其他进程刚隐藏的项目。\n\n" +
             "3) 打开：选中后点「打开」或双击，文件会被解到临时目录并用默认程序打开；临时目录仅当前用户可读，" +
             "主界面退出时会询问保留或删除。双击 .fvlock 打开时也会单独询问是否保留临时副本。\n\n" +
-            "4) 恢复：选中后点「恢复原位」，文件回到原来的位置（同名已存在时会自动加序号，绝不覆盖新文件）；" +
-            "ACL/所有者、只读/隐藏/系统属性、时间戳会尽量恢复。\n\n" +
+            "4) 找回：藏起来的文件只在这个列表里（原位置已经没有了）。选中那一行 → 点下方「恢复原位」，" +
+            "文件回到原来的位置；同名已存在时会自动加序号，绝不覆盖。更详细的图文步骤见「帮助 → 隐藏的文件在哪 / 怎么找回」，" +
+            "或点窗口右下角的「怎么找回？」。\n\n" +
             "5) 删除：彻底删除会送进回收站；如果回收站不可用，操作会失败，不会静默永久删除。\n\n" +
             "6) 找回：忘记主密码时，可在解锁框点「用恢复密钥找回」（12 位离线密钥，推荐）或「使用密保问题找回」。" +
             "恢复密钥在「工具 → 设置恢复密钥」生成，只显示一次，请抄在纸上；" +
