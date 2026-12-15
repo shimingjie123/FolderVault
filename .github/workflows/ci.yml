@@ -50,9 +50,23 @@ jobs:
 
       # A-07：每次推送都编译一次安装器，避免 installer\FolderVault.iss 与随包文件
       # （语言文件、使用说明）悄悄腐化——本地只有手动跑 -Installer 才会发现。
-      - name: Install Inno Setup
+      # windows-latest 镜像已预装 Inno Setup（Tools 列表里的 InnoSetup 6.x），
+      # 每次再跑 choco 联网既慢又给流水线增加一个外部故障点；只有真的缺失时才装。
+      - name: Ensure Inno Setup
         shell: pwsh
-        run: choco install innosetup -y --no-progress
+        run: |
+          $iscc = @(
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source,
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+            (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if ($iscc) {
+            Write-Host "ISCC already available: $iscc"
+            exit 0
+          }
+          Write-Host "ISCC not found, falling back to choco install innosetup"
+          choco install innosetup -y --no-progress
 
       - name: Build installer
         shell: pwsh
