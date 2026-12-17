@@ -1,0 +1,129 @@
+name: release
+
+# A-09：打 tag（v2.x.x）触发发布——测试 → 构建安装器 → 用发布私钥签名 update.json
+# → 创建 GitHub Release 并上传安装包与更新清单。客户端「帮助 → 检查更新」固定读取
+# https://github.com/shimingjie123/FolderVault/releases/latest/download/ 下的
+# update.json / update.json.sig，所以 latest 永远指向最近一次正式 Release。
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: build + sign + publish (windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Check tag matches csproj version
+        shell: pwsh
+        run: |
+          $project = Get-Content src/FolderVault/FolderVault.csproj -Raw
+          $m = [regex]::Match($project, '<Version>([^<]+)</Version>')
+          if (-not $m.Success) { throw "无法从 csproj 读取 <Version>" }
+          $ver = $m.Groups[1].Value.Trim()
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -ne "v$ver") { throw "tag 是 $tag，但 csproj 版本是 $ver（应为 v$ver）" }
+          Write-Host "Release version: $ver"
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build, test and package
+        shell: pwsh
+        run: ./build.ps1 -Test -Publish -Installer
+
+      - name: Sign update manifest
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:UPDATE_SIGNING_KEY)) {
+            throw "缺少 Secret: UPDATE_SIGNING_KEY（发布方 ECDSA P-256 私钥 PEM）"
+          }
+
+          $ver = $env:RELEASE_VERSION
+          $setupName = "FolderVault-Setup-$ver.exe"
+          $setupPath = Join-Path "dist" $setupName
+          if (-not (Test-Path -LiteralPath $setupPath)) { throw "找不到安装器：$setupPath" }
+
+          $url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/$setupName"
+
+          # 从 CHANGELOG 取本版本小节：整节作为 Release 说明，### 小节标题作为 update.json 的 notes。
+          $changelog = Get-Content CHANGELOG.md -Raw
+          $section = [regex]::Match($changelog,
+              "(?ms)^##\s+" + [regex]::Escape($ver) + "(?:\s|·).*?(?=^##\s|\z)")
+          if ($section.Success) {
+            $lines = $section.Value.Trim() -split "`r?`n"
+            $body = (($lines | Select-Object -Skip 1) -join "`n").Trim()
+            $notes = @($lines | Where-Object { $_ -match '^###\s+' } |
+              ForEach-Object { ($_ -replace '^###\s+', '').Trim() })
+          } else {
+            $body = "FolderVault $ver"
+            $notes = @()
+          }
+          if ($notes.Count -eq 0) { $notes = @("FolderVault $ver") }
+          Set-Content -Path release-notes.md -Value $body -Encoding utf8
+
+          $keyPath = Join-Path $env:RUNNER_TEMP "update-private.pem"
+          [System.IO.File]::WriteAllText($keyPath, $env:UPDATE_SIGNING_KEY,
+              (New-Object System.Text.UTF8Encoding($false)))
+          try {
+            & ./tools/update-sign.ps1 -Version $ver -Exe $setupPath -Url $url `
+              -Notes $notes -Key $keyPath -OutDir feed
+            & ./tools/update-sign.ps1 -Verify -Manifest feed/update.json -Pub src/FolderVault/update.pub
+          } finally {
+            Remove-Item -LiteralPath $keyPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = $env:RELEASE_VERSION
+          gh release create $env:GITHUB_REF_NAME `
+            "dist/FolderVault-Setup-$ver.exe" `
+            "dist/FolderVault-Setup-$ver.exe.sha256" `
+            "dist/FolderVault.exe" `
+            "dist/FolderVault.exe.sha256" `
+            "dist/build-info.txt" `
+            "feed/update.json" `
+            "feed/update.json.sig" `
+            --title "FolderVault $ver" `
+            --notes-file release-notes.md
+          if ($LASTEXITCODE -ne 0) { throw "gh release create 失败" }
+
+      - name: Smoke-test the published feed
+        shell: pwsh
+        run: |
+          $base = "https://github.com/${{ github.repository }}/releases/latest/download/"
+          $ok = $false
+          for ($i = 1; $i -le 5; $i++) {
+            try {
+              Invoke-WebRequest -Uri ($base + "update.json") -UseBasicParsing -TimeoutSec 20 | Out-Null
+              $sig = Invoke-WebRequest -Uri ($base + "update.json.sig") -UseBasicParsing -TimeoutSec 20
+              Write-Host ("feed reachable, sig bytes=" + $sig.Content.Length)
+              $ok = $true
+              break
+            } catch {
+              Write-Host ("attempt $i failed: " + $_.Exception.Message)
+              Start-Sleep -Seconds 3
+            }
+          }
+          if (-not $ok) { throw "发布后的更新源不可达：$base" }

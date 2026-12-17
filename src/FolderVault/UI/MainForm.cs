@@ -1761,9 +1761,11 @@ internal sealed class MainForm : Form
         if (!UpdateCheck.IsConfigured(out string feed, out string pem, out string reason))
         {
             Info("检查更新\n\n" + reason +
-                 "\n\n启用方式（可选）：\n· 更新源地址写入 " + AppPaths.UpdateFeedFile + "（单行 https 地址）\n" +
+                 "\n\n内置更新源：\n· " + UpdateCheck.DefaultFeedUrl + "\n" +
+                 "· 发布方公钥随程序内嵌（可用数据目录下的 update.pub 覆盖）\n\n" +
+                 "覆盖方式（可选）：\n· 更新源地址写入 " + AppPaths.UpdateFeedFile + "（单行 https 地址）\n" +
                  "· 发布方公钥保存为 " + AppPaths.UpdateKeyFile + "（PEM）\n\n" +
-                 "没有配置时，程序不会联网，也不会读取任何本地路径之外的信息。");
+                 "未配置时，程序不会联网，也不会读取任何本地路径之外的信息。");
             return;
         }
 

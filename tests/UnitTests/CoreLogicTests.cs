@@ -462,15 +462,26 @@ public class UpdateCheckTests
         Assert.Contains("官方发布页", result.Detail);
     }
 
-    [Fact(DisplayName = "未配置更新源时明确说明，不联网")]
-    public void IsConfigured_ExplainsMissingFeed()
+    [Fact(DisplayName = "内置更新源：https 目录地址，且可拼出清单与签名")]
+    public void DefaultFeed_IsHttpsDirectory()
+    {
+        Assert.StartsWith("https://", UpdateCheck.DefaultFeedUrl, StringComparison.Ordinal);
+        Assert.EndsWith("/", UpdateCheck.DefaultFeedUrl, StringComparison.Ordinal);
+        var baseUri = new Uri(UpdateCheck.DefaultFeedUrl);
+        Assert.Equal("update.json", new Uri(baseUri, UpdateCheck.ManifestName).Segments.Last());
+        Assert.Equal("update.json.sig", new Uri(baseUri, UpdateCheck.SignatureName).Segments.Last());
+    }
+
+    [Fact(DisplayName = "缺少验签公钥时明确说明未配置，不联网")]
+    public void IsConfigured_ExplainsMissingKey()
     {
         // 测试环境的数据目录由 FOLDERVAULT_DATA 重定向，只有未放置 update-feed.txt / update.pub 时才成立。
         if (File.Exists(AppPaths.UpdateFeedFile) || File.Exists(AppPaths.UpdateKeyFile)) return;
 
+        // 地址有内置默认值；但单元测试工程不嵌入 update.pub，属于"地址在、公钥缺"的未配置状态。
         Assert.False(UpdateCheck.IsConfigured(out string feed, out string pem, out string reason));
-        Assert.Equal("", feed);
+        Assert.Equal(UpdateCheck.DefaultFeedUrl, feed);
         Assert.Equal("", pem);
-        Assert.Contains("更新源", reason);
+        Assert.Contains("公钥", reason);
     }
 }

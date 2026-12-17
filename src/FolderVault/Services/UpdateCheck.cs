@@ -51,8 +51,16 @@ internal static class UpdateCheck
     public const string SignatureName = "update.json.sig";
 
     /// <summary>
-    /// 清单地址：优先读数据目录下的 <c>update-feed.txt</c>（单行 https 地址），
-    /// 便于自建镜像/企业内网覆盖；为空表示本构建未配置更新源。
+    /// 默认更新源：GitHub Releases 的 latest/download 目录。
+    /// 发布时 <c>update.json</c> / <c>update.json.sig</c> 与安装包一起作为同一 Release 的资产上传，
+    /// 客户端按相对路径拼出 <c>…/download/update.json</c>，latest 恒指向最新正式版。
+    /// </summary>
+    public const string DefaultFeedUrl =
+        "https://github.com/shimingjie123/FolderVault/releases/latest/download/";
+
+    /// <summary>
+    /// 清单地址：优先读数据目录下的 <c>update-feed.txt</c>（单行 https 地址），便于自建镜像覆盖；
+    /// 没有覆盖时使用内置的 <see cref="DefaultFeedUrl"/>。
     /// </summary>
     public static string ResolveFeedUrl()
     {
@@ -65,7 +73,7 @@ internal static class UpdateCheck
             }
         }
         catch (Exception) { }
-        return "";
+        return DefaultFeedUrl;
     }
 
     /// <summary>发布方公钥（PEM）：优先读数据目录下的 <c>update.pub</c>，否则用编译进程序的资源。</summary>

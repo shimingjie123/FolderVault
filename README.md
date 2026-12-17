@@ -2,7 +2,14 @@
 
 本地文件夹/文件的“右键加密 + 密码门禁 + 防误删锁定”工具。三种用法：把项目**移出原位并加密**（隐藏到保险箱）、在原位置生成 `.fvlock` 加密文件（加密文件/文件夹）、或用 NTFS 权限防止误删（不加密）。忘记主密码时，可用提前抄下的**恢复密钥**（推荐）或密保问题答案重置密码。
 
-当前版本 **2.14.0**（2026-12-15）：**A-11 数据位置可迁移** 落地——可以把保险箱数据从「每块磁盘根目录各一个隐藏文件夹」改到你指定的文件夹，内置迁移向导（复制/改名 → 全量校验 → 更新登记 → 删旧），中途中断会自动收尾。2.13.0 落地 **A-07 安装器**——提供每用户安装包（不需要管理员权限、桌面与开始菜单快捷方式、「程序和功能」里的卸载项），免安装便携版照常保留；安装包同样未签名。2.12.0 落地 **A-01 容器格式 v3**——元数据独立认证、内容 1 MiB 分块 AES-256-GCM，重建索引/扫描台账/改密预检只读 KB 级头部；哈希口径与 v2 完全一致，索引无需迁移，旧容器仍可读，改密轮换自动升级。2.11.0 完成 A-06 第二步（长操作 `await`）；2.10.x 补齐 A-09 工程化尾部；2.9.0 拆出 `IVaultService` 契约；2.8.1 索引采用「明文头 + 加密 payload + 增量 WAL」，5000 条规模下一次操作索引成本 89 ms → 36 ms（见 [索引 IO 基准](docs/perf/PERF_2.8.1_索引IO基准.md)）；2.7.0 新增**恢复密钥**。
+当前版本 **2.15.0**（2026-12-17）：**A-09 更新通道** 正式绑定 GitHub 仓库 `shimingjie123/FolderVault`——「帮助 → 检查更新」内置 Release 更新源与内嵌验签公钥，打 `v2.x.x` 标签即自动测试、构建、签名清单并发布 Release。2.14.0 落地 **A-11 数据位置可迁移**——可以把保险箱数据从「每块磁盘根目录各一个隐藏文件夹」改到你指定的文件夹，内置迁移向导（复制/改名 → 全量校验 → 更新登记 → 删旧），中途中断会自动收尾。2.13.0 落地 **A-07 安装器**——提供每用户安装包（不需要管理员权限、桌面与开始菜单快捷方式、「程序和功能」里的卸载项），免安装便携版照常保留；安装包同样未签名。2.12.0 落地 **A-01 容器格式 v3**——元数据独立认证、内容 1 MiB 分块 AES-256-GCM，重建索引/扫描台账/改密预检只读 KB 级头部；哈希口径与 v2 完全一致，索引无需迁移，旧容器仍可读，改密轮换自动升级。2.11.0 完成 A-06 第二步（长操作 `await`）；2.10.x 补齐 A-09 工程化尾部；2.9.0 拆出 `IVaultService` 契约；2.8.1 索引采用「明文头 + 加密 payload + 增量 WAL」，5000 条规模下一次操作索引成本 89 ms → 36 ms（见 [索引 IO 基准](docs/perf/PERF_2.8.1_索引IO基准.md)）；2.7.0 新增**恢复密钥**。
+
+### 2.15.0 主要变更
+
+- **更新通道绑定 GitHub Release（A-09）**：「帮助 → 检查更新」默认读取 `https://github.com/shimingjie123/FolderVault/releases/latest/download/` 下的 `update.json` 与 `update.json.sig`，验签公钥（ECDSA P-256）内嵌在 exe 里；数据目录的 `update-feed.txt` / `update.pub` 仍可覆盖（镜像/内网）。
+- **发布自动化**：`.github/workflows/release.yml` 在推送 `v*` 标签时运行——校验 tag 与 csproj 版本一致 → `build.ps1 -Test -Publish -Installer` → 从 CHANGELOG 提取本版本说明 → 用 Secret `UPDATE_SIGNING_KEY` 签名 `update.json` 并自验 → `gh release create` 上传安装包、SHA256、`build-info.txt`、`update.json`、`update.json.sig` → 冒烟检查更新源可达。
+- **仓库公开**：Release 资产可匿名 HTTPS 下载，更新检查不携带任何凭据；客户端仍然只提示、不自动下载、不自动替换。
+- 细节见下方「更新通道」一节。
 
 ### 2.14.0 主要变更
 
@@ -759,44 +766,69 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Sign -Thumbprint 
 - 没签名时 `build-info.txt` 记 `Signed: no (unsigned)`；「帮助 → 关于」会如实显示"没有签名"，不会把自算哈希说成来源认证。
 - 私钥绝不进仓库：`.gitignore` 已忽略 `*.pfx`、`update-private*.pem`、`update-keys/`。
 
-### 更新通道（可选，默认关闭）
+### 更新通道（已绑定 GitHub Release）
 
-程序默认**不联网**。要让「帮助 → 检查更新」可用，需要两样东西：
+「帮助 → 检查更新」只提示、不自动下载/安装，且**只信签名**。更新源固定在 GitHub 仓库：
 
-1. **发布方公钥**：数据目录下 `update.pub`（PEM），或构建前把 `update.pub` 放到工程目录 `src/FolderVault/`（`FolderVault.csproj` 会在存在时把它嵌进程序）。
-2. **清单地址**：数据目录下 `update-feed.txt`（单行 https 地址），强制 https。
+| 项 | 值 |
+| --- | --- |
+| 仓库 | `shimingjie123/FolderVault`（公开） |
+| 清单地址（内置默认） | `https://github.com/shimingjie123/FolderVault/releases/latest/download/` |
+| 清单与签名 | `update.json`、`update.json.sig`（与安装包同属一个 Release 的资产） |
+| 验签公钥 | `src/FolderVault/update.pub` 内嵌进 exe（`FolderVault.update.pub` 资源） |
+| 下载地址 | 同一 Release 里的 `FolderVault-Setup-x.y.z.exe`（清单的 `sha256` 即该文件哈希） |
 
-清单与签名放在该地址下：
+`update.json` 格式（工作流自动生成）：
 
 ```json
-{"product":"FolderVault","version":"2.10.0",
- "url":"https://example.com/FolderVault-2.10.0.exe",
- "sha256":"<64 位十六进制>","published":"2026-12-20T00:00:00Z",
- "notes":["修了某问题"]}
+{"product":"FolderVault","version":"2.15.0",
+ "url":"https://github.com/shimingjie123/FolderVault/releases/download/v2.15.0/FolderVault-Setup-2.15.0.exe",
+ "sha256":"<64 位十六进制>","published":"2026-12-17T00:00:00Z",
+ "notes":["A-09 更新通道绑定 GitHub 仓库（Releases 自动发布）"]}
 ```
 
 - `update.json` 用发布方私钥对**原始字节**做 ECDSA P-256 / SHA-256 签名，Base64 写入 `update.json.sig`。
 - 客户端严格校验：`product` 必须是 `FolderVault`、下载地址必须 https、`sha256` 必须 64 位十六进制、版本号可解析；**验签不过一律不提示下载**，即使版本号更高。
-- 只提示，不自动下载/替换：给出新版本、更新说明、下载地址与 SHA256，由用户自己核对后打开下载页。
-- 校验表达式与客户端一致（`IeeeP1363FixedFieldConcatenation`），用 PowerShell 也能独立复核。
+- 数据目录下的 `update-feed.txt`（单行 https 地址）仍可覆盖内置地址，用于镜像/企业内网；数据目录下的 `update.pub`（PEM）可覆盖内嵌公钥。
+- 自编译版本若没有把 `update.pub` 放进 `src/FolderVault/`，检查更新会如实提示"缺少更新清单的验签公钥"，不会联网。
 
-发布方工具（`tools/update-sign.ps1`）：
+#### 发版流程（全自动）
+
+```powershell
+# 1) 升版本：改 src/FolderVault/FolderVault.csproj 的 <Version>，在 CHANGELOG.md 顶部加同版本小节
+# 2) 提交并推送
+git add -A; git commit -m "chore: release 2.15.0"; git push origin master
+# 3) 打 tag 推送，触发 .github/workflows/release.yml
+git tag -a v2.15.0 -m "FolderVault 2.15.0"; git push origin v2.15.0
+```
+
+工作流做的事：校验 tag 与 csproj 版本一致 → `build.ps1 -Test -Publish -Installer` →
+从 CHANGELOG 取本版本小节（整节作 Release 说明，`###` 标题作 `notes`）→ 用 Secret `UPDATE_SIGNING_KEY`
+里的私钥签名 `update.json` 并自验 → `gh release create` 上传安装包、`.sha256`、`build-info.txt`、
+`update.json`、`update.json.sig` → 冒烟检查 `releases/latest/download/update.json` 可达。
+
+- 发布私钥：一次性生成，离线保管在 `update-keys/update-private.pem`（`.gitignore` 已忽略），
+  并通过 `gh secret set UPDATE_SIGNING_KEY` 存入 GitHub Actions Secret；绝不提交进仓库。
+- 公钥 `update.pub` 放 `src/FolderVault/update.pub` 并提交，`FolderVault.csproj` 在存在时自动内嵌。
+- 工作流用 `GITHUB_TOKEN`（`permissions: contents: write`）创建 Release，不需要额外 PAT。
+- 本地只有 Windows PowerShell 5.1 时跑不了 `tools/update-sign.ps1`（用到 .NET Core 的 PEM API），
+  需要 `pwsh` 7；自动发布在 runner 的 pwsh 7 上执行，本地一般不必手工跑。
+
+发布方工具（`tools/update-sign.ps1`，需要 `pwsh` 7）：
 
 ```powershell
 # 1) 一次性生成密钥对：update-private.pem（离线保管）+ update.pub（随包分发/内嵌）
-powershell -ExecutionPolicy Bypass -File .\tools\update-sign.ps1 -Init -OutDir .\update-keys
+pwsh -File .\tools\update-sign.ps1 -Init -OutDir .\update-keys
 
-# 2) 用已发布的 exe 生成清单并签名
-powershell -ExecutionPolicy Bypass -File .\tools\update-sign.ps1 -Version 2.10.0 `
-  -Exe .\dist\FolderVault.exe -Url https://example.com/FolderVault-2.10.0.exe `
+# 2) 用已发布的 exe 生成清单并签名（手工发版时才需要）
+pwsh -File .\tools\update-sign.ps1 -Version 2.15.0 `
+  -Exe .\dist\FolderVault-Setup-2.15.0.exe -Url https://github.com/shimingjie123/FolderVault/releases/download/v2.15.0/FolderVault-Setup-2.15.0.exe `
   -Notes "修了某问题" -Key .\update-keys\update-private.pem -OutDir .\feed
 
 # 3) 发布前自查
-powershell -ExecutionPolicy Bypass -File .\tools\update-sign.ps1 -Verify `
+pwsh -File .\tools\update-sign.ps1 -Verify `
   -Manifest .\feed\update.json -Pub .\update-keys\update.pub
 ```
-
-没有配置更新源时，检查更新只显示"当前构建没有配置更新源"，不会发起任何网络请求；这是**有意**的默认值——自编译版本没有发布方私钥，硬编码占位公钥只会制造"看起来安全"的假象。
 
 ## 测试
 
@@ -809,7 +841,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 也可以单独运行（三套测试各有独立工程，建议依次跑，避免抢 CPU/IO）：
 
 ```
-dotnet test -c Release tests\UnitTests\FolderVault.UnitTests.csproj   # 66 项纯逻辑（xUnit）
+dotnet test -c Release tests\UnitTests\FolderVault.UnitTests.csproj   # 67 项纯逻辑（xUnit）
 dotnet run -c Release --project tests\VaultTests.csproj               # 652 项核心逻辑（集成）
 dotnet run -c Release --project tests\UiSmoke.csproj                  # 118 项 UI 冒烟
 dotnet run -c Release --project bench\Bench.csproj                    # 索引 IO 基准（Q-22，可选）
@@ -925,7 +957,7 @@ src/FolderVault/
     ShellNative.cs           回收站 API（含中止与存在性复核）
     Shortcuts.cs             桌面 / 开始菜单快捷方式（IShellLink）、指向校验与自动修复
 
-tests/            66 项 xUnit 单测（tests/UnitTests）+ 652 项核心自测 + 118 项 UI 冒烟
+tests/            67 项 xUnit 单测（tests/UnitTests）+ 652 项核心自测 + 118 项 UI 冒烟
 bench/            索引 IO 基准（Q-22），不参与发布
 installer/        Inno Setup 脚本、随包使用说明、简体中文语言文件
 tools/            update-sign.ps1（更新密钥对、清单签名、发布前验签）

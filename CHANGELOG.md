@@ -2,6 +2,37 @@
 
 本文件记录每个版本对用户可见的改动。技术细节见 `README.md` 与 `docs/`。
 
+## 2.15.0 · 2026-12-17
+
+本轮一件事：**A-09** 更新检查正式绑定到 GitHub 仓库 `shimingjie123/FolderVault`，发版自动化。
+
+### A-09 更新通道绑定 GitHub 仓库（Releases 自动发布）
+
+目标：「帮助 → 检查更新」开箱即用，不再需要手动放置 `update.pub` / `update-feed.txt`。
+
+#### 新增
+
+- **内置更新源**：客户端默认读取 `https://github.com/shimingjie123/FolderVault/releases/latest/download/`
+  下的 `update.json` 与 `update.json.sig`；数据目录的 `update-feed.txt` 仍可覆盖（镜像/内网）。
+- **发布方公钥内嵌**：ECDSA P-256 公钥 `update.pub` 随程序编译进 exe，客户端无需额外文件即可验签；
+  私钥离线保存，不进仓库，只存于 GitHub Actions Secret（`UPDATE_SIGNING_KEY`）。
+- **自动发布工作流（`.github/workflows/release.yml`）**：推送 `v2.x.x` 标签后自动执行
+  测试 → 构建安装器 → 从 CHANGELOG 生成本版本说明 → 签名 `update.json` → 发布 GitHub Release
+  （安装包、SHA256、`build-info.txt`、`update.json`、`update.json.sig`），最后冒烟检查发布后的更新源可达。
+- 每次 Release 同时上传免安装的 `FolderVault.exe` 与 `FolderVault-Setup-x.y.z.exe`。
+
+#### 改变
+
+- `UpdateCheck.ResolveFeedUrl()` 在数据目录没有 `update-feed.txt` 时返回内置地址（此前返回空，即「未配置」）。
+- 检查更新在缺少内嵌公钥时仍会给出明确的未配置提示，并列出覆盖方式。
+- 仓库由私有改为公开，Release 资产可匿名 HTTPS 下载（更新检查不携带任何凭据）。
+
+#### 约定
+
+- 不改更新清单格式、签名算法（ECDSA P-256 / SHA-256 / IEEE P1363）与客户端校验口径；
+- 仍然只提示、不自动下载、不自动安装；清单验签失败一律不提示下载；
+- 发版前必须先把 csproj 的 `<Version>` 升到与 tag 一致（工作流会校验，不一致直接失败）。
+
 ## 2.14.0 · 2026-12-15
 
 本轮两件事：**A-10** 主界面直接添加 + 新手找回引导；**A-11** 保险箱数据位置可迁移。

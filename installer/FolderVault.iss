@@ -10,7 +10,7 @@
 ;   - 永不删除保险箱数据：%LOCALAPPDATA%\FolderVault 与各盘 .fvaulthide-u-* 一律原样保留。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.14.0"
+  #define MyAppVersion "2.15.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"
