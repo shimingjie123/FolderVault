@@ -70,6 +70,8 @@
     <Compile Include="..\src\FolderVault\UI\MainForm.cs" />
     <Compile Include="..\src\FolderVault\UI\BusyForm.cs" />
     <Compile Include="MainFormSmoke.cs" />
+    <Compile Include="UiShots.cs" />
+    <Compile Include="MainRowsSmoke.cs" />
     <Compile Include="UiReviewRegressionTests.cs" />
   </ItemGroup>
 

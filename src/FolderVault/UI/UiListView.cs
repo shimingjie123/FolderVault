@@ -6,6 +6,32 @@ using System.Windows.Forms;
 
 namespace FolderVault;
 
+/// <summary>主界面行首的小图标（按保护方式区分，色调与徽标一致）。</summary>
+internal enum UiRowGlyph
+{
+    None = 0,
+    Vault = 1,
+    Key = 2,
+    Shield = 3
+}
+
+/// <summary>
+/// 带「行首图标 + 彩色徽标」的列表行。普通 ListView 行继续走纯文字绘制，互不影响。
+/// </summary>
+internal sealed class UiRowItem : ListViewItem
+{
+    public UiRowItem(string[] items) : base(items) { }
+
+    public UiRowGlyph Glyph { get; set; }
+    public Color GlyphTone { get; set; } = Theme.Accent;
+    public Color GlyphSoft { get; set; } = Theme.AccentSoft;
+
+    public string BadgeText { get; set; } = "";
+    public Color BadgeBack { get; set; }
+    public Color BadgeFore { get; set; }
+    public Color BadgeBorder { get; set; }
+}
+
 /// <summary>
 /// 统一列表：Details 视图下接管表头与行的绘制。
 /// 仍然是标准 <see cref="ListView"/>（整行选中、多选、列宽拖动、键盘导航、无障碍语义全部保留），
@@ -39,6 +65,10 @@ internal sealed class UiListView : ListView
     /// <summary>排序方向。</summary>
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool SortAscending { get; set; } = true;
+
+    /// <summary>徽标列索引（-1 表示不启用）；该列优先读取 <see cref="UiRowItem.BadgeText"/> 画成圆角胶囊。</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int BadgeColumn { get; set; } = -1;
 
     /// <summary>测试可强制指定高对比度分支；null 时读系统 SystemInformation.HighContrast。</summary>
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -180,6 +210,44 @@ internal sealed class UiListView : ListView
             ? Columns[column].TextAlign
             : HorizontalAlignment.Left;
 
+        bool hc = IsHighContrast;
+        Color fore = hc
+            ? e.Item != null && e.Item.Selected ? SystemColors.HighlightText : SystemColors.WindowText
+            : e.Item != null && e.Item.Selected ? Theme.Text : sub.ForeColor;
+
+        int inset = UiScale.Px(10);
+
+        if (e.Item is UiRowItem rich)
+        {
+            // 第 0 列：行首画保护方式小图标，文字顺延；其余列仍按原逻辑绘制
+            if (column == 0 && rich.Glyph != UiRowGlyph.None)
+            {
+                DrawRowGlyph(e.Graphics, cell, rich, hc);
+                int tile = Math.Max(16, UiScale.Px(22));
+                int gap = UiScale.Px(8);
+                var nameRect = new Rectangle(cell.Left + inset + tile + gap, cell.Top,
+                    Math.Max(4, cell.Width - inset * 2 - tile - gap), cell.Height);
+                TextRenderer.DrawText(e.Graphics, sub.Text, Font, nameRect, fore,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            // 保护方式列：圆角胶囊徽标（高对比度时退化为纯文字，保证可读）
+            if (column == BadgeColumn && !string.IsNullOrEmpty(rich.BadgeText))
+            {
+                if (hc)
+                {
+                    var hcRect = new Rectangle(cell.Left + inset, cell.Top, Math.Max(4, cell.Width - inset * 2), cell.Height);
+                    TextRenderer.DrawText(e.Graphics, rich.BadgeText, Theme.Ui(8.5F, FontStyle.Bold), hcRect, fore,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    return;
+                }
+                DrawBadge(e.Graphics, cell, rich);
+                return;
+            }
+        }
+
         var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                     TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
         flags |= align switch
@@ -189,14 +257,75 @@ internal sealed class UiListView : ListView
             _ => TextFormatFlags.Left
         };
 
-        int inset = UiScale.Px(10);
         var textRect = new Rectangle(cell.Left + inset, cell.Top, Math.Max(4, cell.Width - inset * 2), cell.Height);
-
-        bool hc = IsHighContrast;
-        Color fore = hc
-            ? e.Item != null && e.Item.Selected ? SystemColors.HighlightText : SystemColors.WindowText
-            : e.Item != null && e.Item.Selected ? Theme.Text : sub.ForeColor;
         TextRenderer.DrawText(e.Graphics, sub.Text, Font, textRect, fore, flags);
+    }
+
+    private static void DrawRowGlyph(Graphics g, Rectangle cell, UiRowItem row, bool highContrast)
+    {
+        int tile = Math.Max(16, UiScale.Px(22));
+        int x = cell.Left + UiScale.Px(10);
+        int y = cell.Top + Math.Max(0, (cell.Height - tile) / 2);
+        var tileRect = new Rectangle(x, y, tile, tile);
+
+        if (highContrast)
+        {
+            UiDraw.Icon(g, row.Glyph switch
+            {
+                UiRowGlyph.Vault => UiIconKind.Vault,
+                UiRowGlyph.Key => UiIconKind.Key,
+                _ => UiIconKind.Shield
+            }, new RectangleF(x + 2, y + 2, tile - 4, tile - 4), SystemColors.WindowText);
+            return;
+        }
+
+        var oldMode = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var path = Theme.RoundRect(tileRect, Math.Max(3f, tile * 0.28f)))
+        {
+            using var fill = new SolidBrush(row.GlyphSoft);
+            g.FillPath(fill, path);
+        }
+        g.SmoothingMode = oldMode;
+
+        float pad = tile * 0.23f;
+        UiDraw.Icon(g, row.Glyph switch
+        {
+            UiRowGlyph.Vault => UiIconKind.Vault,
+            UiRowGlyph.Key => UiIconKind.Key,
+            _ => UiIconKind.Shield
+        }, new RectangleF(x + pad, y + pad, tile - pad * 2, tile - pad * 2), row.GlyphTone);
+    }
+
+    private static void DrawBadge(Graphics g, Rectangle cell, UiRowItem row)
+    {
+        var font = Theme.Ui(8.5F, FontStyle.Bold);
+        Size textSize = TextRenderer.MeasureText(row.BadgeText, font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix);
+        int height = Math.Min(Math.Max(UiScale.Px(22), textSize.Height + 2), Math.Max(12, cell.Height - 4));
+        int width = Math.Min(cell.Width - UiScale.Px(16), textSize.Width + UiScale.Px(16));
+        if (width < 12) return;
+        int x = cell.Left + UiScale.Px(10);
+        int y = cell.Top + Math.Max(0, (cell.Height - height) / 2);
+        var pill = new Rectangle(x, y, width, height);
+
+        var oldMode = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var path = Theme.RoundRect(pill, height / 2f))
+        {
+            using var fill = new SolidBrush(row.BadgeBack);
+            g.FillPath(fill, path);
+            if (row.BadgeBorder.A > 0)
+            {
+                using var pen = new Pen(row.BadgeBorder);
+                g.DrawPath(pen, path);
+            }
+        }
+        g.SmoothingMode = oldMode;
+
+        var rect = new Rectangle(pill.Left, pill.Top, pill.Width, pill.Height);
+        TextRenderer.DrawText(g, row.BadgeText, font, rect, row.BadgeFore,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+            TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
     // ---------- 悬停 ----------

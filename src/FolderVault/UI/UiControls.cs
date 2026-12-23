@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Windows.Forms;
 
 namespace FolderVault;
@@ -461,7 +462,123 @@ internal enum UiIconKind
     /// <summary>保险箱（圆角箱体 + 转盘）。</summary>
     Vault,
     /// <summary>关闭 / 清空（叉）。</summary>
-    Close
+    Close,
+    /// <summary>钥匙（原地密码保护）。</summary>
+    Key,
+    /// <summary>盾牌 + 勾（防误删锁定）。</summary>
+    Shield,
+    /// <summary>叠层（全部项目）。</summary>
+    Layers
+}
+
+/// <summary>自绘图形工具箱：图标 / 胶囊徽标，供 UiIcon、列表行、总览卡片共用。</summary>
+internal static class UiDraw
+{
+    public static void Icon(Graphics g, UiIconKind kind, RectangleF rect, Color color, float? strokeOverride = null)
+    {
+        float s = Math.Min(rect.Width, rect.Height);
+        if (s < 4) return;
+        float ox = rect.X + (rect.Width - s) / 2f;
+        float oy = rect.Y + (rect.Height - s) / 2f;
+        float inset = Math.Max(1f, s * 0.06f);
+        float stroke = strokeOverride ?? Math.Max(1.2f, s * 0.095f);
+
+        var oldMode = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        var state = g.Save();
+        g.TranslateTransform(ox, oy);
+        try
+        {
+            using var pen = new Pen(color, stroke)
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round,
+                LineJoin = LineJoin.Round
+            };
+
+            switch (kind)
+            {
+                case UiIconKind.Search:
+                {
+                    float r = s * 0.30f;
+                    float cx = inset + r, cy = inset + r;
+                    g.DrawEllipse(pen, cx - r, cy - r, r * 2, r * 2);
+                    float dx = (float)(r * 0.72);
+                    g.DrawLine(pen, cx + dx, cy + dx, s - inset, s - inset);
+                    break;
+                }
+                case UiIconKind.Vault:
+                {
+                    var body = new RectangleF(inset, inset + s * 0.08f, s - inset * 2, s - inset * 2 - s * 0.16f);
+                    using (var path = Theme.RoundRect(Rectangle.Round(body), Math.Max(2f, s * 0.14f)))
+                        g.DrawPath(pen, path);
+                    float r = s * 0.17f;
+                    float cx = body.Left + body.Width / 2f, cy = body.Top + body.Height / 2f;
+                    g.DrawEllipse(pen, cx - r, cy - r, r * 2, r * 2);
+                    g.DrawLine(pen, cx + r, cy, cx + r * 2.1f, cy);
+                    break;
+                }
+                case UiIconKind.Key:
+                {
+                    float r = s * 0.19f;
+                    float cx = s * 0.34f, cy = s * 0.34f;
+                    g.DrawEllipse(pen, cx - r, cy - r, r * 2, r * 2);
+                    g.DrawLine(pen, s * 0.48f, s * 0.48f, s * 0.86f, s * 0.86f);
+                    g.DrawLine(pen, s * 0.74f, s * 0.74f, s * 0.63f, s * 0.85f);
+                    g.DrawLine(pen, s * 0.82f, s * 0.60f, s * 0.71f, s * 0.71f);
+                    break;
+                }
+                case UiIconKind.Shield:
+                {
+                    using var path = new GraphicsPath();
+                    path.AddLine(s * 0.50f, s * 0.10f, s * 0.84f, s * 0.23f);
+                    path.AddLine(s * 0.84f, s * 0.23f, s * 0.84f, s * 0.50f);
+                    path.AddBezier(s * 0.84f, s * 0.50f, s * 0.84f, s * 0.72f, s * 0.68f, s * 0.86f, s * 0.50f, s * 0.92f);
+                    path.AddBezier(s * 0.50f, s * 0.92f, s * 0.32f, s * 0.86f, s * 0.16f, s * 0.72f, s * 0.16f, s * 0.50f);
+                    path.AddLine(s * 0.16f, s * 0.50f, s * 0.16f, s * 0.23f);
+                    path.CloseFigure();
+                    g.DrawPath(pen, path);
+                    g.DrawLines(pen, new[]
+                    {
+                        new PointF(s * 0.35f, s * 0.50f),
+                        new PointF(s * 0.46f, s * 0.61f),
+                        new PointF(s * 0.66f, s * 0.38f)
+                    });
+                    break;
+                }
+                case UiIconKind.Layers:
+                {
+                    var diamond = new[]
+                    {
+                        new PointF(s * 0.50f, s * 0.12f), new PointF(s * 0.88f, s * 0.32f),
+                        new PointF(s * 0.50f, s * 0.52f), new PointF(s * 0.12f, s * 0.32f)
+                    };
+                    g.DrawPolygon(pen, diamond);
+                    g.DrawLines(pen, new[]
+                    {
+                        new PointF(s * 0.12f, s * 0.50f), new PointF(s * 0.50f, s * 0.70f), new PointF(s * 0.88f, s * 0.50f)
+                    });
+                    g.DrawLines(pen, new[]
+                    {
+                        new PointF(s * 0.12f, s * 0.68f), new PointF(s * 0.50f, s * 0.88f), new PointF(s * 0.88f, s * 0.68f)
+                    });
+                    break;
+                }
+                default:
+                {
+                    float a = inset + s * 0.18f, b = s - inset - s * 0.18f;
+                    g.DrawLine(pen, a, a, b, b);
+                    g.DrawLine(pen, a, b, b, a);
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            g.Restore(state);
+            g.SmoothingMode = oldMode;
+        }
+    }
 }
 
 /// <summary>
@@ -505,51 +622,266 @@ internal sealed class UiIcon : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        UiDraw.Icon(e.Graphics, _kind, new RectangleF(0, 0, Width, Height), _iconColor);
+    }
+}
+
+/// <summary>
+/// 主界面顶部「保护方式总览」卡片：图标 + 数量 + 名称 + 一句说明，可点击筛选列表。
+/// </summary>
+internal sealed class UiStatCard : Control
+{
+    private string _title = "";
+    private string _caption = "";
+    private int _count;
+    private UiIconKind _iconKind = UiIconKind.Vault;
+    private Color _tone = Theme.Accent;
+    private Color _toneSoft = Theme.AccentSoft;
+    private Color _toneBorder = Theme.AccentBorder;
+    private bool _active;
+    private bool _hover;
+
+    public UiStatCard()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                 ControlStyles.SupportsTransparentBackColor | ControlStyles.Selectable, true);
+        BackColor = Color.Transparent;
+        TabStop = true;
+        Cursor = Cursors.Hand;
+        AccessibleRole = AccessibleRole.PushButton;
+        Size = new Size(220, 80);
+    }
+
+    public event EventHandler? Activated;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public string Title { get => _title; set { _title = value ?? ""; Invalidate(); } }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public string Caption { get => _caption; set { _caption = value ?? ""; Invalidate(); } }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int Count
+    {
+        get => _count;
+        set { if (_count == value) return; _count = value; Invalidate(); }
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public UiIconKind IconKind { get => _iconKind; set { _iconKind = value; Invalidate(); } }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color Tone { get => _tone; set { _tone = value; Invalidate(); } }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color ToneSoft { get => _toneSoft; set { _toneSoft = value; Invalidate(); } }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color ToneBorder { get => _toneBorder; set { _toneBorder = value; Invalidate(); } }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool Active
+    {
+        get => _active;
+        set { if (_active == value) return; _active = value; Invalidate(); }
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs pevent)
+    {
+        pevent.Graphics.Clear(Theme.ResolveBackColor(Parent));
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
-        float s = Math.Min(Width, Height);
-        if (s < 4) return;
-        float inset = Math.Max(1f, s * 0.06f);
-        float stroke = Math.Max(1.2f, s * 0.095f);
+        var bounds = new Rectangle(0, 1, Math.Max(4, Width - 1), Math.Max(4, Height - 3));
+        float radius = UiScale.Px(10);
+        using var path = Theme.RoundRect(bounds, radius);
 
-        using var pen = new Pen(_iconColor, stroke)
-        {
-            StartCap = LineCap.Round,
-            EndCap = LineCap.Round,
-            LineJoin = LineJoin.Round
-        };
+        Color fill = _active ? _toneSoft : _hover ? Color.FromArgb(250, 251, 253) : Theme.Surface;
+        Color border = _active ? _tone : _hover ? Theme.BorderStrong : Theme.CardBorder;
+        using (var brush = new SolidBrush(fill))
+            g.FillPath(brush, path);
+        using (var pen = new Pen(border, _active ? 1.6f : 1f))
+            g.DrawPath(pen, path);
 
-        switch (_kind)
+        // 左侧图标底块
+        int tile = UiScale.Px(40);
+        int tileX = UiScale.Px(14);
+        int tileY = bounds.Top + (bounds.Height - tile) / 2;
+        var tileRect = new Rectangle(tileX, tileY, tile, tile);
+        using (var tilePath = Theme.RoundRect(tileRect, UiScale.Px(10)))
+        using (var tileBrush = new SolidBrush(_active ? Theme.Surface : _toneSoft))
+            g.FillPath(tileBrush, tilePath);
+        float iconPad = tile * 0.25f;
+        UiDraw.Icon(g, _iconKind, new RectangleF(tileX + iconPad, tileY + iconPad, tile - iconPad * 2, tile - iconPad * 2), _tone);
+
+        // 右侧：大数字 + 标题 + 说明
+        int textX = tileRect.Right + UiScale.Px(12);
+        int textRight = Width - UiScale.Px(14);
+        int textW = Math.Max(10, textRight - textX);
+        var countFont = Theme.Ui(16.5F, FontStyle.Bold);
+        var titleFont = Theme.Ui(10F, FontStyle.Bold);
+        var captionFont = Theme.Caption;
+
+        string countText = _count.ToString(CultureInfo.InvariantCulture);
+        Size countSize = TextRenderer.MeasureText(countText, countFont, new Size(int.MaxValue, int.MaxValue),
+            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+        int titleH = TextRenderer.MeasureText(_title.Length > 0 ? _title : "项", titleFont,
+            new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Height;
+        int captionH = TextRenderer.MeasureText(_caption.Length > 0 ? _caption : "项", captionFont,
+            new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Height;
+        int lineH = Math.Max(countSize.Height, titleH);
+        int blockH = lineH + UiScale.Px(3) + captionH;
+        int top = bounds.Top + Math.Max(0, (bounds.Height - blockH) / 2);
+
+        TextRenderer.DrawText(g, countText, countFont, new Rectangle(textX, top, countSize.Width + 4, lineH),
+            _tone, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+        int titleX = textX + countSize.Width + UiScale.Px(7);
+        int titleMaxW = Math.Max(10, textRight - titleX - (_active ? UiScale.Px(16) : 0));
+        TextRenderer.DrawText(g, _title, titleFont,
+            new Rectangle(titleX, top + (lineH - titleH) / 2, titleMaxW, titleH),
+            Theme.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                        TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+
+        TextRenderer.DrawText(g, _caption, captionFont,
+            new Rectangle(textX, top + lineH + UiScale.Px(3), textW, captionH),
+            Theme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+
+        // 选中角标：右上角小圆勾
+        if (_active)
         {
-            case UiIconKind.Search:
+            int r = UiScale.Px(6);
+            var circle = new Rectangle(bounds.Right - r * 2 - UiScale.Px(10), bounds.Top + UiScale.Px(9), r * 2, r * 2);
+            using (var dot = new SolidBrush(_tone))
+                g.FillEllipse(dot, circle);
+            using var checkPen = new Pen(Color.White, Math.Max(1.4f, r * 0.34f))
             {
-                float r = s * 0.30f;
-                float cx = inset + r, cy = inset + r;
-                g.DrawEllipse(pen, cx - r, cy - r, r * 2, r * 2);
-                float dx = (float)(r * 0.72);
-                g.DrawLine(pen, cx + dx, cy + dx, s - inset, s - inset);
-                break;
-            }
-            case UiIconKind.Vault:
+                StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round
+            };
+            g.DrawLines(checkPen, new[]
             {
-                var body = new RectangleF(inset, inset + s * 0.08f, s - inset * 2, s - inset * 2 - s * 0.16f);
-                using (var path = Theme.RoundRect(Rectangle.Round(body), Math.Max(2f, s * 0.14f)))
-                    g.DrawPath(pen, path);
-                float r = s * 0.17f;
-                float cx = body.Left + body.Width / 2f, cy = body.Top + body.Height / 2f;
-                g.DrawEllipse(pen, cx - r, cy - r, r * 2, r * 2);
-                g.DrawLine(pen, cx + r, cy, cx + r * 2.1f, cy);
-                break;
-            }
-            default:
-            {
-                float a = inset + s * 0.18f, b = s - inset - s * 0.18f;
-                g.DrawLine(pen, a, a, b, b);
-                g.DrawLine(pen, a, b, b, a);
-                break;
-            }
+                new PointF(circle.Left + circle.Width * 0.26f, circle.Top + circle.Height * 0.52f),
+                new PointF(circle.Left + circle.Width * 0.44f, circle.Top + circle.Height * 0.70f),
+                new PointF(circle.Left + circle.Width * 0.76f, circle.Top + circle.Height * 0.34f)
+            });
         }
+
+        if (Focused && ShowFocusCues)
+        {
+            var ring = Rectangle.Inflate(bounds, -3, -3);
+            using var ringPath = Theme.RoundRect(ring, Math.Max(2f, radius - 3f));
+            using var ringPen = new Pen(Theme.Accent, 2f);
+            g.DrawPath(ringPen, ringPath);
+        }
+    }
+
+    protected override void OnClick(EventArgs e)
+    {
+        base.OnClick(e);
+        Activated?.Invoke(this, EventArgs.Empty);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.KeyCode is Keys.Space or Keys.Enter)
+        {
+            OnClick(EventArgs.Empty);
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return;
+        }
+        base.OnKeyDown(e);
+    }
+
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        _hover = true;
+        Invalidate();
+        base.OnMouseEnter(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        _hover = false;
+        Invalidate();
+        base.OnMouseLeave(e);
+    }
+
+    protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+}
+
+/// <summary>小号圆角状态胶囊（顶栏「● 已解锁」等）。</summary>
+internal sealed class UiChip : Control
+{
+    private Color _fillColor = Theme.SuccessSoft;
+    private Color _borderColor = Color.FromArgb(190, 229, 208);
+    private Color _textColor = Theme.SuccessText;
+    private Color? _dotColor = Theme.Success;
+
+    public UiChip()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                 ControlStyles.SupportsTransparentBackColor, true);
+        BackColor = Color.Transparent;
+        TabStop = false;
+        AccessibleRole = AccessibleRole.StaticText;
+        Font = Theme.Ui(8.5F, FontStyle.Bold);
+        Size = new Size(78, 26);
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color FillColor { get => _fillColor; set { _fillColor = value; Invalidate(); } }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color BorderColor { get => _borderColor; set { _borderColor = value; Invalidate(); } }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color TextForeColor { get => _textColor; set { _textColor = value; Invalidate(); } }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color? DotColor { get => _dotColor; set { _dotColor = value; Invalidate(); } }
+
+    protected override void OnPaintBackground(PaintEventArgs pevent)
+    {
+        pevent.Graphics.Clear(Theme.ResolveBackColor(Parent));
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        var bounds = new Rectangle(0, 0, Math.Max(2, Width - 1), Math.Max(2, Height - 1));
+        using var path = Theme.RoundRect(bounds, Math.Max(2f, bounds.Height / 2f));
+        using (var fill = new SolidBrush(_fillColor))
+            g.FillPath(fill, path);
+        using (var pen = new Pen(_borderColor, 1f))
+            g.DrawPath(pen, path);
+
+        var textRect = new Rectangle(0, 0, Width, Height);
+        int dotSpace = _dotColor.HasValue ? UiScale.Px(13) : 0;
+        if (_dotColor.HasValue)
+        {
+            int d = UiScale.Px(6);
+            int cy = Height / 2 - d / 2;
+            Size textSize = TextRenderer.MeasureText(Text, Font, new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            int contentW = d + UiScale.Px(5) + textSize.Width;
+            int startX = Math.Max(UiScale.Px(8), (Width - contentW) / 2);
+            using var dot = new SolidBrush(_dotColor.Value);
+            g.FillEllipse(dot, startX, cy, d, d);
+            var tr = new Rectangle(startX + d + UiScale.Px(5), 0, Math.Max(4, Width - startX - d - 4), Height);
+            TextRenderer.DrawText(g, Text, Font, tr, _textColor,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            return;
+        }
+        TextRenderer.DrawText(g, Text, Font, textRect, _textColor,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+            TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 }
 

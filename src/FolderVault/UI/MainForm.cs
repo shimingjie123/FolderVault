@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Windows.Forms;
@@ -15,14 +16,36 @@ internal sealed class MainForm : Form
     private const string EmptyFilteredTitle = "没有匹配的记录";
     private const string EmptyFilteredBody =
         "顶部搜索框还有筛选词，清空后再看。隐藏的文件不会因为搜索而消失，点「刷新」也能重新加载。";
+    private const int MainRowHeightDesign = 34;
 
     private IVaultService _svc;
+
+    // ---- 主界面外框 ----
+    private readonly Panel _canvas = new();
+    private readonly Panel _header = new();
+    private readonly Panel _overviewPanel = new();
+    private readonly Panel _listCard = new();
+    private readonly Panel _listHead = new();
+    private readonly Panel _toolbar = new();
+    private readonly UiButton _lockButton = new();
+    private readonly UiChip _stateChip = new();
+    private readonly UiStatCard _cardAll = new();
+    private readonly UiStatCard _cardHidden = new();
+    private readonly UiStatCard _cardProtected = new();
+    private readonly UiStatCard _cardLocked = new();
+    private readonly Label _listTitle = new();
+    private readonly Label _listSummary = new();
+    private MenuStrip _menu = new();
+    private ContextMenuStrip _rowMenu;
+
+    // ---- 列表与空态 ----
     private readonly UiListView _list = new();
     private readonly Panel _listHost = new();
     private readonly Panel _emptyGuide = new();
     private readonly Label _emptyTitle = new();
     private readonly Label _emptyBody = new();
     private Button _emptyAddButton = new();
+    private UiButton _emptyResetButton = new();
     private readonly ToolStripStatusLabel _statusLabel = new();
     private readonly ToolStripStatusLabel _selLabel = new();
     private readonly ToolStripStatusLabel _howLink = new();
@@ -33,14 +56,24 @@ internal sealed class MainForm : Form
     private readonly System.Windows.Forms.Timer _searchTimer = new() { Interval = 160 };
     private readonly UiTextBox _search = new();
     private readonly UiButton _clearSearch = new();
-    private Label? _searchHint;
+    private readonly UiButton _openButton = new();
+    private readonly UiButton _releaseButton = new();
+    private readonly UiButton _deleteButton = new();
+    private readonly UiButton _purgeButton = new();
+    private readonly UiButton _refreshButton = new();
     private string _sortKey = "hidden";
     private bool _sortAsc;
     private bool _busy;
     private bool _emptyGuideShown;
+    private MainRowFilter _kindFilter = MainRowFilter.All;
+    private MainRowFilter _renderedKindFilter = MainRowFilter.All;
 
     // F04/F05：纯内存渲染快照与后台探测状态（搜索阶段绝不读盘或读配置）
     private readonly Dictionary<string, bool> _containerPresence = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _lockedSizes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, LockPresence> _lockedPresence = new(StringComparer.OrdinalIgnoreCase);
+    private List<MainRow> _rowsCache = new();
+    private int _rowsCacheRevision = -1;
     private bool _hasRecoveryKey = true; // 初值不触发读盘，后台刷新完成后校正
     private int _itemsRevision = 1;
     private int _renderedRevision = -1;
@@ -54,12 +87,15 @@ internal sealed class MainForm : Form
     private CancellationTokenSource? _presenceCts;
     /// <summary>超过阈值后启用 VirtualMode：只按可视窗口创建行对象，5000 行切换从 ~1.3s 降到 ~20-40ms。</summary>
     private const int VirtualRowThreshold = 200;
-    private List<VaultItem> _virtualItems = new();
+    private List<MainRow> _virtualItems = new();
     private ListViewItem?[] _virtualRowCache = Array.Empty<ListViewItem?>();
     private readonly System.Diagnostics.Stopwatch _searchClock = System.Diagnostics.Stopwatch.StartNew();
     internal static int ContainerPresenceDiskQueriesForTest;
     internal string LastSearchSyncMsForTest { get; private set; } = "0";
     internal string RenderedSearchForTest => _renderedSearch;
+
+    /// <summary>防误删锁定项目的磁盘状态：正常 / 文件已不存在 / 所在磁盘暂不可用。</summary>
+    private enum LockPresence { Present = 0, Missing = 1, Offline = 2 }
 
     /// <summary>测试用：空列表引导卡是否处于显示状态（Control.Visible 还取决于窗体本身是否已显示）。</summary>
     internal bool EmptyGuideShown => _emptyGuideShown;
@@ -71,19 +107,19 @@ internal sealed class MainForm : Form
         Text = "FolderVault · 文件夹保险箱";
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96F, 96F);
-        ClientSize = new Size(940, 540);
-        MinimumSize = new Size(780, 420);
+        ClientSize = new Size(1080, 680);
+        MinimumSize = new Size(900, 560);
         StartPosition = FormStartPosition.CenterScreen;
         Theme.ApplyForm(this);
+        BackColor = Theme.Canvas;
         Icon = AppIcon.Get();
+        _rowMenu = Theme.NewContextMenu();
 
-        // 先加列表再加搜索栏：WinForms 按加入顺序的逆序停靠，搜索栏后加才会排在列表上方，
-        // 否则会被 Fill 的列表整块盖住（搜索框实际点不到）。
-        BuildList();
-        BuildSearchBar();
-        BuildToolbar();
+        // 停靠顺序：先加 Fill 的画布，再加顶栏（Top）与状态栏（Bottom）。
+        // WinForms 按控件集合逆序停靠，后加的 Top/Bottom 才会占据外圈。
+        BuildCanvas();
+        BuildHeader();
         BuildStatus();
-        BuildMenu();
 
         KeyPreview = true;
         AllowDrop = true;
@@ -122,7 +158,7 @@ internal sealed class MainForm : Form
             SizeColumns();
         };
         RefreshList(false); // 首屏先用解锁时已有的内存索引渲染，不在 UI 线程再读一次磁盘
-        _ = RefreshFromDiskAsync(false); // 后台核对其它实例新增项与恢复密钥标志
+        _ = RefreshFromDiskAsync(false); // 后台核对其它实例新增项、锁台账与恢复密钥标志
         UiScale.Apply(this);
     }
 
@@ -149,30 +185,149 @@ internal sealed class MainForm : Form
         Top = area.Top + Math.Max(0, (area.Height - Height) / 2);
     }
 
-    // ---------- UI ----------
+// ---------- UI ----------
 
-    /// <summary>Q-17：顶部搜索框，按 名称/原位置/备注 即时过滤。</summary>
-    private void BuildSearchBar()
+    private void BuildCanvas()
     {
-        var panel = new Panel
+        _canvas.Dock = DockStyle.Fill;
+        _canvas.BackColor = Theme.Canvas;
+        _canvas.Padding = new Padding(UiScale.Px(16), UiScale.Px(14), UiScale.Px(16), UiScale.Px(12));
+
+        BuildOverview();
+        BuildListCard();
+
+        // 先加 Fill 的列表卡，再加 Top 的总览卡，停靠逆序才会让总览在上方
+        _canvas.Controls.Add(_listCard);
+        _canvas.Controls.Add(_overviewPanel);
+        Controls.Add(_canvas);
+    }
+
+    /// <summary>顶部四张总览卡：全部 / 隐藏 / 密码保护 / 防误删锁定；点卡片即可按保护方式筛选。</summary>
+    private void BuildOverview()
+    {
+        _overviewPanel.Dock = DockStyle.Top;
+        _overviewPanel.Height = UiScale.Px(92);
+        _overviewPanel.BackColor = Theme.Canvas;
+        _overviewPanel.Margin = Padding.Empty;
+        _overviewPanel.Padding = Padding.Empty;
+
+        var grid = new TableLayoutPanel
         {
-            Dock = DockStyle.Top,
-            Height = 56,
-            Padding = new Padding(16, 11, 16, 11),
-            BackColor = Theme.Surface
+            Dock = DockStyle.Fill,
+            ColumnCount = 4,
+            RowCount = 1,
+            BackColor = Theme.Canvas,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
         };
-        panel.Paint += (_, e) =>
+        for (int i = 0; i < 4; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25F));
+        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+        ConfigureCard(_cardAll, MainRowFilter.All, "全部", "隐藏 / 密码 / 锁定", UiIconKind.Layers,
+            Theme.NeutralTone, Theme.NeutralSoft, Theme.NeutralBorder);
+        ConfigureCard(_cardHidden, MainRowFilter.Hidden, "隐藏", "原位置已移走", UiIconKind.Vault,
+            Theme.HiddenTone, Theme.HiddenSoft, Theme.HiddenBorder);
+        ConfigureCard(_cardProtected, MainRowFilter.Protected, "密码保护", "原地加密 .fvlock", UiIconKind.Key,
+            Theme.ProtectedTone, Theme.ProtectedSoft, Theme.ProtectedBorder);
+        ConfigureCard(_cardLocked, MainRowFilter.Locked, "防误删锁定", "原处只读防删", UiIconKind.Shield,
+            Theme.LockedTone, Theme.LockedSoft, Theme.LockedBorder);
+
+        int gap = UiScale.Px(10);
+        int bottomGap = UiScale.Px(12);
+        _cardAll.Margin = new Padding(0, 0, gap, bottomGap);
+        _cardHidden.Margin = new Padding(0, 0, gap, bottomGap);
+        _cardProtected.Margin = new Padding(0, 0, gap, bottomGap);
+        _cardLocked.Margin = new Padding(0, 0, 0, bottomGap);
+
+        foreach (UiStatCard card in new[] { _cardAll, _cardHidden, _cardProtected, _cardLocked })
         {
-            using var pen = new Pen(Theme.Border);
-            e.Graphics.DrawLine(pen, 0, panel.Height - 1, panel.Width, panel.Height - 1);
+            card.Dock = DockStyle.Fill;
+            grid.Controls.Add(card);
+        }
+        _overviewPanel.Controls.Add(grid);
+    }
+
+    private void ConfigureCard(UiStatCard card, MainRowFilter filter, string title, string caption,
+        UiIconKind icon, Color tone, Color soft, Color border)
+    {
+        card.Title = title;
+        card.Caption = caption;
+        card.IconKind = icon;
+        card.Tone = tone;
+        card.ToneSoft = soft;
+        card.ToneBorder = border;
+        card.AccessibleName = $"只看「{title}」项目";
+        card.Activated += (_, _) =>
+        {
+            Touch();
+            if (_kindFilter == filter) return;
+            _kindFilter = filter;
+            RefreshList(false);
+        };
+    }
+
+    private void BuildListCard()
+    {
+        _listCard.Dock = DockStyle.Fill;
+        _listCard.BackColor = Theme.Surface;
+        _listCard.Padding = new Padding(1);
+        _listCard.Paint += (_, e) =>
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var bounds = new Rectangle(0, 0, Math.Max(4, _listCard.Width - 1), Math.Max(4, _listCard.Height - 1));
+            using var path = Theme.RoundRect(bounds, UiScale.Px(10));
+            using var pen = new Pen(Theme.CardBorder, 1f);
+            g.DrawPath(pen, path);
+        };
+        _listCard.Resize += (_, _) => ApplyRoundedRegion(_listCard, UiScale.Px(10));
+
+        BuildListHead();
+        BuildList();
+        BuildToolbar();
+
+        _listCard.Controls.Add(_listHost); // Fill
+        _listCard.Controls.Add(_listHead); // Top
+        _listCard.Controls.Add(_toolbar);  // Bottom
+    }
+
+    private static void ApplyRoundedRegion(Control control, int radius)
+    {
+        if (control.Width <= 0 || control.Height <= 0) return;
+        Region? old = control.Region;
+        using var path = Theme.RoundRect(new Rectangle(0, 0, control.Width, control.Height), radius);
+        control.Region = new Region(path);
+        old?.Dispose();
+    }
+
+    /// <summary>列表卡片头部：标题 + 分类数量摘要 + 搜索框。</summary>
+    private void BuildListHead()
+    {
+        _listHead.Dock = DockStyle.Top;
+        _listHead.Height = UiScale.Px(62);
+        _listHead.BackColor = Theme.Surface;
+        _listHead.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.RowLine);
+            e.Graphics.DrawLine(pen, 0, _listHead.Height - 1, _listHead.Width, _listHead.Height - 1);
         };
 
-        _search.Location = new Point(16, 11);
-        _search.Width = 360;
-        _search.Height = 34;
+        _listTitle.Text = "受保护项目";
+        _listTitle.Font = Theme.Ui(10.5F, FontStyle.Bold);
+        _listTitle.ForeColor = Theme.Text;
+        _listTitle.AutoSize = true;
+        _listTitle.BackColor = Color.Transparent;
+
+        _listSummary.Text = "";
+        _listSummary.Font = Theme.Caption;
+        _listSummary.ForeColor = Theme.TextMuted;
+        _listSummary.AutoSize = true;
+        _listSummary.BackColor = Color.Transparent;
+
+        _search.PlaceholderText = "搜索名称 / 位置 / 备注";
         _search.InsetLeft = 32;
         _search.InsetRight = 30;
-        _search.PlaceholderText = "搜索名称 / 原位置 / 备注";
+        _search.Font = Theme.Ui(9F);
         _search.TextChanged += (_, _) => OnSearchChanged();
         _search.KeyDown += (_, e) =>
         {
@@ -188,7 +343,7 @@ internal sealed class MainForm : Form
             Kind = UiIconKind.Search,
             IconColor = Theme.TextMuted,
             Size = new Size(14, 14),
-            Location = new Point(10, 10)
+            BackColor = Color.Transparent
         };
 
         _clearSearch.Text = "×";
@@ -198,7 +353,6 @@ internal sealed class MainForm : Form
         _clearSearch.AutoSize = false;
         _clearSearch.Padding = new Padding(0);
         _clearSearch.Size = new Size(22, 22);
-        _clearSearch.Location = new Point(332, 6);
         _clearSearch.TabStop = false;
         _clearSearch.Visible = false;
         _clearSearch.AccessibleName = "清空搜索";
@@ -207,24 +361,98 @@ internal sealed class MainForm : Form
             _search.Text = "";
             _search.Focus();
         };
-
-        _searchHint = Theme.Label("点列标题排序 · 双击打开 · Delete 删除", Theme.Caption, Theme.TextMuted);
-        _searchHint.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-
-        void LayoutHint()
-        {
-            if (_searchHint == null) return;
-            _searchHint.Left = panel.Width - _searchHint.Width - 16;
-            _searchHint.Top = (panel.Height - _searchHint.Height) / 2;
-            _searchHint.Visible = panel.Width >= _searchHint.Width + 420;
-        }
-        panel.Resize += (_, _) => LayoutHint();
         // 图标与清除按钮放进输入框内部，才能盖在输入框背景之上（同级控件会被输入框挡住）
         _search.Controls.Add(glyph);
         _search.Controls.Add(_clearSearch);
-        panel.Controls.AddRange(new Control[] { _search, _searchHint });
-        Controls.Add(panel);
-        LayoutHint();
+
+        _listHead.Controls.Add(_listTitle);
+        _listHead.Controls.Add(_listSummary);
+        _listHead.Controls.Add(_search);
+
+        void LayoutHead()
+        {
+            int pad = UiScale.Px(18);
+            _listTitle.Location = new Point(pad, UiScale.Px(10));
+            _listSummary.Location = new Point(pad, UiScale.Px(34));
+
+            int height = UiScale.Px(34);
+            int searchW = Math.Min(UiScale.Px(320), Math.Max(UiScale.Px(190), _listHead.Width - UiScale.Px(380)));
+            int searchX = Math.Max(pad, _listHead.Width - pad - searchW);
+            _search.SetBounds(searchX, Math.Max(0, (_listHead.Height - height) / 2), searchW, height);
+            glyph.Location = new Point(UiScale.Px(10), Math.Max(0, (height - glyph.Height) / 2));
+            _clearSearch.Location = new Point(Math.Max(0, searchW - UiScale.Px(28)), Math.Max(0, (height - _clearSearch.Height) / 2));
+        }
+        _listHead.Resize += (_, _) => LayoutHead();
+        LayoutHead();
+    }
+
+    /// <summary>自定义顶栏：品牌 + 内联菜单 + 解锁状态胶囊 + 立即锁定。</summary>
+    private void BuildHeader()
+    {
+        _header.Dock = DockStyle.Top;
+        _header.Height = UiScale.Px(64);
+        _header.BackColor = Theme.Surface;
+        _header.Paint += (_, e) =>
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var tile = new Rectangle(UiScale.Px(20), UiScale.Px(15), UiScale.Px(34), UiScale.Px(34));
+            using (var path = Theme.RoundRect(tile, UiScale.Px(9)))
+            using (var brush = new SolidBrush(Theme.Accent))
+                g.FillPath(brush, path);
+            float pad = tile.Width * 0.27f;
+            UiDraw.Icon(g, UiIconKind.Vault,
+                new RectangleF(tile.X + pad, tile.Y + pad, tile.Width - pad * 2, tile.Height - pad * 2), Color.White);
+            using var pen = new Pen(Theme.Border);
+            g.DrawLine(pen, 0, _header.Height - 1, _header.Width, _header.Height - 1);
+        };
+
+        var brand = Theme.Label("FolderVault", Theme.Ui(12.5F, FontStyle.Bold), Theme.Text);
+        brand.Name = "BrandTitle";
+        var sub = Theme.Label("文件夹保险箱", Theme.Caption, Theme.TextMuted);
+        sub.Name = "BrandSub";
+
+        _menu = BuildMenu();
+        _menu.Dock = DockStyle.None;
+        _menu.AutoSize = true;
+        _menu.BackColor = Theme.Surface;
+
+        _stateChip.Text = "已解锁";
+        _stateChip.AccessibleName = "保险箱状态：已解锁";
+        _stateChip.Size = new Size(UiScale.Px(78), UiScale.Px(26));
+
+        _lockButton.Text = "立即锁定";
+        _lockButton.Kind = UiButtonKind.Secondary;
+        _lockButton.AutoSize = false;
+        _lockButton.Font = Theme.Ui(9F);
+        _lockButton.MinimumSize = Size.Empty;
+        _lockButton.Size = new Size(UiScale.Px(92), UiScale.Px(32));
+        _lockButton.Padding = new Padding(0);
+        _lockButton.AccessibleName = "立即锁定保险箱";
+        _lockButton.Click += (_, _) => LockNow();
+
+        _header.Controls.Add(brand);
+        _header.Controls.Add(sub);
+        _header.Controls.Add(_menu);
+        _header.Controls.Add(_stateChip);
+        _header.Controls.Add(_lockButton);
+
+        void LayoutHeader()
+        {
+            int pad = UiScale.Px(20);
+            brand.Location = new Point(UiScale.Px(64), UiScale.Px(10));
+            sub.Location = new Point(UiScale.Px(65), UiScale.Px(34));
+            _lockButton.Location = new Point(_header.Width - pad - _lockButton.Width,
+                Math.Max(0, (_header.Height - _lockButton.Height) / 2));
+            _stateChip.Location = new Point(_lockButton.Left - UiScale.Px(10) - _stateChip.Width,
+                Math.Max(0, (_header.Height - _stateChip.Height) / 2));
+            int menuH = _menu.Height > 0 ? _menu.Height : _menu.PreferredSize.Height;
+            int menuX = Math.Max(brand.Right + UiScale.Px(28), UiScale.Px(196));
+            _menu.Location = new Point(menuX, Math.Max(0, (_header.Height - menuH) / 2));
+        }
+        _header.Resize += (_, _) => LayoutHeader();
+        LayoutHeader();
+        Controls.Add(_header);
     }
 
     /// <summary>搜索框内容变化：只做防抖过滤，不重读磁盘（磁盘刷新交给显式刷新/操作结束后）。</summary>
@@ -243,24 +471,29 @@ internal sealed class MainForm : Form
         _list.MultiSelect = true;
         _list.GridLines = false;
         _list.HideSelection = false;
-        Theme.StyleList(_list, 30);
+        Theme.StyleList(_list, MainRowHeightDesign);
         _list.BorderStyle = BorderStyle.None;
-        _list.Columns.Add("名称", 220);
-        _list.Columns.Add("类型", 70);
-        _list.Columns.Add("大小", 90, HorizontalAlignment.Right);
-        _list.Columns.Add("原位置", 380);
-        _list.Columns.Add("隐藏时间", 140);
-        _list.Columns.Add("备注", 140);
-        // 默认按隐藏时间倒序，与 _sortKey/_sortAsc 保持一致
-        _list.SortColumn = 4;
+        _list.BadgeColumn = 1;
+        _list.Columns.Add("名称", 230);
+        _list.Columns.Add("保护方式", 112);
+        _list.Columns.Add("类型", 68);
+        _list.Columns.Add("大小", 86, HorizontalAlignment.Right);
+        _list.Columns.Add("原位置 / 路径", 320);
+        _list.Columns.Add("时间", 140);
+        _list.Columns.Add("备注", 120);
+        // 默认按隐藏/锁定时间倒序，与 _sortKey/_sortAsc 保持一致
+        _list.SortColumn = 5;
         _list.SortAscending = false;
-        _list.AccessibleName = "保险箱内容列表";
+        _list.AccessibleName = "受保护项目列表（隐藏 / 密码保护 / 防误删锁定）";
         _list.ShowItemToolTips = true;
         _list.ColumnClick += OnColumnClick;
         _list.RetrieveVirtualItem += OnRetrieveVirtualItem;
         _list.DoubleClick += (_, _) => OpenSelected();
         _list.KeyDown += OnListKeyDown;
         _list.Resize += (_, _) => SizeColumns();
+        _list.MouseDown += OnListMouseDown;
+        _list.ContextMenuStrip = _rowMenu;
+        _rowMenu.Opening += (_, _) => PopulateRowMenu();
         // Q-07：支持把文件/文件夹直接拖进主界面
         _list.AllowDrop = true;
         _list.DragEnter += OnDragEnter;
@@ -269,16 +502,14 @@ internal sealed class MainForm : Form
         // A-10：列表为空时在同一区域显示新手引导卡（盖在列表上，不改变停靠顺序）
         BuildEmptyGuide();
         _listHost.Dock = DockStyle.Fill;
-        // 1px 外框由宿主底色透出，列表与空态卡共用同一块内容区
-        _listHost.BackColor = Theme.Border;
-        _listHost.Padding = new Padding(1);
+        _listHost.BackColor = Theme.Surface;
+        _listHost.Padding = Padding.Empty;
         _listHost.Controls.Add(_emptyGuide);
         _listHost.Controls.Add(_list);
-        Controls.Add(_listHost);
         SizeColumns();
     }
 
-    /// <summary>A-10：空列表引导卡——第一次用的人不点菜单也知道文件藏哪了、怎么取回。</summary>
+    /// <summary>A-10：空列表引导卡——第一次用的人不点菜单也知道文件藏哪了、怎么取回；筛选无结果时给出清空入口。</summary>
     private void BuildEmptyGuide()
     {
         _emptyGuide.Dock = DockStyle.Fill;
@@ -306,26 +537,49 @@ internal sealed class MainForm : Form
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Anchor = AnchorStyles.None,
             BackColor = Theme.Surface,
-            Padding = new Padding(28, 26, 28, 22)
+            Padding = new Padding(UiScale.Px(32), UiScale.Px(26), UiScale.Px(32), UiScale.Px(22))
         };
         card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         for (int i = 0; i < 5; i++) card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         card.Paint += (_, e) =>
         {
-            using var pen = new Pen(Theme.Border);
+            using var pen = new Pen(Theme.CardBorder);
             var bounds = new Rectangle(0, 0, card.Width - 1, card.Height - 1);
-            using var path = Theme.RoundRect(bounds, UiScale.Px(Theme.RadiusLg));
-            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using var path = Theme.RoundRect(bounds, UiScale.Px(12));
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.DrawPath(pen, path);
         };
 
+        var emblemHost = new Panel
+        {
+            Size = new Size(UiScale.Px(60), UiScale.Px(60)),
+            BackColor = Color.Transparent,
+            Anchor = AnchorStyles.None,
+            Margin = new Padding(0, 0, 0, UiScale.Px(12))
+        };
+        emblemHost.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var r = new Rectangle(0, 0, emblemHost.Width - 1, emblemHost.Height - 1);
+            using var path = Theme.RoundRect(r, UiScale.Px(16));
+            using var fill = new SolidBrush(Theme.AccentSoft);
+            using var pen = new Pen(Theme.AccentBorder);
+            e.Graphics.FillPath(fill, path);
+            e.Graphics.DrawPath(pen, path);
+        };
         var emblem = new UiIcon
         {
             Kind = UiIconKind.Vault,
             IconColor = Theme.Accent,
-            Size = new Size(UiScale.Px(42), UiScale.Px(42)),
-            Margin = new Padding(0, 0, 0, 14)
+            BackColor = Color.Transparent,
+            Size = new Size(UiScale.Px(28), UiScale.Px(28))
         };
+        emblemHost.Controls.Add(emblem);
+        void CenterEmblem() => emblem.Location = new Point(
+            Math.Max(0, (emblemHost.Width - emblem.Width) / 2),
+            Math.Max(0, (emblemHost.Height - emblem.Height) / 2));
+        emblemHost.Resize += (_, _) => CenterEmblem();
+        CenterEmblem();
 
         _emptyTitle.AutoSize = true;
         _emptyTitle.Font = Theme.Ui(14F, FontStyle.Bold);
@@ -334,7 +588,7 @@ internal sealed class MainForm : Form
         _emptyTitle.Margin = new Padding(0, 0, 0, 10);
 
         _emptyBody.AutoSize = true;
-        _emptyBody.MaximumSize = new Size(640, 0);
+        _emptyBody.MaximumSize = new Size(UiScale.Px(640), 0);
         _emptyBody.Font = Theme.Ui(9.5F);
         _emptyBody.ForeColor = Theme.TextSecondary;
         _emptyBody.Text = EmptyBody;
@@ -352,15 +606,19 @@ internal sealed class MainForm : Form
         _emptyAddButton.Margin = new Padding(0, 2, 10, 2);
         var guideButton = ActionButton("看详细步骤（藏哪了 / 怎么找回）",
             () => GuideForm.Show(this, () => ShowAddDialog()), UiButtonKind.Secondary);
-        guideButton.Margin = new Padding(0, 2, 0, 2);
+        guideButton.Margin = new Padding(0, 2, 10, 2);
+        _emptyResetButton = ActionButton("查看全部项目", ResetEmptyFilter, UiButtonKind.Secondary);
+        _emptyResetButton.Margin = new Padding(0, 2, 0, 2);
+        _emptyResetButton.Visible = false;
         actions.Controls.Add(_emptyAddButton);
         actions.Controls.Add(guideButton);
+        actions.Controls.Add(_emptyResetButton);
 
         var foot = Theme.Label(AppPaths.VaultLocationHint() + "，请不要手动删除或改名。",
             Theme.Caption, Theme.TextMuted);
-        foot.MaximumSize = new Size(640, 0);
+        foot.MaximumSize = new Size(UiScale.Px(640), 0);
 
-        card.Controls.Add(emblem, 0, 0);
+        card.Controls.Add(emblemHost, 0, 0);
         card.Controls.Add(_emptyTitle, 0, 1);
         card.Controls.Add(_emptyBody, 0, 2);
         card.Controls.Add(actions, 0, 3);
@@ -369,45 +627,57 @@ internal sealed class MainForm : Form
         _emptyGuide.Controls.Add(outer);
     }
 
-    /// <summary>按可用宽度分配列宽，避免高 DPI 或窄窗口下表头被截断。</summary>
+    /// <summary>空态里的主按钮：清空搜索 / 清空搜索与筛选 / 查看全部项目（按当前状态自适应）。</summary>
+    private void ResetEmptyFilter()
+    {
+        _searchTimer.Stop();
+        if (_search.TextLength > 0) _search.Text = "";
+        _kindFilter = MainRowFilter.All;
+        RefreshList(false);
+    }
+
+    /// <summary>按可用宽度分配 7 列列宽，避免高 DPI 或窄窗口下表头/徽标被截断。</summary>
     private void SizeColumns()
     {
-        if (_list.Columns.Count < 6) return;
+        if (_list.Columns.Count < 7) return;
         int width = _list.Visible ? _list.ClientSize.Width : Math.Max(0, _listHost.ClientSize.Width - 2);
         if (width <= 20) return;
 
         // 行数多到会出现竖向滚动条时，先把它的宽度让出来，否则最后一列会被挤出横向滚动条
         if (CurrentRowCount > 0)
         {
+            int rowH = UiScale.Px(MainRowHeightDesign);
             int bodyHeight = Math.Max(0, _list.ClientSize.Height - UiScale.Px(30));
-            if (CurrentRowCount * UiScale.Px(30) + UiScale.Px(30) > bodyHeight)
+            if (CurrentRowCount * rowH + UiScale.Px(30) > bodyHeight)
                 width -= SystemInformation.VerticalScrollBarWidth;
         }
 
-        int typeW = Math.Max(
-            TextRenderer.MeasureText("类型", _list.Font).Width,
-            TextRenderer.MeasureText("文件夹 · 密码", _list.Font).Width) + 24;
-        int sizeW = TextRenderer.MeasureText("大小", _list.Font).Width + 72;
-        int timeW = Math.Max(
-            TextRenderer.MeasureText("隐藏时间", _list.Font).Width,
-            TextRenderer.MeasureText("2026-11-29 23:59", _list.Font).Width) + 24;
-        int noteW = Math.Max(TextRenderer.MeasureText("备注", _list.Font).Width + 60, 120);
-        int nameMin = TextRenderer.MeasureText("名称", _list.Font).Width + 80;
-        int origMin = TextRenderer.MeasureText("原位置", _list.Font).Width + 100;
+        int M(string s) => TextRenderer.MeasureText(s, _list.Font).Width;
+        int kindW = Math.Max(104, M("防误删锁定") + 56);
+        int typeW = Math.Max(M("类型"), M("文件夹")) + 26;
+        int sizeW = Math.Max(M("大小"), M("999.9 MB")) + 24;
+        int timeW = Math.Max(M("时间"), M("2026-12-23 23:59")) + 24;
+        int noteW = Math.Max(M("备注") + 56, 98);
+        int nameMin = Math.Max(UiScale.Px(170), M("名称") + UiScale.Px(100));
+        int locMin = Math.Max(UiScale.Px(150), M("原位置 / 路径") + UiScale.Px(54));
 
-        int remaining = Math.Max(160, width - typeW - sizeW - timeW - noteW - 20);
-        int nameW = Math.Max(nameMin, remaining * 35 / 100);
-        int origW = Math.Max(origMin, remaining - nameW);
+        int fixedW = kindW + typeW + sizeW + timeW + noteW;
+        int remaining = Math.Max(nameMin + locMin, width - fixedW);
+        int nameW = Math.Clamp(remaining * 37 / 100, nameMin, Math.Max(nameMin, remaining - locMin));
+        int locW = Math.Max(locMin, remaining - nameW);
 
-        int overflow = nameW + typeW + sizeW + origW + timeW + noteW - width;
-        if (overflow > 0) origW = Math.Max(80, origW - overflow);
+        int overflow = nameW + fixedW + locW - width;
+        if (overflow > 0) locW = Math.Max(90, locW - overflow);
+        overflow = nameW + fixedW + locW - width;
+        if (overflow > 0) nameW = Math.Max(110, nameW - overflow);
 
         _list.Columns[0].Width = nameW;
-        _list.Columns[1].Width = typeW;
-        _list.Columns[2].Width = sizeW;
-        _list.Columns[3].Width = origW;
-        _list.Columns[4].Width = timeW;
-        _list.Columns[5].Width = noteW;
+        _list.Columns[1].Width = kindW;
+        _list.Columns[2].Width = typeW;
+        _list.Columns[3].Width = sizeW;
+        _list.Columns[4].Width = locW;
+        _list.Columns[5].Width = timeW;
+        _list.Columns[6].Width = noteW;
     }
 
     /// <summary>Q-17：点列标题排序，同一列再点切换升降序。</summary>
@@ -416,10 +686,11 @@ internal sealed class MainForm : Form
         string key = e.Column switch
         {
             0 => "name",
-            1 => "type",
-            2 => "size",
-            3 => "original",
-            5 => "note",
+            1 => "kind",
+            2 => "type",
+            3 => "size",
+            4 => "original",
+            6 => "note",
             _ => "hidden"
         };
         (_sortKey, _sortAsc) = ItemQuery.NextSort(_sortKey, _sortAsc, key);
@@ -431,46 +702,48 @@ internal sealed class MainForm : Form
 
     private void BuildToolbar()
     {
+        _toolbar.Dock = DockStyle.Bottom;
+        _toolbar.Height = UiScale.Px(60);
+        _toolbar.BackColor = Theme.SurfaceAlt;
+        _toolbar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.RowLine);
+            e.Graphics.DrawLine(pen, 0, 0, _toolbar.Width, 0);
+        };
+
         var bar = new TableLayoutPanel
         {
-            Dock = DockStyle.Bottom,
-            Height = 62,
+            Dock = DockStyle.Fill,
             ColumnCount = 2,
             RowCount = 1,
-            Padding = new Padding(16, 12, 16, 12),
-            Margin = new Padding(0),
-            BackColor = Theme.Surface
+            Padding = new Padding(UiScale.Px(14), UiScale.Px(12), UiScale.Px(14), UiScale.Px(12)),
+            Margin = Padding.Empty,
+            BackColor = Theme.SurfaceAlt
         };
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-        bar.Paint += (_, e) =>
-        {
-            using var pen = new Pen(Theme.Border);
-            e.Graphics.DrawLine(pen, 0, 0, bar.Width, 0);
-        };
 
         var normal = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             WrapContents = false,
-            Margin = new Padding(0),
-            Padding = new Padding(0),
-            BackColor = Theme.Surface
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            BackColor = Theme.SurfaceAlt
         };
-        normal.Controls.Add(ActionButton("打开", OpenSelected));
-        normal.Controls.Add(ActionButton("恢复原位", RestoreSelected));
-        normal.Controls.Add(ActionButton("刷新", () => _ = RefreshFromDiskAsync(true)));
-        var separator = VerticalSeparator();
-        normal.Controls.Add(separator);
-
         // A-10：核心功能必须在主界面有入口，而且第一步就是"选文件"，不是先选操作
-        // （Win11 还把右键菜单折叠在"显示更多选项"里，不能只依赖它）
-        var addBtn = ActionButton("＋ 选择文件 / 文件夹…", () => ShowAddDialog(), UiButtonKind.Primary);
-        addBtn.Margin = new Padding(0, 2, 16, 2);
+        var addBtn = ToolbarButton("＋ 选择文件 / 文件夹…", () => ShowAddDialog(), UiButtonKind.Primary);
+        addBtn.Margin = new Padding(0, 1, UiScale.Px(12), 1);
         normal.Controls.Add(addBtn);
-        normal.Controls.SetChildIndex(addBtn, 0);
-        normal.Controls.SetChildIndex(separator, 1);
+        normal.Controls.Add(VerticalSeparator());
+
+        ConfigureToolbarButton(_openButton, "打开", OpenSelected);
+        ConfigureToolbarButton(_releaseButton, "解除保护", () => ReleaseSelectedAsync());
+        ConfigureToolbarButton(_refreshButton, "刷新", () => _ = RefreshFromDiskAsync(true));
+        normal.Controls.Add(_openButton);
+        normal.Controls.Add(_releaseButton);
+        normal.Controls.Add(_refreshButton);
 
         // 危险操作单独放在右侧，避免和日常操作误点
         var danger = new FlowLayoutPanel
@@ -479,18 +752,20 @@ internal sealed class MainForm : Form
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = false,
             Anchor = AnchorStyles.Right,
-            Margin = new Padding(0),
-            Padding = new Padding(0),
-            BackColor = Theme.Surface
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            BackColor = Theme.SurfaceAlt
         };
-        danger.Controls.Add(ActionButton("移除失效记录", PurgeMissingRecord));
-        danger.Controls.Add(ActionButton("彻底删除", DeleteSelected, UiButtonKind.Danger));
-        if (danger.Controls.Count > 0)
-            danger.Controls[danger.Controls.Count - 1].Margin = new Padding(0, 2, 0, 2);
+        ConfigureToolbarButton(_purgeButton, "移除失效记录", () => PurgeMissingRecord());
+        ConfigureToolbarButton(_deleteButton, "彻底删除", () => DeleteSelected(), UiButtonKind.Danger);
+        _deleteButton.Margin = new Padding(0, 1, 0, 1);
+        _purgeButton.Visible = false;
+        danger.Controls.Add(_purgeButton);
+        danger.Controls.Add(_deleteButton);
 
         bar.Controls.Add(normal, 0, 0);
         bar.Controls.Add(danger, 1, 0);
-        Controls.Add(bar);
+        _toolbar.Controls.Add(bar);
     }
 
     private static UiButton ActionButton(string text, Action handler, UiButtonKind kind = UiButtonKind.Secondary)
@@ -502,16 +777,36 @@ internal sealed class MainForm : Form
         return b;
     }
 
+    private static UiButton ToolbarButton(string text, Action handler, UiButtonKind kind = UiButtonKind.Secondary)
+    {
+        var b = Theme.Button(text, kind);
+        b.AutoSize = true;
+        b.MinimumSize = new Size(76, 34);
+        b.Margin = new Padding(0, 1, 8, 1);
+        b.Click += (_, _) => handler();
+        return b;
+    }
+
+    private static void ConfigureToolbarButton(UiButton b, string text, Action handler, UiButtonKind kind = UiButtonKind.Secondary)
+    {
+        b.Text = text;
+        b.Kind = kind;
+        b.AutoSize = true;
+        b.MinimumSize = new Size(76, 34);
+        b.Margin = new Padding(0, 1, 8, 1);
+        b.Click += (_, _) => handler();
+    }
+
     /// <summary>工具栏里的分组竖线：把主操作、日常操作、危险操作在视觉上分开。</summary>
     private static Panel VerticalSeparator() => new()
     {
         Width = 1,
-        Height = 18,
+        Height = 20,
         BackColor = Theme.Border,
-        Margin = new Padding(6, 10, 14, 10)
+        Margin = new Padding(2, 8, 12, 8)
     };
 
-    // ---------- A-10 选择文件 / 文件夹 ----------
+        // ---------- A-10 选择文件 / 文件夹 ----------
 
     /// <summary>
     /// 主界面唯一入口：先选文件/文件夹，再决定隐藏、加密码还是只锁定。
@@ -538,16 +833,93 @@ internal sealed class MainForm : Form
         }
     }
 
-    private async Task RunAddFlow(AddMode mode, List<string> targets)
+    private async Task RunAddFlow(AddMode mode, List<string> targets,
+        bool askConfirm = true, string? relockOnFailure = null, bool unlockLockedWithoutPrompt = false)
     {
         if (targets.Count == 0) return;
 
+        // 逻辑联动：已处于防误删锁定的项目，隐藏 / 原地加密前必须先解除（与资源管理器右键菜单的限制一致）。
+        var lockedTargets = new List<(string Path, LockEntry? Entry)>();
+        foreach (var p in targets)
+        {
+            bool exists;
+            try { exists = File.Exists(p) || Directory.Exists(p); } catch (Exception) { exists = false; }
+            if (!exists) continue;
+            LockEntry? entry = _svc.LockedPaths.FirstOrDefault(e => SamePath(e.Path, p));
+            if (entry != null || FileLock.IsLocked(p)) lockedTargets.Add((p, entry));
+        }
+
+        if (mode != AddMode.LockOnly && lockedTargets.Count > 0)
+        {
+            if (!unlockLockedWithoutPrompt)
+            {
+                string names = string.Join("\n", lockedTargets.Take(8).Select(x => "  · " + LeafNameOf(x.Path)));
+                if (lockedTargets.Count > 8) names += "\n  …共 " + lockedTargets.Count + " 项";
+                if (MessageBox.Show(
+                        $"以下 {lockedTargets.Count} 项当前处于防误删锁定，必须先解除锁定才能{(mode == AddMode.Hide ? "隐藏" : "加密")}：\n\n{names}\n\n是否现在解除锁定并继续？",
+                        "先解除防误删锁定", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                        MessageBoxDefaultButton.Button1) != DialogResult.Yes)
+                    return;
+            }
+
+            Cursor = Cursors.WaitCursor;
+            var unlockedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var unlockProblems = new List<string>();
+            try
+            {
+                foreach (var (path, entry) in lockedTargets)
+                {
+                    string label = LeafNameOf(path);
+                    bool unlocked;
+                    string why = "";
+                    try
+                    {
+                        if (entry != null)
+                        {
+                            unlocked = _svc.UnlockEntry(entry);
+                            if (!unlocked) why = (_svc as VaultService)?.LastLockOperationMessage ?? "解除未完成";
+                        }
+                        else
+                        {
+                            FileLockResult ur = FileLock.Unlock(path);
+                            unlocked = ur.Ok;
+                            if (!unlocked) why = ur.Message.Length > 0 ? ur.Message : "该锁定不是由本程序添加，无法自动解除。";
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        unlocked = false;
+                        why = ex.Message;
+                    }
+                    if (unlocked) unlockedPaths.Add(path);
+                    else unlockProblems.Add(label + " —— " + why);
+                }
+            }
+            finally { Cursor = Cursors.Default; }
+
+            if (unlockProblems.Count > 0)
+            {
+                MessageBox.Show(
+                    $"以下 {unlockProblems.Count} 项未能解除防误删锁定，本次不会处理：\n\n" +
+                    string.Join("\n", unlockProblems.Distinct().Take(6)) +
+                    "\n\n可稍后重试，或在「工具 → 防误删锁管理」中查看。",
+                    "先解除防误删锁定", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                targets = targets.Where(p =>
+                {
+                    var match = lockedTargets.FirstOrDefault(x => SamePath(x.Path, p));
+                    return match.Path == null || unlockedPaths.Contains(p);
+                }).ToList();
+                RefreshAfterDataChange();
+                if (targets.Count == 0) return;
+            }
+        }
+
         string modeName = ModeName(mode);
         string list = string.Join("\n",
-            targets.Take(8).Select(p => "  · " + Path.GetFileName(p.TrimEnd('\\'))));
+            targets.Take(8).Select(p => "  · " + LeafNameOf(p)));
         if (targets.Count > 8) list += "\n  …共 " + targets.Count + " 项";
 
-        if (MessageBox.Show(
+        if (askConfirm && MessageBox.Show(
                 $"即将{modeName}以下 {targets.Count} 项：\n\n{list}\n\n{ModeExplain(mode)}\n\n继续吗？",
                 "添加到保险箱", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button1) != DialogResult.OK)
@@ -562,6 +934,29 @@ internal sealed class MainForm : Form
 
         RefreshAfterDataChange();
 
+        // 从防误删锁定转过来：若一项都没成功且文件仍在原处，恢复原来的锁定，避免转换失败后失去保护
+        if (relockOnFailure != null && ok.Count == 0)
+        {
+            bool stillThere;
+            try { stillThere = File.Exists(relockOnFailure) || Directory.Exists(relockOnFailure); }
+            catch (Exception) { stillThere = false; }
+            if (stillThere)
+            {
+                try
+                {
+                    FileLockResult lr = FileLock.Lock(relockOnFailure);
+                    if (lr.Ok)
+                    {
+                        try { _svc.RegisterLock(relockOnFailure, Directory.Exists(relockOnFailure), lr.OriginalAttributes); }
+                        catch (Exception) { }
+                        warnings.Add("转入保险箱未完成，已恢复该项目原来的防误删锁定。");
+                        RefreshAfterDataChange();
+                    }
+                }
+                catch (Exception) { }
+            }
+        }
+
         var lines = new List<string>();
         if (!completed)
             lines.Add($"操作已取消：已完成并保留 {ok.Count} 项；其余 {Math.Max(0, targets.Count - ok.Count)} 项未处理或已安全回滚，原文件/容器状态已核对。");
@@ -572,8 +967,8 @@ internal sealed class MainForm : Form
             lines.Add(mode switch
             {
                 AddMode.Hide => "隐藏的文件都在本窗口的列表里。想取回：选中它 → 点下方「恢复原位」。",
-                AddMode.ProtectInPlace => "原位置现在是「名字.fvlock」。想还原：双击查看，或在这里选中后点「恢复原位」。",
-                _ => "锁定只防误删，文件仍在原处；要修改请先右键「解除防误删锁定」。"
+                AddMode.ProtectInPlace => "原位置现在是「名字.fvlock」。想还原：双击查看，或在这里选中后点「取消加密」。",
+                _ => "锁定只防误删，文件仍在原处；它会出现在主界面的「防误删锁定」里，选中后可一键解除，或在资源管理器右键「解除防误删锁定」。"
             });
         }
         if (fail.Count > 0) lines.Add($"失败 {fail.Count} 项：\n" + string.Join("\n", fail.Take(10)));
@@ -598,6 +993,12 @@ internal sealed class MainForm : Form
 
             if (mode == AddMode.LockOnly)
             {
+                // 已在台账中的项目保持原记录，不再重置锁定时间；结果仍算成功
+                if (_svc.LockedPaths.Any(e => SamePath(e.Path, p)))
+                {
+                    ok.Add(name);
+                    continue;
+                }
                 var lr = FileLock.Lock(p);
                 if (lr.Ok)
                 {
@@ -664,31 +1065,35 @@ internal sealed class MainForm : Form
         ShowAddDialog(list);
     }
 
-    private void BuildStatus()
+private void BuildStatus()
     {
         var strip = new StatusStrip
         {
             SizingGrip = false,
-            BackColor = Theme.SurfaceAlt,
+            AutoSize = false,
+            Height = UiScale.Px(28),
+            BackColor = Theme.Canvas,
             ForeColor = Theme.TextSecondary,
-            Padding = new Padding(10, 2, 10, 2)
+            Padding = new Padding(UiScale.Px(12), 0, UiScale.Px(12), UiScale.Px(2))
         };
         strip.Paint += (_, e) =>
         {
-            using var pen = new Pen(Theme.Border);
+            using var pen = new Pen(Theme.RowLine);
             e.Graphics.DrawLine(pen, 0, 0, strip.Width, 0);
         };
         _statusLabel.Text = "";
         _statusLabel.ForeColor = Theme.TextSecondary;
+        _statusLabel.Font = Theme.Caption;
 
         _selLabel.ForeColor = Theme.Accent;
-        _selLabel.Font = Theme.Ui(9F, FontStyle.Bold);
+        _selLabel.Font = Theme.Ui(8.5F, FontStyle.Bold);
         _selLabel.Margin = new Padding(8, 3, 0, 2);
         _selLabel.Visible = false;
 
         _qaLink.Text = "未设置密保问题，点击设置";
         _qaLink.ToolTipText = "打开「设置密保问题」窗口";
         _qaLink.IsLink = true;
+        _qaLink.Font = Theme.Caption;
         _qaLink.LinkColor = Theme.Warning;
         _qaLink.ActiveLinkColor = Theme.Danger;
         _qaLink.VisitedLinkColor = Theme.Warning;
@@ -699,6 +1104,7 @@ internal sealed class MainForm : Form
         _howLink.Text = "怎么找回？";
         _howLink.ToolTipText = "查看：隐藏的文件在哪、怎么恢复原位（含图文步骤）";
         _howLink.IsLink = true;
+        _howLink.Font = Theme.Caption;
         _howLink.LinkColor = Theme.Accent;
         _howLink.ActiveLinkColor = Theme.AccentPressed;
         _howLink.VisitedLinkColor = Theme.Accent;
@@ -708,6 +1114,7 @@ internal sealed class MainForm : Form
         _rkLink.Text = "未设置恢复密钥，点击设置";
         _rkLink.ToolTipText = "生成一张 12 位恢复密钥，忘记主密码时用它重置";
         _rkLink.IsLink = true;
+        _rkLink.Font = Theme.Caption;
         _rkLink.LinkColor = Theme.Warning;
         _rkLink.ActiveLinkColor = Theme.Danger;
         _rkLink.VisitedLinkColor = Theme.Warning;
@@ -723,68 +1130,96 @@ internal sealed class MainForm : Form
         Controls.Add(strip);
     }
 
-    private void BuildMenu()
+    private MenuStrip BuildMenu()
     {
-        var menu = new MenuStrip { BackColor = Theme.Surface, ForeColor = Theme.Text };
+        var menu = new MenuStrip
+        {
+            BackColor = Theme.Surface,
+            ForeColor = Theme.Text,
+            Font = Theme.Ui(9.5F),
+            GripStyle = ToolStripGripStyle.Hidden,
+            Padding = new Padding(UiScale.Px(2), UiScale.Px(3), UiScale.Px(2), UiScale.Px(3)),
+            AutoSize = true
+        };
 
-        var file = new ToolStripMenuItem("文件(&F)");
-        file.DropDownItems.Add("添加文件/文件夹(&A)…", null, (_, _) => ShowAddDialog());
-        file.DropDownItems.Add(new ToolStripSeparator());
-        file.DropDownItems.Add("刷新(&R)", null, (_, _) => _ = RefreshFromDiskAsync(true));
-        file.DropDownItems.Add("立即锁定(&L)", null, (_, _) => LockNow());
-        file.DropDownItems.Add("打开数据目录(&D)", null, (_, _) => OpenDataFolder());
-        file.DropDownItems.Add(new ToolStripSeparator());
-        file.DropDownItems.Add("退出(&X)", null, (_, _) => Close());
+        var file = TopMenu("文件(&F)");
+        AddDropItem(file.DropDownItems, "添加文件/文件夹(&A)…", () => ShowAddDialog());
+        AddDropSeparator(file.DropDownItems);
+        AddDropItem(file.DropDownItems, "刷新(&R)", () => _ = RefreshFromDiskAsync(true));
+        AddDropItem(file.DropDownItems, "立即锁定(&L)", LockNow);
+        AddDropItem(file.DropDownItems, "打开数据目录(&D)", OpenDataFolder);
+        AddDropSeparator(file.DropDownItems);
+        AddDropItem(file.DropDownItems, "退出(&X)", Close);
 
-        var act = new ToolStripMenuItem("操作(&A)");
-        act.DropDownItems.Add("打开(&O)", null, (_, _) => OpenSelected());
-        act.DropDownItems.Add("取消加密 / 恢复原位(&R)", null, (_, _) => RestoreSelected());
-        act.DropDownItems.Add("彻底删除(&D)", null, (_, _) => DeleteSelected());
-        act.DropDownItems.Add("移除失效记录(&M)", null, (_, _) => PurgeMissingRecord());
-        act.DropDownItems.Add(new ToolStripSeparator());
-        act.DropDownItems.Add("编辑备注(&N)…", null, (_, _) => EditNote());
-        act.DropDownItems.Add("复制原路径(&C)", null, (_, _) => CopyPath());
+        var act = TopMenu("操作(&A)");
+        AddDropItem(act.DropDownItems, "打开(&O)", OpenSelected);
+        AddDropItem(act.DropDownItems, "解除所选保护(&R)…", () => ReleaseSelectedAsync());
+        AddDropItem(act.DropDownItems, "彻底删除(&D)", () => DeleteSelected());
+        AddDropItem(act.DropDownItems, "移除失效记录(&M)", () => PurgeMissingRecord());
+        AddDropSeparator(act.DropDownItems);
+        AddDropItem(act.DropDownItems, "编辑备注(&N)…", () => EditNote());
+        AddDropItem(act.DropDownItems, "复制路径(&C)", () => CopyPath());
+        AddDropItem(act.DropDownItems, "在资源管理器中显示(&S)", RevealSelectedInExplorer);
 
-        var tools = new ToolStripMenuItem("工具(&T)");
-        tools.DropDownItems.Add("注册右键菜单(&G)", null, (_, _) => RegisterMenu());
-        tools.DropDownItems.Add("注销右键菜单(&U)", null, (_, _) => UnregisterMenu());
-        tools.DropDownItems.Add(new ToolStripSeparator());
-        tools.DropDownItems.Add("修改主密码(&P)", null, (_, _) => ChangePassword());
-        tools.DropDownItems.Add("设置/更新密保问题(&S)", null, (_, _) => ConfigureSecurityQuestions());
-        tools.DropDownItems.Add("设置恢复密钥(&Y)…", null, (_, _) => ConfigureRecoveryKey());
-        tools.DropDownItems.Add("从容器重建索引(&B)", null, (_, _) => _ = RebuildIndex());
-        tools.DropDownItems.Add("更改保险箱数据位置(&R)…", null, (_, _) => ShowMoveVaultRoot());
-        tools.DropDownItems.Add(new ToolStripSeparator());
-        tools.DropDownItems.Add("扫描并登记 .fvlock(&L)…", null, (_, _) => ScanProtected());
-        tools.DropDownItems.Add("清理离线磁盘/失效登记(&V)…", null, (_, _) => DiscardUnavailable());
-        tools.DropDownItems.Add("撤销上次清理(&U)…", null, (_, _) => UndoLastDiscard());
-        tools.DropDownItems.Add("导出诊断信息(&D)…", null, (_, _) => ExportDiagnostics());
-        tools.DropDownItems.Add("入口与集成(&I)…", null, (_, _) => ShowIntegration());
-        tools.DropDownItems.Add("处理恢复日志冲突(&C)…", null, (_, _) => QuarantineJournals());
-        tools.DropDownItems.Add("防误删锁管理(&K)…", null, (_, _) => ShowLockManager());
-        tools.DropDownItems.Add("健康检查(&H)…", null, (_, _) => HealthForm.Show(this, _svc));
-        tools.DropDownItems.Add("环境体检(&N)…", null, (_, _) => EnvironmentForm.ShowFor(this));
-        tools.DropDownItems.Add(new ToolStripSeparator());
-        tools.DropDownItems.Add("导出配置恢复副本(&E)…", null, (_, _) => ExportConfigBackup());
-        tools.DropDownItems.Add("从恢复副本导入(&M)…", null, (_, _) => ImportConfigBackup());
-        tools.DropDownItems.Add("打开恢复日志目录(&J)", null, (_, _) => OpenJournalFolder());
+        var tools = TopMenu("工具(&T)");
+        AddDropItem(tools.DropDownItems, "注册右键菜单(&G)", RegisterMenu);
+        AddDropItem(tools.DropDownItems, "注销右键菜单(&U)", UnregisterMenu);
+        AddDropSeparator(tools.DropDownItems);
+        AddDropItem(tools.DropDownItems, "修改主密码(&P)", ChangePassword);
+        AddDropItem(tools.DropDownItems, "设置/更新密保问题(&S)", ConfigureSecurityQuestions);
+        AddDropItem(tools.DropDownItems, "设置恢复密钥(&Y)…", ConfigureRecoveryKey);
+        AddDropItem(tools.DropDownItems, "从容器重建索引(&B)", () => _ = RebuildIndex());
+        AddDropItem(tools.DropDownItems, "更改保险箱数据位置(&R)…", ShowMoveVaultRoot);
+        AddDropSeparator(tools.DropDownItems);
+        AddDropItem(tools.DropDownItems, "扫描并登记 .fvlock(&L)…", ScanProtected);
+        AddDropItem(tools.DropDownItems, "清理离线磁盘/失效登记(&V)…", DiscardUnavailable);
+        AddDropItem(tools.DropDownItems, "撤销上次清理(&U)…", UndoLastDiscard);
+        AddDropItem(tools.DropDownItems, "导出诊断信息(&D)…", ExportDiagnostics);
+        AddDropItem(tools.DropDownItems, "入口与集成(&I)…", ShowIntegration);
+        AddDropItem(tools.DropDownItems, "处理恢复日志冲突(&C)…", QuarantineJournals);
+        AddDropItem(tools.DropDownItems, "防误删锁管理(&K)…", ShowLockManager);
+        AddDropItem(tools.DropDownItems, "健康检查(&H)…", () => HealthForm.Show(this, _svc));
+        AddDropItem(tools.DropDownItems, "环境体检(&N)…", () => EnvironmentForm.ShowFor(this));
+        AddDropSeparator(tools.DropDownItems);
+        AddDropItem(tools.DropDownItems, "导出配置恢复副本(&E)…", ExportConfigBackup);
+        AddDropItem(tools.DropDownItems, "从恢复副本导入(&M)…", ImportConfigBackup);
+        AddDropItem(tools.DropDownItems, "打开恢复日志目录(&J)", OpenJournalFolder);
 
-        var help = new ToolStripMenuItem("帮助(&H)");
-        help.DropDownItems.Add("隐藏的文件在哪 / 怎么找回(&W)…", null,
-            (_, _) => GuideForm.Show(this, () => ShowAddDialog()));
-        help.DropDownItems.Add(new ToolStripSeparator());
-        help.DropDownItems.Add("检查更新(&C)…", null, (_, _) => CheckForUpdate());
-        help.DropDownItems.Add(new ToolStripSeparator());
-        help.DropDownItems.Add("使用说明(&H)", null, (_, _) => ShowHelp());
-        help.DropDownItems.Add("卸载与清理向导(&U)…", null, (_, _) => ShowUninstall());
-        help.DropDownItems.Add("关于(&A)", null, (_, _) => ShowAbout());
+        var help = TopMenu("帮助(&H)");
+        AddDropItem(help.DropDownItems, "隐藏的文件在哪 / 怎么找回(&W)…",
+            () => GuideForm.Show(this, () => ShowAddDialog()));
+        AddDropSeparator(help.DropDownItems);
+        AddDropItem(help.DropDownItems, "检查更新(&C)…", CheckForUpdate);
+        AddDropSeparator(help.DropDownItems);
+        AddDropItem(help.DropDownItems, "使用说明(&H)", ShowHelp);
+        AddDropItem(help.DropDownItems, "卸载与清理向导(&U)…", ShowUninstall);
+        AddDropItem(help.DropDownItems, "关于(&A)", ShowAbout);
 
         menu.Items.AddRange(new ToolStripItem[] { file, act, tools, help });
-        Controls.Add(menu);
+        Theme.StyleDropDowns(menu);
         MainMenuStrip = menu;
+        return menu;
     }
 
-    private void Touch()
+    private static ToolStripMenuItem TopMenu(string text) => new(text)
+    {
+        Padding = new Padding(UiScale.Px(9), UiScale.Px(5), UiScale.Px(9), UiScale.Px(5))
+    };
+
+    private static ToolStripMenuItem AddDropItem(ToolStripItemCollection items, string text, Action handler)
+    {
+        var mi = new ToolStripMenuItem(text)
+        {
+            Padding = new Padding(UiScale.Px(4), UiScale.Px(5), UiScale.Px(4), UiScale.Px(5))
+        };
+        mi.Click += (_, _) => handler();
+        items.Add(mi);
+        return mi;
+    }
+
+    private static void AddDropSeparator(ToolStripItemCollection items) => items.Add(new ToolStripSeparator());
+
+        private void Touch()
     {
         if (_busy) return;
         _idle.Stop();
@@ -904,8 +1339,14 @@ internal sealed class MainForm : Form
         try { _presenceCts?.Cancel(); } catch { }
         _itemsRevision++; // 让在途后台刷新/搜索回调失效，不重新点亮已锁定界面
         _renderedRevision = -1;
+        _rowsCacheRevision = -1;
+        _rowsCache = new List<MainRow>();
         _containerPresence.Clear();
+        _lockedSizes.Clear();
+        _lockedPresence.Clear();
         ClearListRows();
+        UpdateOverview(new List<MainRow>());
+        UpdateSelectionStatus();
         _statusLabel.Text = "已锁定";
         _qaLink.Visible = false;
         _rkLink.Visible = false;
@@ -977,17 +1418,45 @@ internal sealed class MainForm : Form
         }
     }
 
-    // ---------- 数据 ----------
+// ---------- 数据 ----------
 
     /// <summary>同步读盘入口仅保留给自动化测试与内部直接调用；真实用户手动刷新走非模态 RefreshFromDiskAsync。</summary>
     private void RefreshList() => RefreshList(true);
 
-    /// <summary>本地操作已更新服务 Items 后的界面同步：只做内存渲染 + 后台容器在位探测。</summary>
+    /// <summary>本地操作已更新服务 Items / 锁台账后的界面同步：只做内存渲染 + 后台容器/锁定项目在盘探测。</summary>
     private void RefreshAfterDataChange()
     {
         _itemsRevision++;
+        _rowsCacheRevision = -1;
         RefreshList(false);
         ScheduleContainerPresenceProbe();
+    }
+
+    /// <summary>把内存里的保险箱索引与防误删锁台账拼成统一行（纯内存，不读盘）。</summary>
+    private List<MainRow> GetOrBuildRows()
+    {
+        if (_rowsCacheRevision == _itemsRevision) return _rowsCache;
+
+        var vaultPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var items = _svc.Items;
+        var rows = new List<MainRow>(items.Count + _svc.LockedPaths.Count);
+        foreach (var it in items)
+        {
+            rows.Add(MainRow.FromItem(it));
+            vaultPaths.Add(it.OriginalPath);
+            vaultPaths.Add(it.ContainerPath);
+        }
+        foreach (var entry in _svc.LockedPaths)
+        {
+            // 已经在保险箱里的项目（含 .fvlock 容器）不再重复显示成锁定项
+            if (vaultPaths.Contains(entry.Path)) continue;
+            long size = _lockedSizes.TryGetValue(entry.Path, out long s) ? s : 0;
+            rows.Add(MainRow.FromLock(entry, size));
+        }
+
+        _rowsCache = rows;
+        _rowsCacheRevision = _itemsRevision;
+        return rows;
     }
 
     /// <summary>
@@ -1002,19 +1471,21 @@ internal sealed class MainForm : Form
             try
             {
                 _svc.RefreshFromDisk();
+                try { _svc.RefreshLockLedger(); } catch (Exception) { }
                 _hasRecoveryKey = VaultService.TryGetRecoveryKeyConfigured();
                 _itemsRevision++;
+                _rowsCacheRevision = -1;
             }
             catch (Exception ex)
             {
                 _statusLabel.Text = "刷新未完成：" + ex.Message;
                 if (Visible) Error("刷新未完成，已保留当前列表：" + ex.Message);
             }
-            finally { }
         }
 
         string search = _search.Text;
         if (_renderedRevision == _itemsRevision && _renderedPresenceRevision == _presenceRevision &&
+            _renderedKindFilter == _kindFilter &&
             string.Equals(_renderedSearch, search, StringComparison.Ordinal) &&
             string.Equals(_renderedSortKey, _sortKey, StringComparison.Ordinal) &&
             _renderedSortAsc == _sortAsc)
@@ -1023,35 +1494,40 @@ internal sealed class MainForm : Form
             return;
         }
 
-        // U02：以记录 ID 记锚点，而不是只看旧行号
-        var selectedIds = new HashSet<string>(StringComparer.Ordinal);
+        var allRows = GetOrBuildRows();
+
+        // U02：以稳定 Key 记锚点（保险箱记录用 Id，锁定项目用规范化路径），而不是只看旧行号
+        var selectedKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (ListViewItem row in GetSelectedRows())
-            if ((row.Tag as VaultItem)?.Id is { Length: > 0 } id) selectedIds.Add(id);
-        string? focusedId = (_list.FocusedItem?.Tag as VaultItem)?.Id;
-        string? topAnchorId = null;
+        {
+            string key = KeyOf(row);
+            if (key.Length > 0) selectedKeys.Add(key);
+        }
+        string? focusedKey = _list.FocusedItem != null ? NullIfEmpty(KeyOf(_list.FocusedItem)) : null;
+        string? topAnchorKey = null;
         int oldTopIndex = 0;
         try
         {
             if (_list.TopItem != null)
             {
-                topAnchorId = (_list.TopItem.Tag as VaultItem)?.Id;
+                topAnchorKey = NullIfEmpty(KeyOf(_list.TopItem));
                 oldTopIndex = _list.TopItem.Index;
             }
         }
         catch (Exception) { }
 
-        var visible = ItemQuery.Apply(_svc.Items, search, _sortKey, _sortAsc);
+        var visible = MainRowQuery.Apply(allRows, search, _kindFilter, _sortKey, _sortAsc);
         _list.BeginUpdate();
         try
         {
             // 大数据集的子筛选（含 0 命中）保持 VirtualMode，避免在筛选过程中来回切换句柄模式
             bool wantVirtual = _list.VirtualMode
-                ? _svc.Items.Count > VirtualRowThreshold
+                ? allRows.Count > VirtualRowThreshold
                 : visible.Count > VirtualRowThreshold;
             if (_list.VirtualMode != wantVirtual) _list.VirtualMode = wantVirtual; // 切换模式会重建句柄并清空原生项
 
-            var indexById = new Dictionary<string, int>(StringComparer.Ordinal);
-            for (int i = 0; i < visible.Count; i++) indexById[visible[i].Id] = i;
+            var indexByKey = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < visible.Count; i++) indexByKey[visible[i].Key] = i;
 
             if (wantVirtual)
             {
@@ -1063,60 +1539,175 @@ internal sealed class MainForm : Form
             }
             else
             {
-                _virtualItems = new List<VaultItem>();
+                _virtualItems = new List<MainRow>();
                 _virtualRowCache = Array.Empty<ListViewItem?>();
                 _list.Items.Clear();
-                foreach (var it in visible) _list.Items.Add(BuildRow(it));
+                foreach (var r in visible) _list.Items.Add(BuildRow(r));
             }
 
             // 恢复选中集合（VirtualMode 下通过 SelectedIndices/Items[i] 访问，不碰会抛异常的 SelectedItems）
             var restoredSelectedIndices = new List<int>();
-            if (selectedIds.Count > 0)
+            if (selectedKeys.Count > 0)
             {
                 for (int i = 0; i < visible.Count; i++)
-                    if (selectedIds.Contains(visible[i].Id))
+                    if (selectedKeys.Contains(visible[i].Key))
                     {
                         _list.Items[i].Selected = true;
                         restoredSelectedIndices.Add(i);
                     }
             }
 
-            int focusIndex = focusedId != null && indexById.TryGetValue(focusedId, out int fi)
+            int focusIndex = focusedKey != null && indexByKey.TryGetValue(focusedKey, out int fi)
                 ? fi
                 : restoredSelectedIndices.Count > 0 ? restoredSelectedIndices[0] : -1;
             if (focusIndex >= 0) _list.Items[focusIndex].Focused = true;
 
-            int topIndexToRestore = topAnchorId != null && indexById.TryGetValue(topAnchorId, out int ti)
+            int topIndexToRestore = topAnchorKey != null && indexByKey.TryGetValue(topAnchorKey, out int ti)
                 ? ti
                 : visible.Count > 0 ? Math.Clamp(oldTopIndex, 0, visible.Count - 1) : -1;
             if (topIndexToRestore >= 0) _list.TopItem = _list.Items[topIndexToRestore];
 
             _renderedRevision = _itemsRevision;
             _renderedPresenceRevision = _presenceRevision;
+            _renderedKindFilter = _kindFilter;
             _renderedSearch = search;
             _renderedSortKey = _sortKey;
             _renderedSortAsc = _sortAsc;
         }
         finally { _list.EndUpdate(); }
 
-        string filter = visible.Count == _svc.Items.Count ? "" : $"（已筛选，共 {_svc.Items.Count} 项）";
+        UpdateOverview(allRows);
+        UpdateListHeadSummary(allRows);
+        string filter = visible.Count == allRows.Count ? "" : $"（已筛选，共 {allRows.Count} 项）";
         _statusLabel.Text = $"显示 {visible.Count} 项{filter} · 已解锁";
 
         _qaLink.Visible = !_svc.SecurityQuestionsConfigured;
         _rkLink.Visible = !_hasRecoveryKey; // 用缓存标志，不在搜索时读 config.json
 
-        bool filtered = !string.IsNullOrWhiteSpace(search);
-        _emptyTitle.Text = filtered ? EmptyFilteredTitle : EmptyTitle;
-        _emptyBody.Text = filtered ? EmptyFilteredBody : EmptyBody;
-        _emptyAddButton.Visible = !filtered;
-        _emptyGuideShown = visible.Count == 0;
-        _list.Visible = !_emptyGuideShown;
-        _emptyGuide.Visible = _emptyGuideShown;
+        UpdateEmptyState(allRows, visible.Count, search);
         UpdateSelectionStatus();
         LastSearchSyncMsForTest = (_searchClock.ElapsedMilliseconds - startMs).ToString("F1", CultureInfo.InvariantCulture);
     }
 
-    /// <summary>F05：后台读独立快照，窗口可重绘可关闭；只在请求仍最新且未本地变更时回 UI 线程应用一次。</summary>
+    /// <summary>刷新总览四张卡片的数量和选中态。</summary>
+    private void UpdateOverview(List<MainRow> allRows)
+    {
+        int hidden = 0, protectedCount = 0, locked = 0;
+        foreach (var r in allRows)
+        {
+            if (r.Kind == MainRowKind.Hidden) hidden++;
+            else if (r.Kind == MainRowKind.Protected) protectedCount++;
+            else locked++;
+        }
+
+        _cardAll.Count = hidden + protectedCount + locked;
+        _cardHidden.Count = hidden;
+        _cardProtected.Count = protectedCount;
+        _cardLocked.Count = locked;
+        _cardAll.Active = _kindFilter == MainRowFilter.All;
+        _cardHidden.Active = _kindFilter == MainRowFilter.Hidden;
+        _cardProtected.Active = _kindFilter == MainRowFilter.Protected;
+        _cardLocked.Active = _kindFilter == MainRowFilter.Locked;
+
+        _cardAll.AccessibleName = $"全部受保护项目，共 {hidden + protectedCount + locked} 项";
+        _cardHidden.AccessibleName = $"隐藏项目，共 {hidden} 项";
+        _cardProtected.AccessibleName = $"密码保护项目，共 {protectedCount} 项";
+        _cardLocked.AccessibleName = $"防误删锁定项目，共 {locked} 项";
+    }
+
+    private void UpdateListHeadSummary(List<MainRow> allRows)
+    {
+        int hidden = 0, protectedCount = 0, locked = 0;
+        foreach (var r in allRows)
+        {
+            if (r.Kind == MainRowKind.Hidden) hidden++;
+            else if (r.Kind == MainRowKind.Protected) protectedCount++;
+            else locked++;
+        }
+        int total = hidden + protectedCount + locked;
+        if (_kindFilter == MainRowFilter.All)
+        {
+            _listSummary.Text = total == 0
+                ? "还没有受保护的项目"
+                : $"共 {total} 项 · 隐藏 {hidden} · 密码保护 {protectedCount} · 防误删锁定 {locked}";
+            return;
+        }
+        int current = _kindFilter switch
+        {
+            MainRowFilter.Hidden => hidden,
+            MainRowFilter.Protected => protectedCount,
+            _ => locked
+        };
+        _listSummary.Text = $"当前只看「{FilterName(_kindFilter)}」· {current} 项（全部 {total} 项）";
+    }
+
+    private static string FilterName(MainRowFilter filter) => filter switch
+    {
+        MainRowFilter.Hidden => "隐藏",
+        MainRowFilter.Protected => "密码保护",
+        MainRowFilter.Locked => "防误删锁定",
+        _ => "全部"
+    };
+
+    private void UpdateEmptyState(List<MainRow> allRows, int visibleCount, string search)
+    {
+        bool showEmpty = visibleCount == 0;
+        _emptyGuideShown = showEmpty;
+        _list.Visible = !showEmpty;
+        _emptyGuide.Visible = showEmpty;
+        if (!showEmpty) return;
+
+        bool searching = !string.IsNullOrWhiteSpace(search);
+        int total = allRows.Count;
+        if (searching)
+        {
+            string q = search.Trim();
+            if (q.Length > 18) q = q[..18] + "…";
+            string scope = _kindFilter == MainRowFilter.All ? "" : $"（当前只看「{FilterName(_kindFilter)}」）";
+            _emptyTitle.Text = EmptyFilteredTitle;
+            _emptyBody.Text = $"没有找到匹配「{q}」的记录{scope}。\n\n可以换个更短的关键词，或点下方按钮显示全部项目。已保存的文件不会因为搜索而消失。";
+            _emptyAddButton.Visible = false;
+            _emptyResetButton.Text = _kindFilter == MainRowFilter.All ? "清空搜索" : "清空搜索与筛选";
+            _emptyResetButton.Visible = true;
+            return;
+        }
+
+        if (total == 0)
+        {
+            _emptyTitle.Text = EmptyTitle;
+            _emptyBody.Text = EmptyBody;
+            _emptyAddButton.Visible = true;
+            _emptyResetButton.Visible = false;
+            return;
+        }
+
+        // 整体有数据、但当前筛选的保护方式还没有项目：说明这类怎么加、去哪儿操作
+        _emptyTitle.Text = _kindFilter switch
+        {
+            MainRowFilter.Hidden => "还没有隐藏到保险箱的项目",
+            MainRowFilter.Protected => "还没有设置密码保护的项目",
+            MainRowFilter.Locked => "还没有锁定防误删的项目",
+            _ => EmptyFilteredTitle
+        };
+        _emptyBody.Text = _kindFilter switch
+        {
+            MainRowFilter.Hidden =>
+                "被隐藏到保险箱的文件和文件夹会出现在这里，原位置不再保留它。\n\n" +
+                "点下方「＋ 选择文件 / 文件夹…」，选好后选「隐藏到保险箱」即可；取回时选中它点「恢复原位」。",
+            MainRowFilter.Protected =>
+                "在原地加密成 .fvlock 的文件会出现在这里：文件还在原目录，但必须输入主密码才能查看。\n\n" +
+                "点下方「＋ 选择文件 / 文件夹…」，选好后选「原地加密」即可；还原时选中它点「取消加密」。",
+            MainRowFilter.Locked =>
+                "被锁定防误删的项目会留在这里方便查看和解锁：文件仍在原处，只是不能误删或误改。\n\n" +
+                "在资源管理器里右键文件或文件夹 →「锁定防误删」，或点下方「＋ 选择文件 / 文件夹…」后选「仅锁定防误删」。",
+            _ => EmptyFilteredBody
+        };
+        _emptyAddButton.Visible = true;
+        _emptyResetButton.Text = "查看全部项目";
+        _emptyResetButton.Visible = true;
+    }
+
+    /// <summary>F05：后台读独立快照 + 同步锁台账（其它实例/资源管理器右键加锁）；只在请求仍最新时回 UI 线程应用一次。</summary>
     private async Task RefreshFromDiskAsync(bool notifyOnError)
     {
         if (_manualRefreshRunning) return;
@@ -1127,7 +1718,11 @@ internal sealed class MainForm : Form
         if (notifyOnError) _statusLabel.Text = "正在后台从磁盘刷新…";
         try
         {
-            var snapshot = await Task.Run(() => svc.ReadIndexSnapshotFromDisk());
+            var snapshot = await Task.Run(() =>
+            {
+                try { svc.RefreshLockLedger(); } catch (Exception) { }
+                return svc.ReadIndexSnapshotFromDisk();
+            });
             bool hasRk = await Task.Run(VaultService.TryGetRecoveryKeyConfigured);
             if (IsDisposed || Disposing || !ReferenceEquals(_svc, svc)) return;
             // 若等待期间用户做了本地数据变更或切换了服务，直接丢弃过期快照
@@ -1135,6 +1730,7 @@ internal sealed class MainForm : Form
             svc.ApplyIndexSnapshot(snapshot);
             _hasRecoveryKey = hasRk;
             _itemsRevision++;
+            _rowsCacheRevision = -1;
             _renderedRevision = -1;
             RefreshList(false);
             ScheduleContainerPresenceProbe();
@@ -1150,7 +1746,7 @@ internal sealed class MainForm : Form
         finally { _manualRefreshRunning = false; }
     }
 
-    /// <summary>F04：容器 File.Exists 移到后台分批探测，按 ContainerPath 缓存；搜索时直接查字典。</summary>
+    /// <summary>F04：容器 File.Exists 与锁定项目在盘状态/大小移到后台探测；搜索时只查字典。</summary>
     private void ScheduleContainerPresenceProbe()
     {
         try { _presenceCts?.Cancel(); } catch { }
@@ -1158,6 +1754,7 @@ internal sealed class MainForm : Form
         _presenceCts = new CancellationTokenSource();
         var token = _presenceCts.Token;
         var snapshot = _svc.Items.Select(i => (i.Id, i.ContainerPath)).ToList();
+        var lockSnapshot = _svc.LockedPaths.Select(e => (e.Path, e.IsDirectory)).ToList();
         int revAtStart = _itemsRevision;
 
         _ = Task.Run(() =>
@@ -1171,13 +1768,46 @@ internal sealed class MainForm : Form
                 ContainerPresenceDiskQueriesForTest++;
                 results.Add(new KeyValuePair<string, bool>(path, exists));
             }
+
+            var lockResults = new List<(string Path, LockPresence Presence, long Size)>(lockSnapshot.Count);
+            foreach (var (path, isDir) in lockSnapshot)
+            {
+                if (token.IsCancellationRequested) return;
+                bool exists = false;
+                long size = 0;
+                try
+                {
+                    if (isDir)
+                    {
+                        exists = Directory.Exists(path);
+                    }
+                    else if (File.Exists(path))
+                    {
+                        exists = true;
+                        try { size = new FileInfo(path).Length; } catch (Exception) { size = 0; }
+                    }
+                }
+                catch (Exception) { exists = false; }
+
+                LockPresence presence;
+                if (exists) presence = LockPresence.Present;
+                else
+                {
+                    bool offline;
+                    try { offline = VaultService.IsLockTargetOffline(path); } catch (Exception) { offline = false; }
+                    presence = offline ? LockPresence.Offline : LockPresence.Missing;
+                }
+                lockResults.Add((path, presence, size));
+            }
+
             if (token.IsCancellationRequested || IsDisposed || Disposing) return;
             try
             {
                 if (IsHandleCreated) BeginInvoke(new Action(() =>
                 {
                     if (IsDisposed || token.IsCancellationRequested) return;
-                    // 若路径列表在探测期间变了，仅更新仍然匹配的 ContainerPath
+
+                    // 若路径列表在探测期间变了，仅更新仍然匹配的项目
                     var stillCurrent = new HashSet<string>(_svc.Items.Select(i => i.ContainerPath), StringComparer.OrdinalIgnoreCase);
                     bool changed = false;
                     foreach (var kv in results)
@@ -1189,7 +1819,32 @@ internal sealed class MainForm : Form
                             changed = true;
                         }
                     }
-                    if (changed) { _presenceRevision++; RefreshList(false); }
+
+                    bool lockMetaChanged = false;
+                    var currentLocks = new HashSet<string>(_svc.LockedPaths.Select(e => e.Path), StringComparer.OrdinalIgnoreCase);
+                    foreach (var (path, presence, size) in lockResults)
+                    {
+                        if (!currentLocks.Contains(path)) continue;
+                        if (!_lockedPresence.TryGetValue(path, out LockPresence oldPresence) || oldPresence != presence)
+                        {
+                            _lockedPresence[path] = presence;
+                            lockMetaChanged = true;
+                        }
+                        if (!_lockedSizes.TryGetValue(path, out long oldSize) || oldSize != size)
+                        {
+                            _lockedSizes[path] = size;
+                            lockMetaChanged = true;
+                        }
+                    }
+
+                    if (lockMetaChanged)
+                    {
+                        _rowsCacheRevision = -1;
+                        _itemsRevision++;
+                        _renderedRevision = -1;
+                    }
+                    if (changed) _presenceRevision++;
+                    if (changed || lockMetaChanged) RefreshList(false);
                 }));
             }
             catch (Exception) { }
@@ -1218,26 +1873,88 @@ internal sealed class MainForm : Form
         if (_list.VirtualMode)
         {
             _list.VirtualListSize = 0;
-            _virtualItems = new List<VaultItem>();
+            _virtualItems = new List<MainRow>();
             _virtualRowCache = Array.Empty<ListViewItem?>();
         }
         else _list.Items.Clear();
         _renderedRevision = -1;
     }
 
-    private ListViewItem BuildRow(VaultItem it)
+    private static string KeyOf(ListViewItem row) => row.Tag switch
     {
-        string type = it.IsDirectory ? "文件夹" : "文件";
-        if (it.Protected) type += " · 密码";
-        bool? present = _containerPresence.TryGetValue(it.ContainerPath, out bool p) ? p : null;
-        string origText = present == false ? it.OriginalPath + "   [容器缺失]" : it.OriginalPath;
-        var row = new ListViewItem(new[] { it.Name, type, it.IsDirectory ? FormatSize(it.Size) + "*" : FormatSize(it.Size), origText,
-            it.HiddenAt.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), it.Note })
+        VaultItem it => "v:" + it.Id,
+        LockEntry le => "l:" + le.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToLowerInvariant(),
+        _ => ""
+    };
+
+    private static string? NullIfEmpty(string value) => string.IsNullOrEmpty(value) ? null : value;
+
+    private UiRowItem BuildRow(MainRow row)
+    {
+        string status = row.StatusLabel;
+        string location;
+        string tip;
+        Color? locationFore = null;
+        UiRowGlyph glyph;
+        Color glyphTone, glyphSoft, badgeBack, badgeFore, badgeBorder;
+
+        if (row.Item is { } it)
         {
-            Tag = it, ToolTipText = it.OriginalPath
+            bool? present = _containerPresence.TryGetValue(it.ContainerPath, out bool p) ? p : null;
+            location = present == false ? it.OriginalPath + "   [容器缺失]" : it.OriginalPath;
+            if (present == false) locationFore = Theme.RowMissing;
+            tip = it.Protected
+                ? it.OriginalPath + "\n密码保护文件：" + it.ContainerPath + "\n右键可打开、在资源管理器中显示或取消加密。"
+                : it.OriginalPath + "\n已隐藏到保险箱；右键可打开、恢复原位或彻底删除。";
+            (glyph, glyphTone, glyphSoft) = row.Kind == MainRowKind.Protected
+                ? (UiRowGlyph.Key, Theme.ProtectedTone, Theme.ProtectedSoft)
+                : (UiRowGlyph.Vault, Theme.HiddenTone, Theme.HiddenSoft);
+            (badgeBack, badgeFore, badgeBorder) = row.Kind == MainRowKind.Protected
+                ? (Theme.ProtectedSoft, Theme.ProtectedTone, Theme.ProtectedBorder)
+                : (Theme.HiddenSoft, Theme.HiddenTone, Theme.HiddenBorder);
+        }
+        else
+        {
+            var entry = row.Lock!;
+            LockPresence presence = _lockedPresence.TryGetValue(entry.Path, out LockPresence pr) ? pr : LockPresence.Present;
+            location = entry.Path;
+            if (presence == LockPresence.Offline) location += "   [磁盘暂不可用]";
+            else if (presence == LockPresence.Missing) location += "   [已不存在]";
+            if (presence != LockPresence.Present) locationFore = Theme.RowMissing;
+            tip = entry.Path +
+                  "\n防误删锁定（未加密，文件仍在原处）。\n右键可打开、在资源管理器中显示或解除锁定；也可转为隐藏 / 原地加密。";
+            (glyph, glyphTone, glyphSoft) = (UiRowGlyph.Shield, Theme.LockedTone, Theme.LockedSoft);
+            (badgeBack, badgeFore, badgeBorder) = (Theme.LockedSoft, Theme.LockedTone, Theme.LockedBorder);
+        }
+
+        string sizeText = row.Kind == MainRowKind.Locked
+            ? (row.IsDirectory || row.Size <= 0 ? "—" : FormatSize(row.Size))
+            : row.IsDirectory ? FormatSize(row.Size) + "*" : FormatSize(row.Size);
+        string[] cells =
+        {
+            row.Name,
+            status,
+            row.TypeLabel,
+            sizeText,
+            location,
+            row.Time == default ? "—" : row.Time.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture),
+            row.Note
         };
-        if (present == false) row.ForeColor = Theme.RowMissing;
-        return row;
+
+        var item = new UiRowItem(cells)
+        {
+            Tag = row.Item != null ? (object)row.Item : row.Lock!,
+            ToolTipText = tip,
+            Glyph = glyph,
+            GlyphTone = glyphTone,
+            GlyphSoft = glyphSoft,
+            BadgeText = status,
+            BadgeBack = badgeBack,
+            BadgeFore = badgeFore,
+            BadgeBorder = badgeBorder
+        };
+        if (locationFore.HasValue) item.SubItems[4].ForeColor = locationFore.Value;
+        return item;
     }
 
     private void OnRetrieveVirtualItem(object? sender, RetrieveVirtualItemEventArgs e)
@@ -1252,21 +1969,66 @@ internal sealed class MainForm : Form
         e.Item = row;
     }
 
-    /// <summary>状态栏显示多选数量（单选或未选时不占地方）。</summary>
+    /// <summary>状态栏显示多选数量（单选或未选时不占地方），并同步工具栏按钮的可用状态与文案。</summary>
     private void UpdateSelectionStatus()
     {
         int count = GetSelectedRows().Count;
         _selLabel.Text = count > 1 ? $"已选 {count} 项" : "";
         _selLabel.Visible = count > 1;
+        UpdateActionState();
     }
 
-    private VaultItem? Selected()
+    /// <summary>选中项决定工具栏：隐藏→恢复原位、密码→取消加密、锁定→解除防误删锁定、混合→解除所选保护。</summary>
+    private void UpdateActionState()
+    {
+        var rows = SelectedRows();
+        int n = rows.Count;
+        int vault = rows.Count(r => r.Item != null);
+        int locked = rows.Count(r => r.Lock != null);
+
+        _openButton.Enabled = n == 1;
+        _releaseButton.Enabled = n > 0;
+        if (n == 0)
+        {
+            _releaseButton.Text = "解除保护";
+        }
+        else if (locked == n)
+        {
+            _releaseButton.Text = "解除防误删锁定";
+        }
+        else if (vault == n)
+        {
+            if (rows.All(r => r.Kind == MainRowKind.Hidden)) _releaseButton.Text = "恢复原位";
+            else if (rows.All(r => r.Kind == MainRowKind.Protected)) _releaseButton.Text = "取消加密";
+            else _releaseButton.Text = "恢复 / 取消加密";
+        }
+        else
+        {
+            _releaseButton.Text = "解除所选保护…";
+        }
+
+        _deleteButton.Enabled = vault > 0;
+        _purgeButton.Visible = n == 1 && rows[0].Item is { } one &&
+                               _containerPresence.TryGetValue(one.ContainerPath, out bool present) && !present;
+    }
+
+    private MainRow? SelectedRow()
     {
         var rows = GetSelectedRows();
-        return rows.Count == 0 ? null : rows[0].Tag as VaultItem;
+        return rows.Count == 0 ? null : MainRow.FromTag(rows[0].Tag);
     }
 
-    /// <summary>Q-07：当前选中的全部条目（按列表顺序）。</summary>
+    private VaultItem? Selected() => SelectedRow()?.Item;
+
+    /// <summary>当前选中的全部统一行（含隐藏 / 密码保护 / 防误删锁定），按列表顺序。</summary>
+    private List<MainRow> SelectedRows() =>
+        GetSelectedRows()
+            .Select(i => MainRow.FromTag(i.Tag))
+            .Where(r => r != null)
+            .Select(r => r!)
+            .ToList();
+
+    /// <summary>Q-07：当前选中的保险箱条目（按列表顺序，忽略防误删锁定行）。</summary>
     private List<VaultItem> SelectedItems() =>
         GetSelectedRows()
             .Select(i => i.Tag as VaultItem)
@@ -1293,10 +2055,161 @@ internal sealed class MainForm : Form
         else if (e.KeyCode == Keys.F5) { _ = RefreshFromDiskAsync(true); e.Handled = true; }
     }
 
+    /// <summary>右键点在未选中行上时先只选中它；点在空白处清空选择，再弹出对应菜单（和资源管理器一致）。</summary>
+    private void OnListMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Right) return;
+        ListViewHitTestInfo hit;
+        try { hit = _list.HitTest(e.Location); } catch (Exception) { return; }
+        if (hit.Item == null)
+        {
+            ClearListSelection();
+            return;
+        }
+        if (!hit.Item.Selected) SelectSingleRow(hit.Item);
+    }
+
+    private void ClearListSelection()
+    {
+        if (_list.VirtualMode)
+        {
+            var indices = new List<int>();
+            foreach (int idx in _list.SelectedIndices) indices.Add(idx);
+            foreach (int idx in indices)
+                if (idx >= 0 && idx < _list.VirtualListSize) _list.Items[idx].Selected = false;
+        }
+        else
+        {
+            _list.SelectedItems.Clear();
+        }
+    }
+
+    private void SelectSingleRow(ListViewItem item)
+    {
+        ClearListSelection();
+        item.Selected = true;
+        item.Focused = true;
+        _list.Focus();
+    }
+
+    /// <summary>右键菜单：按选中行的保护方式动态生成，动作与工具栏、资源管理器右键菜单保持同一套语义。</summary>
+    private void PopulateRowMenu()
+    {
+        _rowMenu.Items.Clear();
+        var rows = SelectedRows();
+
+        if (rows.Count == 0)
+        {
+            AddRowMenu("添加文件 / 文件夹…", () => ShowAddDialog());
+            AddRowMenu("刷新", () => _ = RefreshFromDiskAsync(true));
+            AddRowMenu("显示全部项目", ResetEmptyFilter);
+            return;
+        }
+
+        if (rows.Count == 1)
+        {
+            var row = rows[0];
+            if (row.Item is { } item)
+            {
+                if (item.Protected)
+                {
+                    AddRowMenu("打开 / 查看", OpenSelected, "Enter", bold: true);
+                    AddRowMenu("在资源管理器中显示 .fvlock", RevealSelectedInExplorer);
+                    AddRowMenu("取消加密（恢复原文件）", () => ReleaseSelectedAsync());
+                    _rowMenu.Items.Add(new ToolStripSeparator());
+                    AddRowMenu("编辑备注…", () => EditNote());
+                    AddRowMenu("复制原路径", CopyPath);
+                    _rowMenu.Items.Add(new ToolStripSeparator());
+                    AddRowMenu("彻底删除…", () => DeleteSelected(), "Del", danger: true);
+                }
+                else
+                {
+                    AddRowMenu("打开", OpenSelected, "Enter", bold: true);
+                    AddRowMenu("恢复原位（取消隐藏）", () => ReleaseSelectedAsync());
+                    _rowMenu.Items.Add(new ToolStripSeparator());
+                    AddRowMenu("编辑备注…", () => EditNote());
+                    AddRowMenu("复制原路径", CopyPath);
+                    _rowMenu.Items.Add(new ToolStripSeparator());
+                    AddRowMenu("彻底删除…", () => DeleteSelected(), "Del", danger: true);
+                }
+                return;
+            }
+
+            // 防误删锁定：未加密，文件仍在原处
+            AddRowMenu("打开", OpenSelected, "Enter", bold: true);
+            AddRowMenu("在资源管理器中显示", RevealSelectedInExplorer);
+            AddRowMenu("解除防误删锁定", () => ReleaseSelectedAsync());
+            _rowMenu.Items.Add(new ToolStripSeparator());
+            AddRowMenu("转为隐藏到保险箱…（先解除锁定）", () => _ = ConvertSelectedLockedTo(AddMode.Hide));
+            AddRowMenu("转为原地加密…（先解除锁定，需要主密码）", () => _ = ConvertSelectedLockedTo(AddMode.ProtectInPlace));
+            _rowMenu.Items.Add(new ToolStripSeparator());
+            AddRowMenu("复制路径", CopyPath);
+            return;
+        }
+
+        // 多选：按选中内容组合出可用动作，不同保护方式分别处理、在一张确认里说清楚
+        int vaultCount = rows.Count(r => r.Item != null);
+        int lockedCount = rows.Count(r => r.Lock != null);
+        if (vaultCount > 0)
+        {
+            AddRowMenu(lockedCount > 0
+                    ? $"解除所选保护（保险箱 {vaultCount} 项 + 锁定 {lockedCount} 项）…"
+                    : "恢复原位 / 取消所选加密…",
+                () => ReleaseSelectedAsync());
+        }
+        if (lockedCount > 0)
+        {
+            var entries = rows.Where(r => r.Lock != null).Select(r => r.Lock!).ToList();
+            AddRowMenu($"解除所选防误删锁定（{lockedCount} 项）", () => UnlockEntries(entries, askConfirm: true));
+        }
+        AddRowMenu($"复制所选路径（{rows.Count} 项）", CopyPath);
+        if (vaultCount > 0)
+        {
+            _rowMenu.Items.Add(new ToolStripSeparator());
+            AddRowMenu(vaultCount == rows.Count
+                    ? $"彻底删除所选（{vaultCount} 项）…"
+                    : $"彻底删除所选保险箱项目（{vaultCount} 项）…",
+                () => DeleteSelected(), "Del", danger: true);
+        }
+    }
+
+    private void AddRowMenu(string text, Action handler, string? shortcut = null, bool danger = false, bool bold = false)
+    {
+        var mi = new ToolStripMenuItem(text)
+        {
+            Padding = new Padding(UiScale.Px(6), UiScale.Px(5), UiScale.Px(6), UiScale.Px(5)),
+            ForeColor = danger ? Theme.Danger : Theme.Text
+        };
+        if (bold) mi.Font = Theme.Ui(9.5F, FontStyle.Bold);
+        if (shortcut != null) mi.ShortcutKeyDisplayString = shortcut;
+        mi.Click += (_, _) => handler();
+        _rowMenu.Items.Add(mi);
+    }
+
+    private static string LeafNameOf(string path)
+    {
+        string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string leaf = Path.GetFileName(trimmed);
+        return string.IsNullOrEmpty(leaf) ? path : leaf;
+    }
+
+    private static bool SamePath(string a, string b) =>
+        string.Equals(a.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            b.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            StringComparison.OrdinalIgnoreCase);
+
     private async void OpenSelected()
     {
-        var item = Selected();
-        if (item == null) { Info("请先选中一项。"); return; }
+        var row = SelectedRow();
+        if (row == null) { Info("请先选中一项。"); return; }
+
+        if (row.Lock is { } entry)
+        {
+            OpenLockedEntry(entry);
+            return;
+        }
+
+        var item = row.Item!;
         if (!await EnsureContainerPresent(item, "打开")) return;
 
         string path = "";
@@ -1322,17 +2235,66 @@ internal sealed class MainForm : Form
         }
     }
 
-    private async void RestoreSelected()
+    /// <summary>防误删锁定项目未加密：直接交给系统默认程序打开，文件夹则在资源管理器中打开。</summary>
+    private void OpenLockedEntry(LockEntry entry)
     {
-        var picked = SelectedItems();
-        if (picked.Count == 0) { Info("请先选中一项。"); return; }
-        if (picked.Count > 1) { await BatchRestore(picked); return; }
+        LockPresence presence = _lockedPresence.TryGetValue(entry.Path, out LockPresence p) ? p : LockPresence.Present;
+        bool exists = false;
+        try { exists = entry.IsDirectory ? Directory.Exists(entry.Path) : File.Exists(entry.Path); } catch (Exception) { }
+        if (!exists)
+        {
+            Info((presence == LockPresence.Offline ? "所在磁盘当前不可用，暂时无法打开：" : "原位置找不到这个项目（可能已被移动或删除）：") +
+                 "\n\n" + entry.Path +
+                 "\n\n如果文件确实已不在，可以选中它后点「解除防误删锁定」移除这条记录。");
+            return;
+        }
+
+        try
+        {
+            VaultService.Launch(entry.Path, entry.IsDirectory);
+            _statusLabel.Text = "已打开：" + LeafNameOf(entry.Path) + "（防误删锁定项目，未加密）";
+        }
+        catch (Exception ex)
+        {
+            Error(ex, "打开");
+        }
+    }
+
+    /// <summary>工具栏「解除保护」按钮 / 操作菜单 / 右键菜单共用：按选中项的保护方式分派。</summary>
+    private async void ReleaseSelectedAsync()
+    {
+        var rows = SelectedRows();
+        if (rows.Count == 0) { Info("请先选中一项。"); return; }
+
+        var vault = rows.Where(r => r.Item != null).Select(r => r.Item!).ToList();
+        var locks = rows.Where(r => r.Lock != null).Select(r => r.Lock!).ToList();
+
+        if (vault.Count == 0) { UnlockEntries(locks, askConfirm: true); return; }
+        if (locks.Count == 0) { await RestoreItems(vault, askConfirm: true); return; }
+
+        if (MessageBox.Show(
+                $"将解除选中的 {rows.Count} 项保护：\n\n" +
+                $"· {vault.Count} 项保险箱项目：恢复原位 / 取消加密\n" +
+                $"· {locks.Count} 项防误删锁定：解除只读锁（文件留在原处）\n\n" +
+                "逐项处理，已完成的不会回滚。继续吗？",
+                "解除所选保护", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+            return;
+
+        await RestoreItems(vault, askConfirm: false);
+        UnlockEntries(locks, askConfirm: false);
+    }
+
+    /// <summary>恢复 / 取消加密统一入口：单项走进度框，多选走批量结果页。</summary>
+    private async Task RestoreItems(List<VaultItem> picked, bool askConfirm)
+    {
+        if (picked.Count == 0) return;
+        if (picked.Count > 1) { await BatchRestore(picked, askConfirm); return; }
 
         var item = picked[0];
         if (!await EnsureIndexReady()) return;
         if (!await EnsureContainerPresent(item, "恢复")) return;
 
-        if (MessageBox.Show(item.Protected
+        if (askConfirm && MessageBox.Show(item.Protected
                     ? $"取消加密「{item.Name}」？\n\n会还原为原文件，并删除 .fvlock：\n{item.OriginalPath}"
                     : $"把「{item.Name}」放回原位？\n\n{item.OriginalPath}",
                 item.Protected ? "取消加密" : "恢复原位",
@@ -1368,19 +2330,109 @@ internal sealed class MainForm : Form
         }
     }
 
+    /// <summary>解除一项或多项防误删锁定；与「防误删锁管理」对话框、资源管理器右键「解除防误删锁定」共用同一服务逻辑。</summary>
+    private void UnlockEntries(List<LockEntry> entries, bool askConfirm)
+    {
+        entries = entries.Where(e => e != null).Distinct().ToList();
+        if (entries.Count == 0) return;
+
+        if (askConfirm)
+        {
+            string text = entries.Count == 1
+                ? $"解除「{LeafNameOf(entries[0].Path)}」的防误删锁定？\n\n解除后这个项目可以正常修改、重命名或删除；文件仍留在原位置。\n\n{entries[0].Path}"
+                : $"解除选中的 {entries.Count} 个防误删锁？\n\n解除后这些项目可以正常修改或删除；文件仍留在原位置。";
+            if (MessageBox.Show(text, "解除防误删锁定", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+                return;
+        }
+
+        int ok = 0;
+        var problems = new List<string>();
+        foreach (var entry in entries)
+        {
+            string label = LeafNameOf(entry.Path);
+            try
+            {
+                if (_svc.UnlockEntry(entry))
+                {
+                    ok++;
+                }
+                else
+                {
+                    string msg = (_svc as VaultService)?.LastLockOperationMessage ?? "";
+                    problems.Add(label + " —— " + (msg.Length > 0 ? msg : "解除未完成"));
+                }
+            }
+            catch (Exception ex)
+            {
+                problems.Add(label + " —— " + ex.Message);
+            }
+        }
+
+        RefreshAfterDataChange();
+        _statusLabel.Text = problems.Count == 0
+            ? $"防误删锁定：已解除 {ok} 项"
+            : $"防误删锁定：已解除 {ok} 项，未完成 {problems.Count} 项";
+
+        var lines = new List<string>();
+        if (ok > 0) lines.Add($"已解除 {ok} 项防误删锁定，文件仍在原位置，现在可以正常修改或删除。");
+        if (problems.Count > 0)
+        {
+            lines.Add($"有 {problems.Count} 项未能解除：\n" + string.Join("\n", problems.Distinct().Take(6)));
+            lines.Add("未完成的项目仍保留在列表里；磁盘接回或权限问题解决后可以再试一次。");
+        }
+        if (lines.Count > 0)
+            MessageBox.Show(string.Join("\n\n", lines), "解除防误删锁定", MessageBoxButtons.OK,
+                problems.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+    }
+
+    /// <summary>把防误删锁定项目转为隐藏 / 原地加密：先解除锁定，失败时自动恢复原来的锁定。</summary>
+    private async Task ConvertSelectedLockedTo(AddMode mode)
+    {
+        var rows = SelectedRows();
+        if (rows.Count != 1 || rows[0].Lock is not { } entry)
+        {
+            Info("请先选中一个防误删锁定项目。");
+            return;
+        }
+
+        string name = LeafNameOf(entry.Path);
+        string verb = mode == AddMode.Hide ? "隐藏到保险箱" : "原地加密";
+        if (MessageBox.Show(
+                $"把「{name}」转为{verb}？\n\n{ModeExplain(mode)}\n\n" +
+                "需要先解除防误删锁定再继续；如果没能完成，会自动恢复原来的防误删锁定。\n\n继续吗？",
+                "转为" + verb, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+            return;
+
+        if (mode != AddMode.LockOnly && !await EnsureIndexReady()) return;
+        await RunAddFlow(mode, new List<string> { entry.Path }, askConfirm: false,
+            relockOnFailure: entry.Path, unlockLockedWithoutPrompt: true);
+    }
+
     private async void DeleteSelected()
     {
-        var picked = SelectedItems();
-        if (picked.Count == 0) { Info("请先选中一项。"); return; }
-        if (picked.Count > 1) { await BatchDelete(picked); return; }
+        var rows = SelectedRows();
+        if (rows.Count == 0) { Info("请先选中一项。"); return; }
+
+        var picked = rows.Where(r => r.Item != null).Select(r => r.Item!).ToList();
+        int lockedSkipped = rows.Count - picked.Count;
+        if (picked.Count == 0)
+        {
+            Info("选中的是防误删锁定项目：文件还在原位置，没有加密或隐藏，不能在保险箱里彻底删除。\n\n" +
+                 "如需删除文件本身，请在资源管理器中操作；或先「解除防误删锁定」，再选择删除。");
+            return;
+        }
+        if (picked.Count > 1) { await BatchDelete(picked, lockedSkipped); return; }
 
         var item = picked[0];
         if (!await EnsureIndexReady()) return;
         if (!await EnsureContainerPresent(item, "删除")) return;
 
+        string extra = lockedSkipped > 0
+            ? $"\n\n（另有 {lockedSkipped} 项防误删锁定不在保险箱里，不会被删除，仍留在原位置。）"
+            : "";
         if (MessageBox.Show(item.Protected
-                    ? $"确定彻底删除「{item.Name}」的密码保护文件？\n\n.fvlock 将进入回收站，数据不会恢复到原位置。\n\n{RecycleBinRecoveryGuidance(true)}"
-                    : $"确定彻底删除「{item.Name}」？\n\n它将进入回收站，不会回到原位置。\n\n{RecycleBinRecoveryGuidance(false)}",
+                    ? $"确定彻底删除「{item.Name}」的密码保护文件？\n\n.fvlock 将进入回收站，数据不会恢复到原位置。{extra}\n\n{RecycleBinRecoveryGuidance(true)}"
+                    : $"确定彻底删除「{item.Name}」？\n\n它将进入回收站，不会回到原位置。{extra}\n\n{RecycleBinRecoveryGuidance(false)}",
                 "彻底删除", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
             return;
 
@@ -1398,11 +2450,11 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>Q-07：批量恢复（串行执行、共享取消按钮、结果页收尾）。</summary>
-    private async Task BatchRestore(List<VaultItem> targets)
+    private async Task BatchRestore(List<VaultItem> targets, bool askConfirm)
     {
         if (!await EnsureIndexReady()) return;
         int protectedCount = targets.Count(i => i.Protected);
-        if (MessageBox.Show(
+        if (askConfirm && MessageBox.Show(
                 $"把选中的 {targets.Count} 项放回原位？\n" +
                 (protectedCount > 0 ? $"其中 {protectedCount} 项是密码保护文件，会取消加密并还原为原文件。\n" : "") +
                 "\n每项会依次处理；点「取消」只停下尚未开始的项目，已完成的不会回滚。",
@@ -1428,12 +2480,15 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>Q-07：批量彻底删除（进回收站），结果页列出每一项的去向。</summary>
-    private async Task BatchDelete(List<VaultItem> targets)
+    private async Task BatchDelete(List<VaultItem> targets, int lockedSkipped)
     {
         if (!await EnsureIndexReady()) return;
+        string skippedNote = lockedSkipped > 0
+            ? $"\n另有 {lockedSkipped} 项防误删锁定不在保险箱里，不会被删除，仍留在原位置。\n"
+            : "";
         if (MessageBox.Show(
                 $"确定彻底删除选中的 {targets.Count} 项？\n\n" +
-                "容器（.fv / .fvlock）会进入回收站，数据不会回到原位置。\n\n" +
+                "容器（.fv / .fvlock）会进入回收站，数据不会回到原位置。" + skippedNote + "\n" +
                 RecycleBinRecoveryGuidance(targets.Any(t => t.Protected)),
                 "批量删除", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
             return;
@@ -1467,6 +2522,7 @@ internal sealed class MainForm : Form
             },
             Detail = r.Detail
         }).ToList();
+
     /// <summary>
     /// 索引不可用时，恢复/删除/改密一定会失败。先讲清原因并给出重建入口，
     /// 而不是让用户反复点、反复吃同一个错误。
@@ -1526,8 +2582,13 @@ internal sealed class MainForm : Form
     /// <summary>容器确认丢失时清除索引孤儿记录；不删除任何现有文件。</summary>
     private async void PurgeMissingRecord()
     {
-        var item = Selected();
-        if (item == null) { Info("请先选中一项。"); return; }
+        var row = SelectedRow();
+        if (row == null) { Info("请先选中一项。"); return; }
+        if (row.Item is not { } item)
+        {
+            Info("防误删锁定项目没有「失效记录」：如要清理，请选中它后点「解除防误删锁定」。");
+            return;
+        }
         if (!await EnsureIndexReady()) return;
 
         if (File.Exists(item.ContainerPath))
@@ -1559,13 +2620,60 @@ internal sealed class MainForm : Form
 
     private void CopyPath()
     {
-        var item = Selected();
-        if (item == null) { Info("请先选中一项。"); return; }
-        try { Clipboard.SetText(item.OriginalPath); _statusLabel.Text = "已复制原路径。"; }
+        var rows = SelectedRows();
+        if (rows.Count == 0) { Info("请先选中一项。"); return; }
+        var paths = rows
+            .Select(r => r.Item?.OriginalPath ?? r.Lock?.Path ?? "")
+            .Where(p => p.Length > 0)
+            .ToList();
+        if (paths.Count == 0) return;
+        try
+        {
+            Clipboard.SetText(string.Join(Environment.NewLine, paths));
+            _statusLabel.Text = paths.Count == 1
+                ? (rows[0].Lock != null ? "已复制路径。" : "已复制原路径。")
+                : $"已复制 {paths.Count} 个路径。";
+        }
         catch (Exception) { }
     }
 
-    private void ConfigureSecurityQuestions()
+    /// <summary>在资源管理器中定位：密码保护定位 .fvlock，防误删锁定定位原文件；隐藏项目由保险箱托管、不定位容器。</summary>
+    private void RevealSelectedInExplorer()
+    {
+        var row = SelectedRow();
+        if (row == null) { Info("请先选中一项。"); return; }
+
+        string? path = row.Lock?.Path ?? (row.Item is { Protected: true } p ? p.ContainerPath : null);
+        if (path == null)
+        {
+            Info("隐藏到保险箱的文件已经离开原位置，容器由程序托管。\n\n要看内容请点「打开」；要取回请点「恢复原位」。");
+            return;
+        }
+
+        bool exists;
+        try { exists = File.Exists(path) || Directory.Exists(path); } catch (Exception) { exists = false; }
+        if (!exists)
+        {
+            Info("找不到这个项目（可能已被移动、删除，或所在磁盘暂不可用）：\n\n" + path);
+            return;
+        }
+
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = "/select,\"" + path + "\"",
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            Error(ex, "在资源管理器中显示");
+        }
+    }
+
+        private void ConfigureSecurityQuestions()
     {
         if (_svc.SecurityQuestionsConfigured &&
             MessageBox.Show("密保问题已设置。重新设置会让旧答案立即失效，但不会影响保险箱数据。\n\n继续？",
@@ -2070,8 +3178,13 @@ internal sealed class MainForm : Form
     private async void EditNote()
     {
         if (_noteSaving) { _statusLabel.Text = "上一条备注仍在保存，请稍候…"; return; }
-        var item = Selected();
-        if (item == null) { Info("请先选中一项。"); return; }
+        var row = SelectedRow();
+        if (row == null) { Info("请先选中一项。"); return; }
+        if (row.Item is not { } item)
+        {
+            Info("防误删锁定项目没有备注：备注只用于保险箱里的隐藏 / 密码保护项目。");
+            return;
+        }
 
         string? note = PromptForm.Show(this, "编辑备注",
             "给「" + item.Name + "」写个备注，方便以后认出来。备注只存在本机索引里，不要写密码或敏感内容。",

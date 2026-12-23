@@ -33,6 +33,10 @@ internal static class Theme
     public static readonly Color Surface = Color.FromArgb(255, 255, 255);
     /// <summary>次级区域（工具栏、状态栏、只读文本框、摘要栏）。</summary>
     public static readonly Color SurfaceAlt = Color.FromArgb(247, 248, 250);
+    /// <summary>主窗口内容画布（卡片浮在浅灰蓝底上，和纯白对话框区分开）。</summary>
+    public static readonly Color Canvas = Color.FromArgb(243, 246, 250);
+    /// <summary>卡片默认描边（比普通分隔线略深一点，浅底上更立体）。</summary>
+    public static readonly Color CardBorder = Color.FromArgb(226, 231, 239);
     /// <summary>悬停底。</summary>
     public static readonly Color SurfaceHover = Color.FromArgb(240, 242, 246);
     /// <summary>按下底。</summary>
@@ -74,6 +78,24 @@ internal static class Theme
     public static readonly Color RowAlt = Color.FromArgb(250, 251, 252);
     /// <summary>列表行之间的细分隔线。</summary>
     public static readonly Color RowLine = Color.FromArgb(241, 243, 246);
+
+    // ---------- 保护方式语义色（主界面徽标 / 总览卡片 / 行图标共用） ----------
+    /// <summary>隐藏到保险箱：蓝。</summary>
+    public static readonly Color HiddenTone = Color.FromArgb(29, 78, 216);
+    public static readonly Color HiddenSoft = Color.FromArgb(234, 242, 255);
+    public static readonly Color HiddenBorder = Color.FromArgb(198, 218, 255);
+    /// <summary>原地密码保护（.fvlock）：紫。</summary>
+    public static readonly Color ProtectedTone = Color.FromArgb(109, 40, 217);
+    public static readonly Color ProtectedSoft = Color.FromArgb(243, 237, 255);
+    public static readonly Color ProtectedBorder = Color.FromArgb(220, 204, 255);
+    /// <summary>防误删锁定：青绿。</summary>
+    public static readonly Color LockedTone = Color.FromArgb(15, 118, 110);
+    public static readonly Color LockedSoft = Color.FromArgb(228, 246, 242);
+    public static readonly Color LockedBorder = Color.FromArgb(181, 228, 216);
+    /// <summary>「全部」总览卡片：中性石青。</summary>
+    public static readonly Color NeutralTone = Color.FromArgb(71, 85, 105);
+    public static readonly Color NeutralSoft = Color.FromArgb(238, 242, 247);
+    public static readonly Color NeutralBorder = Color.FromArgb(203, 213, 225);
 
     // ---------- 字体 ----------
     private static readonly Dictionary<(string Family, float Size, FontStyle Style), Font> FontPool = new();
@@ -222,6 +244,37 @@ internal static class Theme
     }
 
     // ---------- ToolStrip 渲染器 ----------
+    /// <summary>新建统一样式的右键菜单：无左侧图标灰条、圆角悬停、紧凑留白。</summary>
+    public static ContextMenuStrip NewContextMenu() => new()
+    {
+        Renderer = new ThemeRenderer(),
+        BackColor = Surface,
+        ForeColor = Text,
+        Font = Ui(9.5F),
+        ShowImageMargin = false,
+        ShowCheckMargin = false,
+        Padding = new Padding(4),
+        DropShadowEnabled = true
+    };
+
+    /// <summary>把下拉菜单里的「图标栏 / 勾选栏」灰条关掉，并套用统一圆角与字号。</summary>
+    public static void StyleDropDowns(MenuStrip menu)
+    {
+        foreach (ToolStripItem item in menu.Items)
+        {
+            if (item is not ToolStripDropDownItem { HasDropDownItems: true } ddi) continue;
+            ddi.DropDown.Font = Ui(9.5F);
+            ddi.DropDown.BackColor = Surface;
+            ddi.DropDown.Renderer = new ThemeRenderer();
+            if (ddi.DropDown is ToolStripDropDownMenu dm)
+            {
+                dm.ShowImageMargin = false;
+                dm.ShowCheckMargin = false;
+                dm.Padding = new Padding(4);
+            }
+        }
+    }
+
     private sealed class ThemeRenderer : ToolStripProfessionalRenderer
     {
         public ThemeRenderer() : base(new ThemeColorTable())
@@ -229,11 +282,28 @@ internal static class Theme
             RoundedEdges = false;
         }
 
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            // 顶栏菜单项画成圆角浅底，下拉项沿用整行高亮
+            if (e.Item is ToolStripMenuItem { IsOnDropDown: false } && e.Item.Selected && e.Item.Enabled)
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                var bounds = new Rectangle(1, 2, Math.Max(1, e.Item.Width - 2), Math.Max(1, e.Item.Height - 4));
+                using var path = RoundRect(bounds, 6f);
+                using var brush = new SolidBrush(SurfaceHover);
+                g.FillPath(brush, path);
+                return;
+            }
+            base.OnRenderMenuItemBackground(e);
+        }
+
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
             e.TextColor = !e.Item.Enabled ? TextDisabled
-                : e.Item.Selected ? Text
-                : TextSecondary;
+                : e.Item.IsOnDropDown
+                    ? (e.Item.Selected ? Text : TextSecondary)
+                    : Text;
             base.OnRenderItemText(e);
         }
 
@@ -247,7 +317,7 @@ internal static class Theme
     private sealed class ThemeColorTable : ProfessionalColorTable
     {
         public override Color MenuBorder => Border;
-        public override Color MenuItemBorder => Border;
+        public override Color MenuItemBorder => SurfaceHover;
         public override Color MenuItemSelected => SurfaceHover;
         public override Color MenuItemSelectedGradientBegin => SurfaceHover;
         public override Color MenuItemSelectedGradientEnd => SurfaceHover;

@@ -77,6 +77,33 @@ internal static class FileLock
         }
     }
 
+    /// <summary>
+    /// 只读检测：该项目当前是否处于本程序添加的防误删锁定（含上级文件夹继承的锁定）。
+    /// 不修改属性、不写台账，供主界面/添加流程做前置判断，避免用户选了已锁定项目后到一半才失败。
+    /// </summary>
+    public static bool IsLocked(string path)
+    {
+        try
+        {
+            string full = Normalize(path);
+            if (Directory.Exists(full))
+            {
+                var sec = new DirectorySecurity(full, AccessControlSections.Access);
+                return FindOurRule(sec, true) != null || HasInheritedDeny(sec, true);
+            }
+            if (File.Exists(full))
+            {
+                var sec = new FileSecurity(full, AccessControlSections.Access);
+                return FindOurRule(sec, false) != null || HasInheritedDeny(sec, false);
+            }
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     private static bool Validate(string full, out string reason)
     {
         reason = "不支持锁定该位置。";

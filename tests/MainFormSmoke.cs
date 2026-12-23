@@ -9,11 +9,13 @@ internal static class UiSmoke
     private static int _fail;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] cliArgs)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        if (cliArgs.Length > 0 && cliArgs[0] == "--shots-empty") { UiShots.Run(empty: true); return 0; }
+        if (cliArgs.Length > 0 && cliArgs[0] == "--shots") { UiShots.Run(empty: false); return 0; }
 
         string data = Path.Combine(AppContext.BaseDirectory, "_uidata", Guid.NewGuid().ToString("N")[..6]);
         string vaultRoot = Path.Combine(AppContext.BaseDirectory, "_uidata", "vault_" + Guid.NewGuid().ToString("N")[..6]);
@@ -201,7 +203,8 @@ internal static class UiSmoke
             var list = (ListView)typeof(MainForm)
                 .GetField("_list", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .GetValue(form)!;
-            Check("列表 6 列（含备注）", list.Columns.Count == 6 &&
+            Check("列表 7 列（含保护方式与备注）", list.Columns.Count == 7 &&
+                list.Columns.Cast<ColumnHeader>().Any(c => c.Text.Contains("保护方式", StringComparison.Ordinal)) &&
                 list.Columns.Cast<ColumnHeader>().Any(c => c.Text.Contains("备注", StringComparison.Ordinal)));
             Check("列表支持多选（Q-07 批量）", list.MultiSelect);
             Check("初始 0 行", list.Items.Count == 0);
@@ -227,8 +230,9 @@ internal static class UiSmoke
                 .Invoke(form, null);
             Check("刷新生效 1 行", list.Items.Count == 1);
             Check("首行名称正确", list.Items[0].Text == "机密 文件.txt");
-            Check("首行类型为文件", list.Items[0].SubItems[1].Text == "文件");
-            Check("首行原路径正确", string.Equals(list.Items[0].SubItems[3].Text, f, StringComparison.OrdinalIgnoreCase));
+            Check("首行类型为文件", list.Items[0].SubItems[2].Text == "文件");
+            Check("首行保护方式为已隐藏", list.Items[0].SubItems[1].Text == "已隐藏");
+            Check("首行原路径正确", string.Equals(list.Items[0].SubItems[4].Text, f, StringComparison.OrdinalIgnoreCase));
 
             // 视觉层升级：自绘列表 + 空态与列表互斥 + 过滤刷新保留选中
             Check("列表为自绘列表", list is UiListView);
@@ -402,7 +406,7 @@ internal static class UiSmoke
                     typeof(MainForm).GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance)?
                         .GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>() != null;
                 Check("打开/恢复/删除/改密/重建/解锁均为异步方法",
-                    new[] { "OpenSelected", "RestoreSelected", "DeleteSelected", "ChangePassword",
+                    new[] { "OpenSelected", "ReleaseSelectedAsync", "RestoreItems", "DeleteSelected", "ChangePassword",
                             "RebuildIndex", "LockNow", "CheckForUpdate" }.All(IsAsync));
             }
 
@@ -596,6 +600,7 @@ internal static class UiSmoke
             }
 
             UiReviewRegressionTests.Run(svc, src, Check);
+            MainRowsSmoke.Run(svc, src, Check);
         }
         catch (Exception ex)
         {
