@@ -84,6 +84,8 @@ internal sealed class MainForm : Form
     private bool _renderedSortAsc;
     private bool _manualRefreshRunning;
     private bool _noteSaving;
+    /// <summary>处于“已锁定、等待重新输入主密码”的遮罩阶段：期间任何后台回调都不得重绘列表。</summary>
+    private bool _lockedOut;
     private CancellationTokenSource? _presenceCts;
     /// <summary>超过阈值后启用 VirtualMode：只按可视窗口创建行对象，5000 行切换从 ~1.3s 降到 ~20-40ms。</summary>
     private const int VirtualRowThreshold = 200;
@@ -838,6 +840,19 @@ internal sealed class MainForm : Form
     {
         if (targets.Count == 0) return;
 
+        string modeName = ModeName(mode);
+        string list = string.Join("\n",
+            targets.Take(8).Select(p => "  · " + LeafNameOf(p)));
+        if (targets.Count > 8) list += "\n  …共 " + targets.Count + " 项";
+
+        // 先确认“要处理哪些项目”，再去解除防误删锁定。
+        // 顺序反过来时，用户在这里点「取消」，上一步已经解除的锁定却不会恢复——保护被悄悄拿掉。
+        if (askConfirm && MessageBox.Show(
+                $"即将{modeName}以下 {targets.Count} 项：\n\n{list}\n\n{ModeExplain(mode)}\n\n继续吗？",
+                "添加到保险箱", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button1) != DialogResult.OK)
+            return;
+
         // 逻辑联动：已处于防误删锁定的项目，隐藏 / 原地加密前必须先解除（与资源管理器右键菜单的限制一致）。
         var lockedTargets = new List<(string Path, LockEntry? Entry)>();
         foreach (var p in targets)
@@ -849,6 +864,8 @@ internal sealed class MainForm : Form
             if (entry != null || FileLock.IsLocked(p)) lockedTargets.Add((p, entry));
         }
 
+        // 本次为转换而解除锁定的项目；转换结束后仍留在原处的必须恢复锁定
+        var unlockedTargets = new List<string>();
         if (mode != AddMode.LockOnly && lockedTargets.Count > 0)
         {
             if (!unlockLockedWithoutPrompt)
@@ -896,6 +913,7 @@ internal sealed class MainForm : Form
                 }
             }
             finally { Cursor = Cursors.Default; }
+            unlockedTargets.AddRange(unlockedPaths);
 
             if (unlockProblems.Count > 0)
             {
@@ -914,17 +932,6 @@ internal sealed class MainForm : Form
             }
         }
 
-        string modeName = ModeName(mode);
-        string list = string.Join("\n",
-            targets.Take(8).Select(p => "  · " + LeafNameOf(p)));
-        if (targets.Count > 8) list += "\n  …共 " + targets.Count + " 项";
-
-        if (askConfirm && MessageBox.Show(
-                $"即将{modeName}以下 {targets.Count} 项：\n\n{list}\n\n{ModeExplain(mode)}\n\n继续吗？",
-                "添加到保险箱", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
-                MessageBoxDefaultButton.Button1) != DialogResult.OK)
-            return;
-
         var ok = new List<string>();
         var fail = new List<string>();
         var warnings = new List<string>();
@@ -934,26 +941,19 @@ internal sealed class MainForm : Form
 
         RefreshAfterDataChange();
 
-        // 从防误删锁定转过来：若一项都没成功且文件仍在原处，恢复原来的锁定，避免转换失败后失去保护
-        if (relockOnFailure != null && ok.Count == 0)
+        // 为转换而解锁的项目里，凡是最后仍留在原处的（取消、失败、没轮到）都要把原来的防误删锁定恢复，
+        // 不能让一次取消/失败就把保护永久拿掉。
+        if (unlockedTargets.Count > 0)
         {
-            bool stillThere;
-            try { stillThere = File.Exists(relockOnFailure) || Directory.Exists(relockOnFailure); }
-            catch (Exception) { stillThere = false; }
-            if (stillThere)
+            var relocked = RelockUnfinishedTargets(unlockedTargets, warnings);
+            if (relocked.Count > 0)
             {
-                try
-                {
-                    FileLockResult lr = FileLock.Lock(relockOnFailure);
-                    if (lr.Ok)
-                    {
-                        try { _svc.RegisterLock(relockOnFailure, Directory.Exists(relockOnFailure), lr.OriginalAttributes); }
-                        catch (Exception) { }
-                        warnings.Add("转入保险箱未完成，已恢复该项目原来的防误删锁定。");
-                        RefreshAfterDataChange();
-                    }
-                }
-                catch (Exception) { }
+                if (relockOnFailure != null && relocked.Any(p => SamePath(p, relockOnFailure)))
+                    warnings.Add("转入保险箱未完成，已恢复该项目原来的防误删锁定。");
+                else
+                    warnings.Add("未完成转换的项目已恢复原来的防误删锁定：" +
+                                 string.Join("、", relocked.Take(5).Select(LeafNameOf)));
+                RefreshAfterDataChange();
             }
         }
 
@@ -977,6 +977,45 @@ internal sealed class MainForm : Form
 
         MessageBox.Show(string.Join("\n\n", lines), "添加到保险箱",
             MessageBoxButtons.OK, fail.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+    }
+
+    /// <summary>
+    /// 转换流程中为解除防误删锁定而临时解锁的项目：转换结束后如果仍留在原处，就恢复原来的锁定并重新登记台账。
+    /// 返回已恢复锁定的路径；恢复失败的写入 warnings，绝不静默吞掉。
+    /// </summary>
+    private List<string> RelockUnfinishedTargets(IEnumerable<string> unlockedPaths, List<string> warnings)
+    {
+        var relocked = new List<string>();
+        foreach (string path in unlockedPaths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            string leaf = LeafNameOf(path);
+            try
+            {
+                bool stillThere = File.Exists(path) || Directory.Exists(path);
+                if (!stillThere || FileLock.IsLocked(path)) continue;
+
+                FileLockResult lr = FileLock.Lock(path);
+                if (!lr.Ok)
+                {
+                    warnings.Add("未能恢复「" + leaf + "」原来的防误删锁定：" + lr.Message);
+                    continue;
+                }
+                if (!lr.InheritedOnly)
+                {
+                    try { _svc.RegisterLock(path, Directory.Exists(path), lr.OriginalAttributes); }
+                    catch (Exception ex)
+                    {
+                        warnings.Add("已恢复「" + leaf + "」的锁定，但没能记入台账（可在锁管理页解除）：" + ex.Message);
+                    }
+                }
+                relocked.Add(path);
+            }
+            catch (Exception ex)
+            {
+                warnings.Add("未能恢复「" + leaf + "」原来的防误删锁定：" + ex.Message);
+            }
+        }
+        return relocked;
     }
 
     /// <summary>执行添加（不含任何对话框），UI 与自动化测试共用。</summary>
@@ -1003,14 +1042,18 @@ internal sealed class MainForm : Form
                 if (lr.Ok)
                 {
                     ok.Add(name);
-                    // Q-19：登记到加密台账，卸载向导与「锁管理」页才能找到它
-                    try
+                    // 由上级文件夹继承来的锁定没有写进这个项目自己的 ACL：不登记台账，否则会变成永远解除不掉的幽灵记录
+                    if (!lr.InheritedOnly)
                     {
-                        _svc.RegisterLock(p, Directory.Exists(p), lr.OriginalAttributes);
-                    }
-                    catch (Exception ex)
-                    {
-                        warnings.Add("已锁定，但没能记入台账（以后可在锁管理页手工解除）：" + ex.Message);
+                        // Q-19：登记到加密台账，卸载向导与「锁管理」页才能找到它
+                        try
+                        {
+                            _svc.RegisterLock(p, Directory.Exists(p), lr.OriginalAttributes);
+                        }
+                        catch (Exception ex)
+                        {
+                            warnings.Add("已锁定，但没能记入台账（以后可在锁管理页手工解除）：" + ex.Message);
+                        }
                     }
                 }
                 else fail.Add(name + " —— " + lr.Message);
@@ -1237,6 +1280,9 @@ private void BuildStatus()
             _searchTimer.Dispose();
             try { _presenceCts?.Cancel(); } catch { }
             _presenceCts?.Dispose();
+            // 右键菜单是独立创建的（不在窗体组件容器里），不会随 Control.Dispose 自动释放
+            _list.ContextMenuStrip = null;
+            _rowMenu.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -1244,7 +1290,6 @@ private void BuildStatus()
     /// <summary>退出前让用户决定是否保留仍打开的临时明文副本，避免吞掉未保存的编辑。</summary>
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
-        if (e.Cancel == false) { try { _presenceCts?.Cancel(); } catch { } }
         if (_uninstallExitApproved) return; // 卸载清理器已就绪，临时副本已在此前的门禁里确认完毕
         if (_busy) return; // 后台操作失败触发的自动退出不打断
 
@@ -1277,6 +1322,8 @@ private void BuildStatus()
             VaultService.DeleteOpenDirsExplicitly(open);
         }
 
+        // 确认真的要退出后才停探测：上面选了「取消」时后台状态探测必须继续可用
+        try { _presenceCts?.Cancel(); } catch { }
         VaultService.CleanupLeftovers();
     }
 
@@ -1333,7 +1380,14 @@ private void BuildStatus()
     private async void LockNow()
     {
         _idle.Stop();
-        if (_busy) { _idle.Start(); return; }
+        if (_busy || _noteSaving)
+        {
+            // 备注还在后台写盘：此时清零密钥/重读索引会把保存打断或写到旧会话上，等写完再锁
+            _idle.Start();
+            if (_noteSaving) _statusLabel.Text = "正在保存备注，请稍候再锁定…";
+            return;
+        }
+        _lockedOut = true;
 
         Audit.Log("lock", "idle");
         try { _presenceCts?.Cancel(); } catch { }
@@ -1370,6 +1424,7 @@ private void BuildStatus()
                 {
                     _svc.Forget();
                     _svc = recovered;
+                    _lockedOut = false;
                     RefreshAfterDataChange();
                     _idle.Start();
                     return;
@@ -1397,6 +1452,7 @@ private void BuildStatus()
             {
                 _svc.Forget(); // 抹掉旧密钥；旧服务实例也会永久失效
                 _svc = svc;
+                _lockedOut = false;
                 RefreshAfterDataChange();
                 _idle.Start();
                 return;
@@ -1426,6 +1482,7 @@ private void BuildStatus()
     /// <summary>本地操作已更新服务 Items / 锁台账后的界面同步：只做内存渲染 + 后台容器/锁定项目在盘探测。</summary>
     private void RefreshAfterDataChange()
     {
+        if (_lockedOut) return; // 锁屏期间不得把清空后的列表重新点亮
         _itemsRevision++;
         _rowsCacheRevision = -1;
         RefreshList(false);
@@ -1725,8 +1782,13 @@ private void BuildStatus()
             });
             bool hasRk = await Task.Run(VaultService.TryGetRecoveryKeyConfigured);
             if (IsDisposed || Disposing || !ReferenceEquals(_svc, svc)) return;
-            // 若等待期间用户做了本地数据变更或切换了服务，直接丢弃过期快照
-            if (_itemsRevision != localVersionAtStart) return;
+            // 若等待期间用户做了本地数据变更或切换了服务，直接丢弃过期快照；
+            // 但后台已并入内存的锁台账要反映到界面（仅内存重绘，不读盘；锁屏期间由 RefreshAfterDataChange 自行忽略）
+            if (_itemsRevision != localVersionAtStart)
+            {
+                RefreshAfterDataChange();
+                return;
+            }
             svc.ApplyIndexSnapshot(snapshot);
             _hasRecoveryKey = hasRk;
             _itemsRevision++;
@@ -3190,14 +3252,16 @@ private void BuildStatus()
             "给「" + item.Name + "」写个备注，方便以后认出来。备注只存在本机索引里，不要写密码或敏感内容。",
             item.Note ?? "", 200);
         if (note == null) return;
+        var svcForNote = _svc;
 
         _noteSaving = true;
         try
         {
             // F05：备注写入放后台（SetNote 内部只改最新磁盘记录的 Note 字段），窗口不弹模态锁可正常重绘/关闭
             _statusLabel.Text = "正在保存备注…";
-            await Task.Run(() => _svc.SetNote(item, note));
+            await Task.Run(() => svcForNote.SetNote(item, note));
             if (IsDisposed || Disposing) return;
+            if (!ReferenceEquals(_svc, svcForNote) || _lockedOut) return; // 保存期间会话已重新解锁/锁定，界面属于新会话
             _itemsRevision++;
             _renderedRevision = -1;
             RefreshList(false);
@@ -3233,7 +3297,13 @@ private void BuildStatus()
         ? "误删找回步骤：① 在回收站把 .fvlock 还原回原位置；② 在「工具 → 扫描并登记 .fvlock」选择它所在文件夹重新纳入台账；③ 若还需显示在主列表，再执行「从容器重建索引」（也可直接右键还原后的 .fvlock 选「取消加密」恢复原文件）。"
         : "误删找回步骤：① 在回收站把 .fv 还原回原来的保险箱目录（不要改名）；② 执行「工具 → 从容器重建索引」找回列表记录。";
 
-    private void ShowLockManager() => LockManagerForm.Show(this, _svc);
+    private void ShowLockManager()
+    {
+        LockManagerForm.Show(this, _svc);
+        // 锁管理页里可能解除了一批锁：服务内存里的台账已经更新，关闭后主列表与总览必须跟着刷新，
+        // 否则刚解除的锁还会显示在“防误删锁定”里。
+        RefreshAfterDataChange();
+    }
 
     /// <summary>A-11：更换数据位置。迁移期间停掉闲置自动锁定，避免搬一半被自己锁上。</summary>
     private void ShowMoveVaultRoot()

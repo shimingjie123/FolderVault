@@ -7,6 +7,11 @@ internal sealed class FileLockResult
 {
     public bool Ok { get; init; }
     public bool Locked { get; init; }
+    /// <summary>
+    /// 本次没有真正写入锁定规则：项目只是被上级文件夹继承来的拒绝规则覆盖。
+    /// 这种“锁定”不属于单个项目，不能登记进锁台账（否则会变成解除不掉的幽灵记录）。
+    /// </summary>
+    public bool InheritedOnly { get; init; }
     public string Message { get; init; } = "";
     /// <summary>Q-19：加锁前的原始属性，便于台账在解除时优先还原。</summary>
     public int OriginalAttributes { get; init; }
@@ -535,6 +540,7 @@ internal static class FileLock
         {
             Ok = true,
             Locked = true,
+            InheritedOnly = true,
             Message = "该项目已由上级文件夹的权限锁定，当前无法重复锁定或在此解除。"
         };
 

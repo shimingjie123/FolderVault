@@ -170,10 +170,12 @@ internal static class Program
                     ct.ThrowIfCancellationRequested();
                     progress.Report($"正在处理 {++done}/{targets.Length}：{Path.GetFileName(p.TrimEnd('\\'))}");
                     var r = svc.Hide(p, ct: ct);
+                    if (r.Cancelled) throw new OperationCanceledException(ct); // 已安全回滚：让进度框按“已取消”收尾，而不是记成失败
                     if (r.Ok) okList.Add(Path.GetFileName(r.Path.TrimEnd('\\')));
                     else failList.Add(Path.GetFileName(p.TrimEnd('\\')) + " —— " + r.Message);
                     warningList.AddRange(r.Warnings);
                 }
+                ct.ThrowIfCancellationRequested();
             });
 
         if (!completed)
@@ -246,10 +248,12 @@ internal static class Program
                     ct.ThrowIfCancellationRequested();
                     progress.Report($"正在处理 {++done}/{targets.Length}：{Path.GetFileName(p.TrimEnd('\\'))}");
                     var r = svc.ProtectInPlace(p, ct: ct);
+                    if (r.Cancelled) throw new OperationCanceledException(ct);
                     if (r.Ok) okList.Add(Path.GetFileName(r.Path.TrimEnd('\\')));
                     else failList.Add(Path.GetFileName(p.TrimEnd('\\')) + " —— " + r.Message);
                     warningList.AddRange(r.Warnings);
                 }
+                ct.ThrowIfCancellationRequested();
             });
 
         if (!completed)
@@ -297,7 +301,9 @@ internal static class Program
         {
             var r = unlock ? FileLock.Unlock(path) : FileLock.Lock(path);
             if (!r.Ok) failed++;
-            else LockLedger.QueuePending(path, !unlock); // Q-19：无密钥进程先排队，主程序解锁后并入台账
+            else if (!r.InheritedOnly)
+                LockLedger.QueuePending(path, !unlock); // Q-19：无密钥进程先排队，主程序解锁后并入台账
+            // 由上级文件夹继承来的锁没有写进这个项目自己的 ACL，登记进台账只会在解除时永远失败，故不入账
             messages.Add((r.Ok ? "完成" : "失败") + "：" + Path.GetFileName(path.TrimEnd('\\')) +
                          "\n" + r.Message);
         }

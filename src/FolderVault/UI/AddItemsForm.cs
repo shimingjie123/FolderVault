@@ -394,6 +394,13 @@ internal sealed class AddItemsForm : Form
                             full.StartsWith(p + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
             return true;
 
+        // 先加了子项、后加父目录：父目录会连同子项一起处理，把已列出的子项并入父目录，避免同一份内容被处理两次
+        if (Directory.Exists(full))
+        {
+            string prefix = full + Path.DirectorySeparatorChar;
+            _paths.RemoveAll(p => p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        }
+
         _paths.Add(full);
         if (refresh) RefreshItems();
         return true;

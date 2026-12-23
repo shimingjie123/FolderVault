@@ -302,6 +302,21 @@ internal static class UiSmoke
                 File.WriteAllText(vaultProbe, "vault");
                 Check("选择对话框拒绝保险箱内部目录", !picker.TryAddPath(vaultProbe, out _));
 
+                // 先把子文件加进列表、再加它的父目录：父目录会连同子项一起处理，子项应被收编而不是重复处理
+                string probeDir = Path.Combine(src, "picker-dir");
+                Directory.CreateDirectory(probeDir);
+                string probeChild = Path.Combine(probeDir, "child.txt");
+                File.WriteAllText(probeChild, "child");
+                bool addedChild = picker.TryAddPath(probeChild, out _);
+                int afterChild = picker.PathCount;
+                bool addedParent = picker.TryAddPath(probeDir, out _);
+                Check("选择对话框：后加父目录收编已列出的子项且不重复计数",
+                    addedChild && addedParent && afterChild == 2 && picker.PathCount == 2 &&
+                    AllControls(picker).OfType<ListView>().First().Items.Cast<ListViewItem>()
+                        .Any(r => (r.Tag as string) == probeDir) &&
+                    AllControls(picker).OfType<ListView>().First().Items.Cast<ListViewItem>()
+                        .All(r => (r.Tag as string) != probeChild));
+
                 // A-10 走查修复：高 DPI 下 SizeColumns 的结果曾被 ScaleExtras 二次放大，
                 // 「位置」列整列被挤到可视区外（200% DPI 实机可见）。
                 picker.ClientSize = new Size(900, 700);

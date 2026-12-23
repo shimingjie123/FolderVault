@@ -192,6 +192,65 @@ internal static class MainRowsSmoke
         check("解除后主列表不再显示该锁定行", Find("统一列表-锁定.txt") == null);
         check("解除后总览锁定计数减为 1", Get<UiStatCard>(form, "_cardLocked").Count == 1);
 
+        // ---- 复查修复回归：上级继承来的锁不入台账 / 转换未完成恢复原锁定 ----
+        string inheritDir = Path.Combine(dir, "继承锁目录");
+        Directory.CreateDirectory(inheritDir);
+        string inheritChild = Path.Combine(inheritDir, "子文件.txt");
+        File.WriteAllText(inheritChild, "child");
+        var dirLock = FileLock.Lock(inheritDir);
+        check("继承锁前置：父目录锁定成功", dirLock.Ok);
+        if (dirLock.Ok)
+        {
+            try
+            {
+                svc.RegisterLock(inheritDir, true, dirLock.OriginalAttributes);
+                var childLock = FileLock.Lock(inheritChild);
+                check("继承锁：子项返回 InheritedOnly 且 Ok",
+                    childLock.Ok && childLock.Locked && childLock.InheritedOnly);
+                check("继承锁：子项不在锁台账里",
+                    svc.LockedPaths.All(e => !string.Equals(e.Path, inheritChild, StringComparison.OrdinalIgnoreCase)));
+
+                var okL = new List<string>();
+                var failL = new List<string>();
+                var warnL = new List<string>();
+                Invoke(form, "RunAdd", AddMode.LockOnly, new List<string> { inheritChild }, okL, failL, warnL,
+                    CancellationToken.None, new Progress<string>());
+                check("继承锁：仅锁定子项按成功处理但不登记台账",
+                    okL.Count == 1 && failL.Count == 0 &&
+                    svc.LockedPaths.All(e => !string.Equals(e.Path, inheritChild, StringComparison.OrdinalIgnoreCase)));
+            }
+            finally
+            {
+                var de = svc.LockedPaths.FirstOrDefault(e =>
+                    string.Equals(e.Path, inheritDir, StringComparison.OrdinalIgnoreCase));
+                if (de != null) svc.UnlockEntry(de);
+            }
+        }
+
+        // 为转换而临时解锁后，若转换没完成（取消/失败），仍在原处的项目必须恢复原锁定并重新登记
+        string unfinished = Path.Combine(dir, "转换中断.txt");
+        File.WriteAllText(unfinished, "unfinished");
+        var uLock = FileLock.Lock(unfinished);
+        check("恢复锁定前置：文件锁定成功", uLock.Ok);
+        if (uLock.Ok)
+        {
+            svc.RegisterLock(unfinished, false, uLock.OriginalAttributes);
+            var uEntry = svc.LockedPaths.FirstOrDefault(e =>
+                string.Equals(e.Path, unfinished, StringComparison.OrdinalIgnoreCase));
+            check("恢复锁定前置：解锁成功", uEntry != null && svc.UnlockEntry(uEntry));
+            check("恢复锁定前置：解锁后不再锁定", !FileLock.IsLocked(unfinished));
+
+            var relockWarnings = new List<string>();
+            var relocked = (List<string>)typeof(MainForm)
+                .GetMethod("RelockUnfinishedTargets", Flag)!
+                .Invoke(form, new object[] { new[] { unfinished }, relockWarnings })!;
+            check("转换中断恢复：仍在原处的项目被重新锁定",
+                relocked.Count == 1 && FileLock.IsLocked(unfinished));
+            check("转换中断恢复：重新登记进锁台账且无告警",
+                relockWarnings.Count == 0 &&
+                svc.LockedPaths.Any(e => string.Equals(e.Path, unfinished, StringComparison.OrdinalIgnoreCase)));
+        }
+
         // 防止遗留锁影响临时目录清理
         foreach (var le in svc.LockedPaths.ToList())
         {
