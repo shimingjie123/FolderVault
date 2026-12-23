@@ -36,6 +36,10 @@ internal static class Program
 
             switch (first)
             {
+                case "--uninstall-cleanup":
+                    if (args.Length < 2) return 2;
+                    return Uninstall.RunExternalCleaner(args[1]);
+
                 case "--register":
                     ShellMenu.Register(exe);
                     return 0;

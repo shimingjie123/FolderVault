@@ -101,6 +101,10 @@ internal interface IVaultService
 
     /// <summary>按磁盘现状刷新清单（容器丢失/恢复都会反映），返回是否有变化。</summary>
     bool RefreshFromDisk();
+    /// <summary>在后台线程读取一份独立的磁盘索引快照（不修改本服务 Items，避免 UI 枚举竞态）。</summary>
+    List<VaultItem> ReadIndexSnapshotFromDisk();
+    /// <summary>在 UI 线程一次性应用后台读回的快照（按 ID 原地复用对象引用）。</summary>
+    void ApplyIndexSnapshot(IReadOnlyList<VaultItem> snapshot);
 
     // ---------- 加密 / 恢复 / 删除 ----------
 
@@ -187,7 +191,7 @@ internal interface IVaultService
     (bool Ok, string Error) VerifyItemIntegrity(VaultItem item);
 
     /// <summary>三方对账：配置 / 索引 / 容器 / 台账 / 卷 / 临时目录 / 锁。</summary>
-    HealthReport RunHealthCheck(bool fullHmac, IProgress<string>? progress = null);
+    HealthReport RunHealthCheck(bool fullHmac, IProgress<string>? progress = null, CancellationToken ct = default);
 
     // ---------- 防误删锁 ----------
 

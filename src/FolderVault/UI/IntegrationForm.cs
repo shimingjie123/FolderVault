@@ -20,9 +20,9 @@ internal sealed class IntegrationForm : Form
     private readonly Label _desktopStatus = new();
     private readonly Label _startStatus = new();
     private readonly Label _summary = new();
-    private readonly Button _shellAction = new();
-    private readonly Button _desktopAction = new();
-    private readonly Button _startAction = new();
+    private readonly UiButton _shellAction = new();
+    private readonly UiButton _desktopAction = new();
+    private readonly UiButton _startAction = new();
 
     internal string ShellStatusText => _shellStatus.Text;
     internal string DesktopStatusText => _desktopStatus.Text;
@@ -38,20 +38,20 @@ internal sealed class IntegrationForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(540, 330);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        ClientSize = new Size(560, 366);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
         var title = new Label
         {
             Text = "从哪里打开 FolderVault",
             Left = 24,
-            Top = 18,
-            Width = 480,
-            Height = 28,
-            Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(30, 30, 30)
+            Top = 20,
+            Width = 512,
+            Height = 30,
+            Font = Theme.Ui(15F, FontStyle.Bold),
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent
         };
         Controls.Add(title);
 
@@ -59,33 +59,35 @@ internal sealed class IntegrationForm : Form
         {
             Text = "三项入口互相独立，可以只留常用的。程序换了位置后，这里会显示「需要修复」。",
             Left = 24,
-            Top = 48,
-            Width = 492,
+            Top = 54,
+            Width = 512,
             Height = 36,
-            ForeColor = Color.FromArgb(90, 90, 90)
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent
         };
         Controls.Add(hint);
 
-        AddRow("右键菜单", _shellStatus, _shellAction, 96, ShellAction);
-        AddRow("桌面快捷方式", _desktopStatus, _desktopAction, 146, DesktopAction);
-        AddRow("开始菜单", _startStatus, _startAction, 196, StartAction);
+        AddRow("右键菜单", _shellStatus, _shellAction, 106, ShellAction);
+        Controls.Add(Separator(152));
+        AddRow("桌面快捷方式", _desktopStatus, _desktopAction, 160, DesktopAction);
+        Controls.Add(Separator(206));
+        AddRow("开始菜单", _startStatus, _startAction, 214, StartAction);
 
         _summary.Left = 24;
-        _summary.Top = 246;
-        _summary.Width = 492;
+        _summary.Top = 266;
+        _summary.Width = 512;
         _summary.Height = 40;
-        _summary.ForeColor = Color.FromArgb(70, 70, 70);
+        _summary.Font = Theme.Body;
+        _summary.ForeColor = Theme.TextSecondary;
+        _summary.BackColor = Color.Transparent;
         Controls.Add(_summary);
 
-        var close = new Button
-        {
-            Text = "关闭",
-            Left = 420,
-            Top = 290,
-            Width = 96,
-            Height = 32,
-            DialogResult = DialogResult.OK
-        };
+        var close = Theme.Button("关闭", UiButtonKind.Primary, autoSize: false);
+        close.Left = 560 - 24 - 96;
+        close.Top = 366 - 18 - 34;
+        close.Width = 96;
+        close.Height = 34;
+        close.DialogResult = DialogResult.OK;
         Controls.Add(close);
         AcceptButton = close;
         CancelButton = close;
@@ -94,25 +96,38 @@ internal sealed class IntegrationForm : Form
         UiScale.Apply(this, resizable: true);
     }
 
-    private void AddRow(string name, Label status, Button action, int top, EventHandler onClick)
+    private static Panel Separator(int top) => new()
+    {
+        Left = 24,
+        Top = top,
+        Width = 512,
+        Height = 1,
+        BackColor = Theme.Border
+    };
+
+    private void AddRow(string name, Label status, UiButton action, int top, EventHandler onClick)
     {
         var lbl = new Label
         {
             Text = name,
             Left = 24,
-            Top = top + 4,
-            Width = 110,
+            Top = top + 6,
+            Width = 108,
             Height = 22,
-            ForeColor = Color.FromArgb(40, 40, 40)
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent
         };
-        status.Left = 140;
-        status.Top = top + 4;
-        status.Width = 280;
+        status.Left = 136;
+        status.Top = top + 6;
+        status.Width = 296;
         status.Height = 22;
-        action.Left = 424;
+        status.BackColor = Color.Transparent;
+        action.AutoSize = false;
+        action.Kind = UiButtonKind.Secondary;
+        action.Left = 444;
         action.Top = top;
         action.Width = 92;
-        action.Height = 30;
+        action.Height = 34;
         action.Click += onClick;
 
         Controls.AddRange(new Control[] { lbl, status, action });
@@ -143,19 +158,19 @@ internal sealed class IntegrationForm : Form
         if (!registered)
         {
             _shellStatus.Text = "未注册（右键菜单里没有 FolderVault）";
-            _shellStatus.ForeColor = Color.FromArgb(150, 90, 20);
+            _shellStatus.ForeColor = Theme.Warning;
             _shellAction.Text = "注册";
         }
         else if (shellRepair)
         {
             _shellStatus.Text = "需要修复（指向的程序已不是当前位置）";
-            _shellStatus.ForeColor = Color.Firebrick;
+            _shellStatus.ForeColor = Theme.Danger;
             _shellAction.Text = "修复";
         }
         else
         {
             _shellStatus.Text = "已注册";
-            _shellStatus.ForeColor = Color.FromArgb(30, 110, 60);
+            _shellStatus.ForeColor = Theme.Success;
             _shellAction.Text = "注销";
         }
 
@@ -169,24 +184,24 @@ internal sealed class IntegrationForm : Form
             : "还有入口没准备好，点右侧按钮即可补上；不补也不影响使用。";
     }
 
-    private static void DescribeLink(Label status, Button action, string link, string exe, string where)
+    private static void DescribeLink(Label status, UiButton action, string link, string exe, string where)
     {
         if (!Shortcuts.Exists(link))
         {
             status.Text = $"未创建（{where}里没有入口）";
-            status.ForeColor = Color.FromArgb(150, 90, 20);
+            status.ForeColor = Theme.Warning;
             action.Text = "创建";
         }
         else if (!Shortcuts.PointsTo(link, exe))
         {
             status.Text = "需要修复（指向的程序已不是当前位置）";
-            status.ForeColor = Color.Firebrick;
+            status.ForeColor = Theme.Danger;
             action.Text = "修复";
         }
         else
         {
             status.Text = "已创建";
-            status.ForeColor = Color.FromArgb(30, 110, 60);
+            status.ForeColor = Theme.Success;
             action.Text = "删除";
         }
     }

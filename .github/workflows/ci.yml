@@ -36,7 +36,7 @@ jobs:
       # 任何一项失败都会以非零退出码结束，CI 直接标红。
       - name: Build and run all tests
         shell: pwsh
-        run: ./build.ps1 -Test -AllowDirty
+        run: ./build.ps1 -Test
 
       - name: Upload test logs on failure
         if: failure()
@@ -70,11 +70,13 @@ jobs:
 
       - name: Build installer
         shell: pwsh
-        run: ./build.ps1 -Publish -Installer -AllowDirty
+        run: ./build.ps1 -Publish -Installer
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: foldervault-installer
           if-no-files-found: error
-          path: dist/FolderVault-Setup-*.exe
+          path: |
+            dist/FolderVault-Setup-*.exe
+            dist/app.ico

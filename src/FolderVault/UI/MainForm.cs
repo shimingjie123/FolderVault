@@ -17,22 +17,49 @@ internal sealed class MainForm : Form
         "顶部搜索框还有筛选词，清空后再看。隐藏的文件不会因为搜索而消失，点「刷新」也能重新加载。";
 
     private IVaultService _svc;
-    private readonly ListView _list = new();
+    private readonly UiListView _list = new();
     private readonly Panel _listHost = new();
     private readonly Panel _emptyGuide = new();
     private readonly Label _emptyTitle = new();
     private readonly Label _emptyBody = new();
     private Button _emptyAddButton = new();
     private readonly ToolStripStatusLabel _statusLabel = new();
+    private readonly ToolStripStatusLabel _selLabel = new();
     private readonly ToolStripStatusLabel _howLink = new();
     private readonly ToolStripStatusLabel _qaLink = new();
     private readonly ToolStripStatusLabel _rkLink = new();
     private readonly System.Windows.Forms.Timer _idle = new() { Interval = 5 * 60 * 1000 };
-    private readonly TextBox _search = new();
+    /// <summary>搜索防抖：连续输入时只在停顿后过滤一次，避免每敲一个字都重读磁盘。</summary>
+    private readonly System.Windows.Forms.Timer _searchTimer = new() { Interval = 160 };
+    private readonly UiTextBox _search = new();
+    private readonly UiButton _clearSearch = new();
+    private Label? _searchHint;
     private string _sortKey = "hidden";
     private bool _sortAsc;
     private bool _busy;
     private bool _emptyGuideShown;
+
+    // F04/F05：纯内存渲染快照与后台探测状态（搜索阶段绝不读盘或读配置）
+    private readonly Dictionary<string, bool> _containerPresence = new(StringComparer.OrdinalIgnoreCase);
+    private bool _hasRecoveryKey = true; // 初值不触发读盘，后台刷新完成后校正
+    private int _itemsRevision = 1;
+    private int _renderedRevision = -1;
+    private int _renderedPresenceRevision = -1;
+    private int _presenceRevision;
+    private string _renderedSearch = "";
+    private string _renderedSortKey = "";
+    private bool _renderedSortAsc;
+    private bool _manualRefreshRunning;
+    private bool _noteSaving;
+    private CancellationTokenSource? _presenceCts;
+    /// <summary>超过阈值后启用 VirtualMode：只按可视窗口创建行对象，5000 行切换从 ~1.3s 降到 ~20-40ms。</summary>
+    private const int VirtualRowThreshold = 200;
+    private List<VaultItem> _virtualItems = new();
+    private ListViewItem?[] _virtualRowCache = Array.Empty<ListViewItem?>();
+    private readonly System.Diagnostics.Stopwatch _searchClock = System.Diagnostics.Stopwatch.StartNew();
+    internal static int ContainerPresenceDiskQueriesForTest;
+    internal string LastSearchSyncMsForTest { get; private set; } = "0";
+    internal string RenderedSearchForTest => _renderedSearch;
 
     /// <summary>测试用：空列表引导卡是否处于显示状态（Control.Visible 还取决于窗体本身是否已显示）。</summary>
     internal bool EmptyGuideShown => _emptyGuideShown;
@@ -47,7 +74,7 @@ internal sealed class MainForm : Form
         ClientSize = new Size(940, 540);
         MinimumSize = new Size(780, 420);
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Microsoft YaHei UI", 9F);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
 
         // 先加列表再加搜索栏：WinForms 按加入顺序的逆序停靠，搜索栏后加才会排在列表上方，
@@ -66,20 +93,47 @@ internal sealed class MainForm : Form
         KeyDown += (_, _) => Touch();
         _list.MouseMove += (_, _) => Touch();
         _list.KeyDown += (_, _) => Touch();
-        _list.SelectedIndexChanged += (_, _) => Touch();
+        _list.SelectedIndexChanged += (_, _) => { Touch(); UpdateSelectionStatus(); };
 
         FormClosing += OnFormClosing;
 
-        _idle.Tick += (_, _) => LockNow();
+        _idle.Tick += (_, _) =>
+        {
+            // 有模态对话框（添加、引导、密码…）时不要抢锁：用户正在里面操作，
+            // 后台清屏 + 弹解锁框会把正在填的表单顶掉。等对话框关掉后再重新计时。
+            if (AnyModalDialogOpen())
+            {
+                Touch();
+                return;
+            }
+            LockNow();
+        };
         _idle.Start();
+
+        _searchTimer.Tick += (_, _) =>
+        {
+            _searchTimer.Stop();
+            RefreshList(false);
+        };
 
         Shown += (_, _) =>
         {
             FitToWorkingArea();
             SizeColumns();
         };
-        RefreshList();
+        RefreshList(false); // 首屏先用解锁时已有的内存索引渲染，不在 UI 线程再读一次磁盘
+        _ = RefreshFromDiskAsync(false); // 后台核对其它实例新增项与恢复密钥标志
         UiScale.Apply(this);
+    }
+
+    /// <summary>是否有模态窗口正处于打开状态（闲置锁定据此让路）。</summary>
+    private bool AnyModalDialogOpen()
+    {
+        foreach (Form f in Application.OpenForms)
+            if (f != this && f.Visible && f.Modal) return true;
+        foreach (Form f in OwnedForms)
+            if (f.Visible && f.Modal) return true;
+        return false;
     }
 
     /// <summary>避免高 DPI 下默认窗口大于屏幕工作区，导致底部按钮或边缘不可见。</summary>
@@ -103,34 +157,82 @@ internal sealed class MainForm : Form
         var panel = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 38,
-            Padding = new Padding(12, 7, 12, 5),
-            BackColor = Color.FromArgb(250, 250, 250)
+            Height = 56,
+            Padding = new Padding(16, 11, 16, 11),
+            BackColor = Theme.Surface
         };
-
-        var label = new Label
+        panel.Paint += (_, e) =>
         {
-            Text = "搜索",
-            AutoSize = true,
-            Location = new Point(12, 11),
-            ForeColor = Color.FromArgb(90, 90, 90)
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawLine(pen, 0, panel.Height - 1, panel.Width, panel.Height - 1);
         };
 
-        _search.Location = new Point(52, 7);
-        _search.Width = 260;
-        _search.PlaceholderText = "名称 / 原位置 / 备注（空格分隔多个关键词）";
-        _search.TextChanged += (_, _) => RefreshList();
-
-        var hint = new Label
+        _search.Location = new Point(16, 11);
+        _search.Width = 360;
+        _search.Height = 34;
+        _search.InsetLeft = 32;
+        _search.InsetRight = 30;
+        _search.PlaceholderText = "搜索名称 / 原位置 / 备注";
+        _search.TextChanged += (_, _) => OnSearchChanged();
+        _search.KeyDown += (_, e) =>
         {
-            Text = "点列标题可排序",
-            AutoSize = true,
-            Location = new Point(324, 11),
-            ForeColor = Color.FromArgb(150, 150, 150)
+            if (e.KeyCode == Keys.Escape && _search.TextLength > 0)
+            {
+                _search.Text = "";
+                e.SuppressKeyPress = true;
+            }
         };
 
-        panel.Controls.AddRange(new Control[] { label, _search, hint });
+        var glyph = new UiIcon
+        {
+            Kind = UiIconKind.Search,
+            IconColor = Theme.TextMuted,
+            Size = new Size(14, 14),
+            Location = new Point(10, 10)
+        };
+
+        _clearSearch.Text = "×";
+        _clearSearch.Kind = UiButtonKind.Subtle;
+        _clearSearch.Font = Theme.Ui(11F);
+        _clearSearch.MinimumSize = Size.Empty;
+        _clearSearch.AutoSize = false;
+        _clearSearch.Padding = new Padding(0);
+        _clearSearch.Size = new Size(22, 22);
+        _clearSearch.Location = new Point(332, 6);
+        _clearSearch.TabStop = false;
+        _clearSearch.Visible = false;
+        _clearSearch.AccessibleName = "清空搜索";
+        _clearSearch.Click += (_, _) =>
+        {
+            _search.Text = "";
+            _search.Focus();
+        };
+
+        _searchHint = Theme.Label("点列标题排序 · 双击打开 · Delete 删除", Theme.Caption, Theme.TextMuted);
+        _searchHint.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+
+        void LayoutHint()
+        {
+            if (_searchHint == null) return;
+            _searchHint.Left = panel.Width - _searchHint.Width - 16;
+            _searchHint.Top = (panel.Height - _searchHint.Height) / 2;
+            _searchHint.Visible = panel.Width >= _searchHint.Width + 420;
+        }
+        panel.Resize += (_, _) => LayoutHint();
+        // 图标与清除按钮放进输入框内部，才能盖在输入框背景之上（同级控件会被输入框挡住）
+        _search.Controls.Add(glyph);
+        _search.Controls.Add(_clearSearch);
+        panel.Controls.AddRange(new Control[] { _search, _searchHint });
         Controls.Add(panel);
+        LayoutHint();
+    }
+
+    /// <summary>搜索框内容变化：只做防抖过滤，不重读磁盘（磁盘刷新交给显式刷新/操作结束后）。</summary>
+    private void OnSearchChanged()
+    {
+        _clearSearch.Visible = _search.TextLength > 0;
+        _searchTimer.Stop();
+        _searchTimer.Start();
     }
 
     private void BuildList()
@@ -141,14 +243,21 @@ internal sealed class MainForm : Form
         _list.MultiSelect = true;
         _list.GridLines = false;
         _list.HideSelection = false;
+        Theme.StyleList(_list, 30);
+        _list.BorderStyle = BorderStyle.None;
         _list.Columns.Add("名称", 220);
         _list.Columns.Add("类型", 70);
-        var sizeColumn = _list.Columns.Add("大小", 90, HorizontalAlignment.Right);
-        sizeColumn.TextAlign = HorizontalAlignment.Center;
+        _list.Columns.Add("大小", 90, HorizontalAlignment.Right);
         _list.Columns.Add("原位置", 380);
         _list.Columns.Add("隐藏时间", 140);
         _list.Columns.Add("备注", 140);
+        // 默认按隐藏时间倒序，与 _sortKey/_sortAsc 保持一致
+        _list.SortColumn = 4;
+        _list.SortAscending = false;
+        _list.AccessibleName = "保险箱内容列表";
+        _list.ShowItemToolTips = true;
         _list.ColumnClick += OnColumnClick;
+        _list.RetrieveVirtualItem += OnRetrieveVirtualItem;
         _list.DoubleClick += (_, _) => OpenSelected();
         _list.KeyDown += OnListKeyDown;
         _list.Resize += (_, _) => SizeColumns();
@@ -160,6 +269,9 @@ internal sealed class MainForm : Form
         // A-10：列表为空时在同一区域显示新手引导卡（盖在列表上，不改变停靠顺序）
         BuildEmptyGuide();
         _listHost.Dock = DockStyle.Fill;
+        // 1px 外框由宿主底色透出，列表与空态卡共用同一块内容区
+        _listHost.BackColor = Theme.Border;
+        _listHost.Padding = new Padding(1);
         _listHost.Controls.Add(_emptyGuide);
         _listHost.Controls.Add(_list);
         Controls.Add(_listHost);
@@ -170,7 +282,7 @@ internal sealed class MainForm : Form
     private void BuildEmptyGuide()
     {
         _emptyGuide.Dock = DockStyle.Fill;
-        _emptyGuide.BackColor = Color.White;
+        _emptyGuide.BackColor = Theme.Surface;
         _emptyGuide.Visible = false;
         _emptyGuide.AllowDrop = true;
         _emptyGuide.DragEnter += OnDragEnter;
@@ -181,7 +293,7 @@ internal sealed class MainForm : Form
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 1,
-            BackColor = Color.White
+            BackColor = Theme.Surface
         };
         outer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         outer.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
@@ -189,55 +301,70 @@ internal sealed class MainForm : Form
         var card = new TableLayoutPanel
         {
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 5,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Anchor = AnchorStyles.None,
-            BackColor = Color.White
+            BackColor = Theme.Surface,
+            Padding = new Padding(28, 26, 28, 22)
         };
         card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        for (int i = 0; i < 4; i++) card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int i = 0; i < 5; i++) card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        card.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            var bounds = new Rectangle(0, 0, card.Width - 1, card.Height - 1);
+            using var path = Theme.RoundRect(bounds, UiScale.Px(Theme.RadiusLg));
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.DrawPath(pen, path);
+        };
+
+        var emblem = new UiIcon
+        {
+            Kind = UiIconKind.Vault,
+            IconColor = Theme.Accent,
+            Size = new Size(UiScale.Px(42), UiScale.Px(42)),
+            Margin = new Padding(0, 0, 0, 14)
+        };
 
         _emptyTitle.AutoSize = true;
-        _emptyTitle.Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold);
-        _emptyTitle.ForeColor = Color.FromArgb(40, 40, 40);
+        _emptyTitle.Font = Theme.Ui(14F, FontStyle.Bold);
+        _emptyTitle.ForeColor = Theme.Text;
         _emptyTitle.Text = EmptyTitle;
         _emptyTitle.Margin = new Padding(0, 0, 0, 10);
 
         _emptyBody.AutoSize = true;
         _emptyBody.MaximumSize = new Size(640, 0);
-        _emptyBody.ForeColor = Color.FromArgb(70, 70, 70);
+        _emptyBody.Font = Theme.Ui(9.5F);
+        _emptyBody.ForeColor = Theme.TextSecondary;
         _emptyBody.Text = EmptyBody;
-        _emptyBody.Margin = new Padding(0, 0, 0, 14);
+        _emptyBody.Margin = new Padding(0, 0, 0, 16);
 
         var actions = new FlowLayoutPanel
         {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = false,
-            Margin = new Padding(0, 0, 0, 12)
+            Margin = new Padding(0, 0, 0, 14),
+            BackColor = Theme.Surface
         };
-        _emptyAddButton = ActionButton("＋ 选择文件 / 文件夹…", () => ShowAddDialog());
+        _emptyAddButton = ActionButton("＋ 选择文件 / 文件夹…", () => ShowAddDialog(), UiButtonKind.Primary);
         _emptyAddButton.Margin = new Padding(0, 2, 10, 2);
         var guideButton = ActionButton("看详细步骤（藏哪了 / 怎么找回）",
-            () => GuideForm.Show(this, () => ShowAddDialog()));
+            () => GuideForm.Show(this, () => ShowAddDialog()), UiButtonKind.Secondary);
         guideButton.Margin = new Padding(0, 2, 0, 2);
         actions.Controls.Add(_emptyAddButton);
         actions.Controls.Add(guideButton);
 
-        var foot = new Label
-        {
-            AutoSize = true,
-            MaximumSize = new Size(640, 0),
-            Font = new Font("Microsoft YaHei UI", 8.5F),
-            ForeColor = Color.FromArgb(150, 150, 150),
-            Text = AppPaths.VaultLocationHint() + "，请不要手动删除或改名。"
-        };
+        var foot = Theme.Label(AppPaths.VaultLocationHint() + "，请不要手动删除或改名。",
+            Theme.Caption, Theme.TextMuted);
+        foot.MaximumSize = new Size(640, 0);
 
-        card.Controls.Add(_emptyTitle, 0, 0);
-        card.Controls.Add(_emptyBody, 0, 1);
-        card.Controls.Add(actions, 0, 2);
-        card.Controls.Add(foot, 0, 3);
+        card.Controls.Add(emblem, 0, 0);
+        card.Controls.Add(_emptyTitle, 0, 1);
+        card.Controls.Add(_emptyBody, 0, 2);
+        card.Controls.Add(actions, 0, 3);
+        card.Controls.Add(foot, 0, 4);
         outer.Controls.Add(card, 0, 0);
         _emptyGuide.Controls.Add(outer);
     }
@@ -246,8 +373,16 @@ internal sealed class MainForm : Form
     private void SizeColumns()
     {
         if (_list.Columns.Count < 6) return;
-        int width = _list.ClientSize.Width;
+        int width = _list.Visible ? _list.ClientSize.Width : Math.Max(0, _listHost.ClientSize.Width - 2);
         if (width <= 20) return;
+
+        // 行数多到会出现竖向滚动条时，先把它的宽度让出来，否则最后一列会被挤出横向滚动条
+        if (CurrentRowCount > 0)
+        {
+            int bodyHeight = Math.Max(0, _list.ClientSize.Height - UiScale.Px(30));
+            if (CurrentRowCount * UiScale.Px(30) + UiScale.Px(30) > bodyHeight)
+                width -= SystemInformation.VerticalScrollBarWidth;
+        }
 
         int typeW = Math.Max(
             TextRenderer.MeasureText("类型", _list.Font).Width,
@@ -288,7 +423,10 @@ internal sealed class MainForm : Form
             _ => "hidden"
         };
         (_sortKey, _sortAsc) = ItemQuery.NextSort(_sortKey, _sortAsc, key);
-        RefreshList();
+        _list.SortColumn = e.Column;
+        _list.SortAscending = _sortAsc;
+        _list.Invalidate();
+        RefreshList(false);
     }
 
     private void BuildToolbar()
@@ -296,34 +434,43 @@ internal sealed class MainForm : Form
         var bar = new TableLayoutPanel
         {
             Dock = DockStyle.Bottom,
-            Height = 56,
+            Height = 62,
             ColumnCount = 2,
             RowCount = 1,
-            Padding = new Padding(12, 10, 12, 10),
+            Padding = new Padding(16, 12, 16, 12),
             Margin = new Padding(0),
-            BackColor = Color.FromArgb(248, 248, 248)
+            BackColor = Theme.Surface
         };
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        bar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawLine(pen, 0, 0, bar.Width, 0);
+        };
 
         var normal = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             WrapContents = false,
             Margin = new Padding(0),
-            Padding = new Padding(0)
+            Padding = new Padding(0),
+            BackColor = Theme.Surface
         };
         normal.Controls.Add(ActionButton("打开", OpenSelected));
         normal.Controls.Add(ActionButton("恢复原位", RestoreSelected));
-        normal.Controls.Add(ActionButton("刷新", RefreshList));
+        normal.Controls.Add(ActionButton("刷新", () => _ = RefreshFromDiskAsync(true)));
+        var separator = VerticalSeparator();
+        normal.Controls.Add(separator);
 
         // A-10：核心功能必须在主界面有入口，而且第一步就是"选文件"，不是先选操作
         // （Win11 还把右键菜单折叠在"显示更多选项"里，不能只依赖它）
-        var addBtn = ActionButton("＋ 选择文件 / 文件夹…", () => ShowAddDialog());
+        var addBtn = ActionButton("＋ 选择文件 / 文件夹…", () => ShowAddDialog(), UiButtonKind.Primary);
         addBtn.Margin = new Padding(0, 2, 16, 2);
         normal.Controls.Add(addBtn);
         normal.Controls.SetChildIndex(addBtn, 0);
+        normal.Controls.SetChildIndex(separator, 1);
 
         // 危险操作单独放在右侧，避免和日常操作误点
         var danger = new FlowLayoutPanel
@@ -333,10 +480,11 @@ internal sealed class MainForm : Form
             WrapContents = false,
             Anchor = AnchorStyles.Right,
             Margin = new Padding(0),
-            Padding = new Padding(0)
+            Padding = new Padding(0),
+            BackColor = Theme.Surface
         };
         danger.Controls.Add(ActionButton("移除失效记录", PurgeMissingRecord));
-        danger.Controls.Add(ActionButton("彻底删除", DeleteSelected));
+        danger.Controls.Add(ActionButton("彻底删除", DeleteSelected, UiButtonKind.Danger));
         if (danger.Controls.Count > 0)
             danger.Controls[danger.Controls.Count - 1].Margin = new Padding(0, 2, 0, 2);
 
@@ -345,20 +493,23 @@ internal sealed class MainForm : Form
         Controls.Add(bar);
     }
 
-    private static Button ActionButton(string text, Action handler)
+    private static UiButton ActionButton(string text, Action handler, UiButtonKind kind = UiButtonKind.Secondary)
     {
-        var b = new Button
-        {
-            Text = text,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(88, 32),
-            Margin = new Padding(0, 2, 8, 2),
-            FlatStyle = FlatStyle.System
-        };
+        var b = Theme.Button(text, kind);
+        b.MinimumSize = new Size(88, 34);
+        b.Margin = new Padding(0, 2, 8, 2);
         b.Click += (_, _) => handler();
         return b;
     }
+
+    /// <summary>工具栏里的分组竖线：把主操作、日常操作、危险操作在视觉上分开。</summary>
+    private static Panel VerticalSeparator() => new()
+    {
+        Width = 1,
+        Height = 18,
+        BackColor = Theme.Border,
+        Margin = new Padding(6, 10, 14, 10)
+    };
 
     // ---------- A-10 选择文件 / 文件夹 ----------
 
@@ -409,10 +560,11 @@ internal sealed class MainForm : Form
         bool completed = await RunBusyCancellableAsync($"正在{modeName}…", (ct, progress) =>
             RunAdd(mode, targets, ok, fail, warnings, ct, progress));
 
-        RefreshList();
+        RefreshAfterDataChange();
 
         var lines = new List<string>();
-        if (!completed) lines.Add("操作已取消：已完成的项会保留，未完成的项保持原样。");
+        if (!completed)
+            lines.Add($"操作已取消：已完成并保留 {ok.Count} 项；其余 {Math.Max(0, targets.Count - ok.Count)} 项未处理或已安全回滚，原文件/容器状态已核对。");
         if (ok.Count > 0)
         {
             lines.Add($"成功 {ok.Count} 项：\n" + string.Join("\n", ok.Take(10)));
@@ -465,10 +617,17 @@ internal sealed class MainForm : Form
             }
 
             HideResult r = mode == AddMode.Hide ? _svc.Hide(p, ct: ct) : _svc.ProtectInPlace(p, ct: ct);
+            if (r.Cancelled)
+            {
+                // U03：HideCore 已完成回滚后显式返回 Cancelled；转成协作式取消让进度框返回 false，避免混进失败列表
+                throw new OperationCanceledException(ct);
+            }
             if (r.Ok) ok.Add(name);
             else fail.Add(name + " —— " + r.Message);
             warnings.AddRange(r.Warnings);
         }
+        // 最后一项结束时也检查一次取消：末项触发的取消同样按“已取消”如实报告
+        ct.ThrowIfCancellationRequested();
     }
 
     private static string ModeName(AddMode mode) => mode switch
@@ -507,12 +666,32 @@ internal sealed class MainForm : Form
 
     private void BuildStatus()
     {
-        var strip = new StatusStrip { SizingGrip = false };
+        var strip = new StatusStrip
+        {
+            SizingGrip = false,
+            BackColor = Theme.SurfaceAlt,
+            ForeColor = Theme.TextSecondary,
+            Padding = new Padding(10, 2, 10, 2)
+        };
+        strip.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawLine(pen, 0, 0, strip.Width, 0);
+        };
         _statusLabel.Text = "";
+        _statusLabel.ForeColor = Theme.TextSecondary;
+
+        _selLabel.ForeColor = Theme.Accent;
+        _selLabel.Font = Theme.Ui(9F, FontStyle.Bold);
+        _selLabel.Margin = new Padding(8, 3, 0, 2);
+        _selLabel.Visible = false;
 
         _qaLink.Text = "未设置密保问题，点击设置";
         _qaLink.ToolTipText = "打开「设置密保问题」窗口";
         _qaLink.IsLink = true;
+        _qaLink.LinkColor = Theme.Warning;
+        _qaLink.ActiveLinkColor = Theme.Danger;
+        _qaLink.VisitedLinkColor = Theme.Warning;
         _qaLink.Visible = false;
         _qaLink.Click += (_, _) => ConfigureSecurityQuestions();
 
@@ -520,16 +699,23 @@ internal sealed class MainForm : Form
         _howLink.Text = "怎么找回？";
         _howLink.ToolTipText = "查看：隐藏的文件在哪、怎么恢复原位（含图文步骤）";
         _howLink.IsLink = true;
+        _howLink.LinkColor = Theme.Accent;
+        _howLink.ActiveLinkColor = Theme.AccentPressed;
+        _howLink.VisitedLinkColor = Theme.Accent;
         _howLink.Click += (_, _) => GuideForm.Show(this, () => ShowAddDialog());
 
         // A-03：忘记主密码时最可靠的后路，值得在状态栏常驻提醒
         _rkLink.Text = "未设置恢复密钥，点击设置";
         _rkLink.ToolTipText = "生成一张 12 位恢复密钥，忘记主密码时用它重置";
         _rkLink.IsLink = true;
+        _rkLink.LinkColor = Theme.Warning;
+        _rkLink.ActiveLinkColor = Theme.Danger;
+        _rkLink.VisitedLinkColor = Theme.Warning;
         _rkLink.Visible = false;
         _rkLink.Click += (_, _) => ConfigureRecoveryKey();
 
         strip.Items.Add(_statusLabel);
+        strip.Items.Add(_selLabel);
         strip.Items.Add(new ToolStripStatusLabel { Spring = true });
         strip.Items.Add(_howLink);
         strip.Items.Add(_rkLink);
@@ -539,12 +725,12 @@ internal sealed class MainForm : Form
 
     private void BuildMenu()
     {
-        var menu = new MenuStrip();
+        var menu = new MenuStrip { BackColor = Theme.Surface, ForeColor = Theme.Text };
 
         var file = new ToolStripMenuItem("文件(&F)");
         file.DropDownItems.Add("添加文件/文件夹(&A)…", null, (_, _) => ShowAddDialog());
         file.DropDownItems.Add(new ToolStripSeparator());
-        file.DropDownItems.Add("刷新(&R)", null, (_, _) => RefreshList());
+        file.DropDownItems.Add("刷新(&R)", null, (_, _) => _ = RefreshFromDiskAsync(true));
         file.DropDownItems.Add("立即锁定(&L)", null, (_, _) => LockNow());
         file.DropDownItems.Add("打开数据目录(&D)", null, (_, _) => OpenDataFolder());
         file.DropDownItems.Add(new ToolStripSeparator());
@@ -605,9 +791,26 @@ internal sealed class MainForm : Form
         _idle.Start();
     }
 
+    /// <summary>退出时停掉两个计时器，避免窗体释放后仍有 Tick 回调访问已销毁的控件。</summary>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _idle.Stop();
+            _idle.Dispose();
+            _searchTimer.Stop();
+            _searchTimer.Dispose();
+            try { _presenceCts?.Cancel(); } catch { }
+            _presenceCts?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
     /// <summary>退出前让用户决定是否保留仍打开的临时明文副本，避免吞掉未保存的编辑。</summary>
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
+        if (e.Cancel == false) { try { _presenceCts?.Cancel(); } catch { } }
+        if (_uninstallExitApproved) return; // 卸载清理器已就绪，临时副本已在此前的门禁里确认完毕
         if (_busy) return; // 后台操作失败触发的自动退出不打断
 
         var open = VaultService.ListOwnOpenDirs();
@@ -635,6 +838,8 @@ internal sealed class MainForm : Form
                 VaultService.KeepOpenDirs(open);
                 return;
             }
+            // 用户明确选择“删除副本并退出”：只删这批 open 目录，与自动清扫的保守保留语义分开
+            VaultService.DeleteOpenDirsExplicitly(open);
         }
 
         VaultService.CleanupLeftovers();
@@ -696,7 +901,11 @@ internal sealed class MainForm : Form
         if (_busy) { _idle.Start(); return; }
 
         Audit.Log("lock", "idle");
-        _list.Items.Clear();
+        try { _presenceCts?.Cancel(); } catch { }
+        _itemsRevision++; // 让在途后台刷新/搜索回调失效，不重新点亮已锁定界面
+        _renderedRevision = -1;
+        _containerPresence.Clear();
+        ClearListRows();
         _statusLabel.Text = "已锁定";
         _qaLink.Visible = false;
         _rkLink.Visible = false;
@@ -720,7 +929,7 @@ internal sealed class MainForm : Form
                 {
                     _svc.Forget();
                     _svc = recovered;
-                    RefreshList();
+                    RefreshAfterDataChange();
                     _idle.Start();
                     return;
                 }
@@ -747,7 +956,7 @@ internal sealed class MainForm : Form
             {
                 _svc.Forget(); // 抹掉旧密钥；旧服务实例也会永久失效
                 _svc = svc;
-                RefreshList();
+                RefreshAfterDataChange();
                 _idle.Start();
                 return;
             }
@@ -770,84 +979,296 @@ internal sealed class MainForm : Form
 
     // ---------- 数据 ----------
 
-    private void RefreshList()
+    /// <summary>同步读盘入口仅保留给自动化测试与内部直接调用；真实用户手动刷新走非模态 RefreshFromDiskAsync。</summary>
+    private void RefreshList() => RefreshList(true);
+
+    /// <summary>本地操作已更新服务 Items 后的界面同步：只做内存渲染 + 后台容器在位探测。</summary>
+    private void RefreshAfterDataChange()
     {
-        string? refreshError = null;
+        _itemsRevision++;
+        RefreshList(false);
+        ScheduleContainerPresenceProbe();
+    }
+
+    /// <summary>
+    /// 纯内存搜索/排序渲染。reloadFromDisk=false 时零磁盘文件探测、零配置读取；
+    /// 连续重复同一筛选/排序且数据未变时直接返回，不重复 Clear/重建行对象。
+    /// </summary>
+    private void RefreshList(bool reloadFromDisk)
+    {
+        long startMs = _searchClock.ElapsedMilliseconds;
+        if (reloadFromDisk)
+        {
+            try
+            {
+                _svc.RefreshFromDisk();
+                _hasRecoveryKey = VaultService.TryGetRecoveryKeyConfigured();
+                _itemsRevision++;
+            }
+            catch (Exception ex)
+            {
+                _statusLabel.Text = "刷新未完成：" + ex.Message;
+                if (Visible) Error("刷新未完成，已保留当前列表：" + ex.Message);
+            }
+            finally { }
+        }
+
+        string search = _search.Text;
+        if (_renderedRevision == _itemsRevision && _renderedPresenceRevision == _presenceRevision &&
+            string.Equals(_renderedSearch, search, StringComparison.Ordinal) &&
+            string.Equals(_renderedSortKey, _sortKey, StringComparison.Ordinal) &&
+            _renderedSortAsc == _sortAsc)
+        {
+            LastSearchSyncMsForTest = (_searchClock.ElapsedMilliseconds - startMs).ToString("F1", CultureInfo.InvariantCulture);
+            return;
+        }
+
+        // U02：以记录 ID 记锚点，而不是只看旧行号
+        var selectedIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ListViewItem row in GetSelectedRows())
+            if ((row.Tag as VaultItem)?.Id is { Length: > 0 } id) selectedIds.Add(id);
+        string? focusedId = (_list.FocusedItem?.Tag as VaultItem)?.Id;
+        string? topAnchorId = null;
+        int oldTopIndex = 0;
         try
         {
-            // 必须重读磁盘：另一个 --hide 进程可能刚提交了新记录。
-            // 索引锁等待上限是 3 秒（见 RefreshFromDisk），配合等待光标，避免看起来像卡死。
-            UseWaitCursor = true;
-            _svc.RefreshFromDisk();
-        }
-        catch (Exception ex)
-        {
-            refreshError = ex.Message;
-        }
-        finally
-        {
-            UseWaitCursor = false;
-        }
-
-        _list.BeginUpdate();
-        _list.Items.Clear();
-        // Q-17：搜索 + 排序（默认按隐藏时间倒序）
-        var visible = ItemQuery.Apply(_svc.Items, _search.Text, _sortKey, _sortAsc);
-        foreach (var it in visible)
-        {
-            var row = new ListViewItem(it.Name) { Tag = it };
-            string type = it.IsDirectory ? "文件夹" : "文件";
-            if (it.Protected) type += " · 密码";
-            row.SubItems.Add(type);
-            row.SubItems.Add(it.IsDirectory ? FormatSize(it.Size) + "*" : FormatSize(it.Size));
-            row.SubItems.Add(it.OriginalPath);
-            row.SubItems.Add(it.HiddenAt.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
-            row.SubItems.Add(it.Note);
-            if (!File.Exists(it.ContainerPath))
+            if (_list.TopItem != null)
             {
-                row.ForeColor = Color.Firebrick;
-                row.SubItems[3].Text = it.OriginalPath + "   [容器缺失]";
+                topAnchorId = (_list.TopItem.Tag as VaultItem)?.Id;
+                oldTopIndex = _list.TopItem.Index;
             }
-            _list.Items.Add(row);
         }
-        _list.EndUpdate();
+        catch (Exception) { }
 
-        if (refreshError != null)
+        var visible = ItemQuery.Apply(_svc.Items, search, _sortKey, _sortAsc);
+        _list.BeginUpdate();
+        try
         {
-            _statusLabel.Text = "刷新失败：" + refreshError;
-            if (Visible) Error("刷新失败：" + refreshError);
+            // 大数据集的子筛选（含 0 命中）保持 VirtualMode，避免在筛选过程中来回切换句柄模式
+            bool wantVirtual = _list.VirtualMode
+                ? _svc.Items.Count > VirtualRowThreshold
+                : visible.Count > VirtualRowThreshold;
+            if (_list.VirtualMode != wantVirtual) _list.VirtualMode = wantVirtual; // 切换模式会重建句柄并清空原生项
+
+            var indexById = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < visible.Count; i++) indexById[visible[i].Id] = i;
+
+            if (wantVirtual)
+            {
+                _virtualItems = visible;
+                _virtualRowCache = new ListViewItem?[visible.Count];
+                _list.VirtualListSize = 0; // 强制失效 WinForms 内部行缓存
+                _list.VirtualListSize = visible.Count;
+                _list.Invalidate();
+            }
+            else
+            {
+                _virtualItems = new List<VaultItem>();
+                _virtualRowCache = Array.Empty<ListViewItem?>();
+                _list.Items.Clear();
+                foreach (var it in visible) _list.Items.Add(BuildRow(it));
+            }
+
+            // 恢复选中集合（VirtualMode 下通过 SelectedIndices/Items[i] 访问，不碰会抛异常的 SelectedItems）
+            var restoredSelectedIndices = new List<int>();
+            if (selectedIds.Count > 0)
+            {
+                for (int i = 0; i < visible.Count; i++)
+                    if (selectedIds.Contains(visible[i].Id))
+                    {
+                        _list.Items[i].Selected = true;
+                        restoredSelectedIndices.Add(i);
+                    }
+            }
+
+            int focusIndex = focusedId != null && indexById.TryGetValue(focusedId, out int fi)
+                ? fi
+                : restoredSelectedIndices.Count > 0 ? restoredSelectedIndices[0] : -1;
+            if (focusIndex >= 0) _list.Items[focusIndex].Focused = true;
+
+            int topIndexToRestore = topAnchorId != null && indexById.TryGetValue(topAnchorId, out int ti)
+                ? ti
+                : visible.Count > 0 ? Math.Clamp(oldTopIndex, 0, visible.Count - 1) : -1;
+            if (topIndexToRestore >= 0) _list.TopItem = _list.Items[topIndexToRestore];
+
+            _renderedRevision = _itemsRevision;
+            _renderedPresenceRevision = _presenceRevision;
+            _renderedSearch = search;
+            _renderedSortKey = _sortKey;
+            _renderedSortAsc = _sortAsc;
         }
-        else
-        {
-            string filter = visible.Count == _svc.Items.Count
-                ? ""
-                : $"（已筛选，共 {_svc.Items.Count} 项）";
-            _statusLabel.Text = $"显示 {visible.Count} 项{filter} · 已解锁";
-        }
+        finally { _list.EndUpdate(); }
+
+        string filter = visible.Count == _svc.Items.Count ? "" : $"（已筛选，共 {_svc.Items.Count} 项）";
+        _statusLabel.Text = $"显示 {visible.Count} 项{filter} · 已解锁";
 
         _qaLink.Visible = !_svc.SecurityQuestionsConfigured;
-        // 之前只在设置完成后重新计算，导致「未设置恢复密钥」的提醒初始永远不显示
-        _rkLink.Visible = !VaultService.TryGetRecoveryKeyConfigured();
+        _rkLink.Visible = !_hasRecoveryKey; // 用缓存标志，不在搜索时读 config.json
 
-        // A-10：空列表时给第一次用的人一张"藏哪了 / 怎么取回"的引导卡
-        bool filtered = !string.IsNullOrWhiteSpace(_search.Text);
+        bool filtered = !string.IsNullOrWhiteSpace(search);
         _emptyTitle.Text = filtered ? EmptyFilteredTitle : EmptyTitle;
         _emptyBody.Text = filtered ? EmptyFilteredBody : EmptyBody;
         _emptyAddButton.Visible = !filtered;
         _emptyGuideShown = visible.Count == 0;
+        _list.Visible = !_emptyGuideShown;
         _emptyGuide.Visible = _emptyGuideShown;
-        if (_emptyGuideShown) _emptyGuide.BringToFront();
+        UpdateSelectionStatus();
+        LastSearchSyncMsForTest = (_searchClock.ElapsedMilliseconds - startMs).ToString("F1", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>F05：后台读独立快照，窗口可重绘可关闭；只在请求仍最新且未本地变更时回 UI 线程应用一次。</summary>
+    private async Task RefreshFromDiskAsync(bool notifyOnError)
+    {
+        if (_manualRefreshRunning) return;
+        _manualRefreshRunning = true;
+        var svc = _svc;
+        int localVersionAtStart = _itemsRevision;
+        int requestRevision = localVersionAtStart;
+        if (notifyOnError) _statusLabel.Text = "正在后台从磁盘刷新…";
+        try
+        {
+            var snapshot = await Task.Run(() => svc.ReadIndexSnapshotFromDisk());
+            bool hasRk = await Task.Run(VaultService.TryGetRecoveryKeyConfigured);
+            if (IsDisposed || Disposing || !ReferenceEquals(_svc, svc)) return;
+            // 若等待期间用户做了本地数据变更或切换了服务，直接丢弃过期快照
+            if (_itemsRevision != localVersionAtStart) return;
+            svc.ApplyIndexSnapshot(snapshot);
+            _hasRecoveryKey = hasRk;
+            _itemsRevision++;
+            _renderedRevision = -1;
+            RefreshList(false);
+            ScheduleContainerPresenceProbe();
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed && !Disposing && _itemsRevision == requestRevision)
+            {
+                _statusLabel.Text = "刷新未完成：" + ex.Message;
+                if (notifyOnError && Visible) Error("刷新未完成（已保留当前列表）：" + ex.Message);
+            }
+        }
+        finally { _manualRefreshRunning = false; }
+    }
+
+    /// <summary>F04：容器 File.Exists 移到后台分批探测，按 ContainerPath 缓存；搜索时直接查字典。</summary>
+    private void ScheduleContainerPresenceProbe()
+    {
+        try { _presenceCts?.Cancel(); } catch { }
+        _presenceCts?.Dispose();
+        _presenceCts = new CancellationTokenSource();
+        var token = _presenceCts.Token;
+        var snapshot = _svc.Items.Select(i => (i.Id, i.ContainerPath)).ToList();
+        int revAtStart = _itemsRevision;
+
+        _ = Task.Run(() =>
+        {
+            var results = new List<KeyValuePair<string, bool>>(snapshot.Count);
+            foreach (var (id, path) in snapshot)
+            {
+                if (token.IsCancellationRequested) return;
+                bool exists = false;
+                try { exists = File.Exists(path); } catch { exists = false; }
+                ContainerPresenceDiskQueriesForTest++;
+                results.Add(new KeyValuePair<string, bool>(path, exists));
+            }
+            if (token.IsCancellationRequested || IsDisposed || Disposing) return;
+            try
+            {
+                if (IsHandleCreated) BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed || token.IsCancellationRequested) return;
+                    // 若路径列表在探测期间变了，仅更新仍然匹配的 ContainerPath
+                    var stillCurrent = new HashSet<string>(_svc.Items.Select(i => i.ContainerPath), StringComparer.OrdinalIgnoreCase);
+                    bool changed = false;
+                    foreach (var kv in results)
+                    {
+                        if (!stillCurrent.Contains(kv.Key)) continue;
+                        if (!_containerPresence.TryGetValue(kv.Key, out bool old) || old != kv.Value)
+                        {
+                            _containerPresence[kv.Key] = kv.Value;
+                            changed = true;
+                        }
+                    }
+                    if (changed) { _presenceRevision++; RefreshList(false); }
+                }));
+            }
+            catch (Exception) { }
+        }, token);
+    }
+
+    private int CurrentRowCount => _list.VirtualMode ? _list.VirtualListSize : _list.Items.Count;
+
+    private List<ListViewItem> GetSelectedRows()
+    {
+        var list = new List<ListViewItem>();
+        if (_list.VirtualMode)
+        {
+            foreach (int idx in _list.SelectedIndices)
+                if (idx >= 0 && idx < _list.VirtualListSize) list.Add(_list.Items[idx]);
+        }
+        else
+        {
+            foreach (ListViewItem row in _list.SelectedItems) list.Add(row);
+        }
+        return list;
+    }
+
+    private void ClearListRows()
+    {
+        if (_list.VirtualMode)
+        {
+            _list.VirtualListSize = 0;
+            _virtualItems = new List<VaultItem>();
+            _virtualRowCache = Array.Empty<ListViewItem?>();
+        }
+        else _list.Items.Clear();
+        _renderedRevision = -1;
+    }
+
+    private ListViewItem BuildRow(VaultItem it)
+    {
+        string type = it.IsDirectory ? "文件夹" : "文件";
+        if (it.Protected) type += " · 密码";
+        bool? present = _containerPresence.TryGetValue(it.ContainerPath, out bool p) ? p : null;
+        string origText = present == false ? it.OriginalPath + "   [容器缺失]" : it.OriginalPath;
+        var row = new ListViewItem(new[] { it.Name, type, it.IsDirectory ? FormatSize(it.Size) + "*" : FormatSize(it.Size), origText,
+            it.HiddenAt.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), it.Note })
+        {
+            Tag = it, ToolTipText = it.OriginalPath
+        };
+        if (present == false) row.ForeColor = Theme.RowMissing;
+        return row;
+    }
+
+    private void OnRetrieveVirtualItem(object? sender, RetrieveVirtualItemEventArgs e)
+    {
+        if (e.ItemIndex < 0 || e.ItemIndex >= _virtualItems.Count) return;
+        var row = e.ItemIndex < _virtualRowCache.Length ? _virtualRowCache[e.ItemIndex] : null;
+        if (row == null)
+        {
+            row = BuildRow(_virtualItems[e.ItemIndex]);
+            if (e.ItemIndex < _virtualRowCache.Length) _virtualRowCache[e.ItemIndex] = row;
+        }
+        e.Item = row;
+    }
+
+    /// <summary>状态栏显示多选数量（单选或未选时不占地方）。</summary>
+    private void UpdateSelectionStatus()
+    {
+        int count = GetSelectedRows().Count;
+        _selLabel.Text = count > 1 ? $"已选 {count} 项" : "";
+        _selLabel.Visible = count > 1;
     }
 
     private VaultItem? Selected()
     {
-        if (_list.SelectedItems.Count == 0) return null;
-        return _list.SelectedItems[0].Tag as VaultItem;
+        var rows = GetSelectedRows();
+        return rows.Count == 0 ? null : rows[0].Tag as VaultItem;
     }
 
     /// <summary>Q-07：当前选中的全部条目（按列表顺序）。</summary>
     private List<VaultItem> SelectedItems() =>
-        _list.SelectedItems.Cast<ListViewItem>()
+        GetSelectedRows()
             .Select(i => i.Tag as VaultItem)
             .Where(i => i != null)
             .Select(i => i!)
@@ -869,7 +1290,7 @@ internal sealed class MainForm : Form
     {
         if (e.KeyCode == Keys.Enter) { OpenSelected(); e.Handled = true; }
         else if (e.KeyCode == Keys.Delete) { DeleteSelected(); e.Handled = true; }
-        else if (e.KeyCode == Keys.F5) { RefreshList(); e.Handled = true; }
+        else if (e.KeyCode == Keys.F5) { _ = RefreshFromDiskAsync(true); e.Handled = true; }
     }
 
     private async void OpenSelected()
@@ -931,21 +1352,11 @@ internal sealed class MainForm : Form
                 return;
             }
 
-            RefreshList();
+            RefreshAfterDataChange();
             bool renamed = result != null &&
                            !string.Equals(result.Path, item.OriginalPath, StringComparison.OrdinalIgnoreCase);
             _statusLabel.Text = renamed ? "已恢复（原位置占用，已改名）" : "已恢复：" + item.Name;
-
-            if (renamed)
-            {
-                // 自动改名是防覆盖的正确答案，但用户容易以为"恢复失败了"或"覆盖了原文件"
-                Info("已恢复，但原位置已有同名项目，所以放到了：\n" + result!.Path +
-                     "\n\n原同名项目没有被覆盖。确认内容无误后，可以自行改名或移动。");
-            }
-            else if (result != null && result.Warnings.Count > 0)
-            {
-                Info("已恢复，但有以下需要注意的事项：\n\n" + string.Join("\n", result.Warnings.Distinct()));
-            }
+            if (result != null) Info(FormatSingleRestoreResult(item.OriginalPath, result));
         }
         catch (Exception ex)
         {
@@ -968,10 +1379,8 @@ internal sealed class MainForm : Form
         if (!await EnsureContainerPresent(item, "删除")) return;
 
         if (MessageBox.Show(item.Protected
-                    ? $"确定彻底删除「{item.Name}」的密码保护文件？\n\n.fvlock 将进入回收站，数据不会恢复到原位置。" +
-                      "\n误删可在回收站把它还原，再用「从容器重建索引」找回。"
-                    : $"确定彻底删除「{item.Name}」？\n\n它将进入回收站，不会回到原位置。" +
-                      "\n误删可在回收站把 .fv 还原，再用「从容器重建索引」找回。",
+                    ? $"确定彻底删除「{item.Name}」的密码保护文件？\n\n.fvlock 将进入回收站，数据不会恢复到原位置。\n\n{RecycleBinRecoveryGuidance(true)}"
+                    : $"确定彻底删除「{item.Name}」？\n\n它将进入回收站，不会回到原位置。\n\n{RecycleBinRecoveryGuidance(false)}",
                 "彻底删除", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
             return;
 
@@ -979,8 +1388,8 @@ internal sealed class MainForm : Form
         {
             // 送回收站可能等待 shell，且要拿全局操作锁：放后台并显示进度，避免窗口假死
             await RunBusyAsync("正在删除到回收站…", () => _svc.DeleteForever(item));
-            RefreshList();
-            _statusLabel.Text = "已删除：" + item.Name;
+            RefreshAfterDataChange();
+            _statusLabel.Text = "已删除：" + item.Name + (item.Protected ? "（若从回收站还原，请先扫描并登记 .fvlock）" : "");
         }
         catch (Exception ex)
         {
@@ -1004,7 +1413,7 @@ internal sealed class MainForm : Form
         bool completed = await RunBusyProgressAsync("正在批量恢复…",
             (ct, status, _) => summary = _svc.RestoreMany(targets, status, ct));
 
-        RefreshList();
+        RefreshAfterDataChange();
         summary ??= new BatchSummary();
         if (!completed) summary.Cancelled = true;
         _statusLabel.Text = $"批量恢复：成功 {summary.Success} 项" +
@@ -1024,8 +1433,8 @@ internal sealed class MainForm : Form
         if (!await EnsureIndexReady()) return;
         if (MessageBox.Show(
                 $"确定彻底删除选中的 {targets.Count} 项？\n\n" +
-                "容器（.fv / .fvlock）会进入回收站，数据不会回到原位置。\n" +
-                "误删可在回收站还原，再用「从容器重建索引」找回。",
+                "容器（.fv / .fvlock）会进入回收站，数据不会回到原位置。\n\n" +
+                RecycleBinRecoveryGuidance(targets.Any(t => t.Protected)),
                 "批量删除", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
             return;
 
@@ -1033,7 +1442,7 @@ internal sealed class MainForm : Form
         bool completed = await RunBusyProgressAsync("正在批量删除…",
             (ct, status, _) => summary = _svc.DeleteMany(targets, status, ct));
 
-        RefreshList();
+        RefreshAfterDataChange();
         summary ??= new BatchSummary();
         if (!completed) summary.Cancelled = true;
         _statusLabel.Text = $"批量删除：成功 {summary.Success} 项" +
@@ -1104,7 +1513,7 @@ internal sealed class MainForm : Form
         try
         {
             await RunBusyAsync("正在移除失效记录…", () => _svc.PurgeMissing(item));
-            RefreshList();
+            RefreshAfterDataChange();
             _statusLabel.Text = "已移除失效记录：" + item.Name;
         }
         catch (Exception ex)
@@ -1139,7 +1548,7 @@ internal sealed class MainForm : Form
         {
             // 需要确认卷就绪并拿全局操作锁，放后台避免 UI 冻结
             await RunBusyAsync("正在移除失效记录…", () => _svc.PurgeMissing(item));
-            RefreshList();
+            RefreshAfterDataChange();
             _statusLabel.Text = "已移除失效记录：" + item.Name;
         }
         catch (Exception ex)
@@ -1190,7 +1599,8 @@ internal sealed class MainForm : Form
         {
             if (!_busy) _idle.Start();
         }
-        _rkLink.Visible = !VaultService.TryGetRecoveryKeyConfigured();
+        _hasRecoveryKey = VaultService.TryGetRecoveryKeyConfigured(); // 显式设置流程结束后更新缓存标志
+        _rkLink.Visible = !_hasRecoveryKey;
     }
 
     private async void ChangePassword()
@@ -1293,7 +1703,7 @@ internal sealed class MainForm : Form
             bool completed = await RunBusyCancellableAsync("正在扫描容器并从容器头恢复索引…",
                 (ct, progress) => result = _svc.RebuildFromContainers(progress, ct));
 
-            RefreshList();
+            RefreshAfterDataChange();
             if (!completed)
             {
                 _statusLabel.Text = "已取消索引重建";
@@ -1342,7 +1752,7 @@ internal sealed class MainForm : Form
             Info($"扫描完成：找到 {result.Found} 个 .fvlock，新登记 {result.Added} 个，" +
                  $"无法解密/损坏 {result.Corrupt} 个。\n\n" +
                  "登记后它们会参与改密轮换。若刚重建过索引，请再执行一次「从容器重建索引」把它们加入列表。");
-            RefreshList();
+            RefreshAfterDataChange();
         }
         catch (Exception ex)
         {
@@ -1418,7 +1828,7 @@ internal sealed class MainForm : Form
         {
             await RunBusyAsync("正在清理失效登记…", () =>
                 _svc.DiscardUnavailable(includeOffline, out records, out protectedEntries, out volumes));
-            RefreshList();
+            RefreshAfterDataChange();
             Info($"已移除索引记录 {records} 条、.fvlock 登记 {protectedEntries} 条、离线卷 {volumes} 个。\n\n" +
                  "这些容器不会再参与后续改密轮换。\n" +
                  "如果发现删错了，可用「工具 → 撤销上次清理」恢复登记。");
@@ -1457,7 +1867,7 @@ internal sealed class MainForm : Form
         try
         {
             var (restored, skipped) = _svc.UndoLastDiscard();
-            RefreshList();
+            RefreshAfterDataChange();
             if (restored == 0 && skipped == 0)
             {
                 Info("没有可撤销的清理记录。");
@@ -1491,7 +1901,7 @@ internal sealed class MainForm : Form
             Info($"已隔离 {quarantined} 个恢复日志。" +
                  (live > 0 ? $"\n跳过 {live} 个仍被其他 FolderVault 进程使用的日志。" : "") +
                  "\n\n现在可以正常改密；隔离文件在恢复日志目录，请人工核对后再决定是否删除。");
-            RefreshList();
+            RefreshAfterDataChange();
         }
         catch (Exception ex)
         {
@@ -1657,8 +2067,9 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>Q-17：编辑备注（只存本机索引，不写进容器）。</summary>
-    private void EditNote()
+    private async void EditNote()
     {
+        if (_noteSaving) { _statusLabel.Text = "上一条备注仍在保存，请稍候…"; return; }
         var item = Selected();
         if (item == null) { Info("请先选中一项。"); return; }
 
@@ -1667,19 +2078,47 @@ internal sealed class MainForm : Form
             item.Note ?? "", 200);
         if (note == null) return;
 
+        _noteSaving = true;
         try
         {
-            _svc.SetNote(item, note);
-            RefreshList();
+            // F05：备注写入放后台（SetNote 内部只改最新磁盘记录的 Note 字段），窗口不弹模态锁可正常重绘/关闭
+            _statusLabel.Text = "正在保存备注…";
+            await Task.Run(() => _svc.SetNote(item, note));
+            if (IsDisposed || Disposing) return;
+            _itemsRevision++;
+            _renderedRevision = -1;
+            RefreshList(false);
             _statusLabel.Text = string.IsNullOrWhiteSpace(note)
                 ? "已清除备注：" + item.Name
                 : "已保存备注：" + item.Name;
         }
         catch (Exception ex)
         {
-            Error(ex, "保存备注");
+            if (!IsDisposed) Error(ex, "保存备注");
         }
+        finally { _noteSaving = false; }
     }
+
+    /// <summary>U06：单项与批量一致的恢复结果格式——改名原因、最终路径与全部收尾告警同时呈现。</summary>
+    internal static string FormatSingleRestoreResult(string originalPath, RestoreResult result)
+    {
+        bool renamed = !string.Equals(result.Path, originalPath, StringComparison.OrdinalIgnoreCase);
+        var lines = new List<string>
+        {
+            renamed
+                ? "已恢复，但原位置已有同名项目，所以放到了：\n" + result.Path + "\n（原同名项目没有被覆盖。）"
+                : "已恢复完成，位置：\n" + result.Path
+        };
+        if (result.Warnings.Count > 0)
+            lines.Add("还需要注意以下事项（恢复已完成，但收尾未全部完成）：\n· " +
+                      string.Join("\n· ", result.Warnings.Distinct()));
+        return string.Join("\n\n", lines);
+    }
+
+    /// <summary>U07：区分 .fv 与 .fvlock 的回收站找回路径；.fvlock 删除时已注销台账，必须先扫描登记。</summary>
+    internal static string RecycleBinRecoveryGuidance(bool protectedItem) => protectedItem
+        ? "误删找回步骤：① 在回收站把 .fvlock 还原回原位置；② 在「工具 → 扫描并登记 .fvlock」选择它所在文件夹重新纳入台账；③ 若还需显示在主列表，再执行「从容器重建索引」（也可直接右键还原后的 .fvlock 选「取消加密」恢复原文件）。"
+        : "误删找回步骤：① 在回收站把 .fv 还原回原来的保险箱目录（不要改名）；② 执行「工具 → 从容器重建索引」找回列表记录。";
 
     private void ShowLockManager() => LockManagerForm.Show(this, _svc);
 
@@ -1691,7 +2130,7 @@ internal sealed class MainForm : Form
         {
             MoveVaultForm.Show(this, _svc, () =>
             {
-                RefreshList();
+                RefreshAfterDataChange();
                 _statusLabel.Text = "数据位置已更新";
             });
         }
@@ -1701,9 +2140,66 @@ internal sealed class MainForm : Form
         }
     }
 
+    private bool _uninstallExitApproved;
+
     private void ShowUninstall()
     {
-        if (UninstallForm.Run(this, _svc)) Close();
+        var (exitRequested, dataRemovalApproved) = UninstallForm.Run(this, _svc);
+        if (!exitRequested) return;
+        if (!dataRemovalApproved)
+        {
+            Close();
+            return;
+        }
+
+        // D04：删除计划晚于真正的退出决定。先在这里完成临时副本的保留/删除/取消选择：
+        // 取消退出 → 不创建计划、不启动清理器；选择保留 → 加入保护集合，绝不进入清理清单。
+        var open = VaultService.ListOwnOpenDirs();
+        var approved = new List<string>();
+        var protectedDirs = new List<string>();
+        if (open.Count > 0)
+        {
+            string list = string.Join("\n", open.Take(5)) + (open.Count > 5 ? "\n…" : "");
+            var choice = MessageBox.Show(
+                $"退出前还有 {open.Count} 个打开的临时副本：\n\n{list}\n\n" +
+                "是：保留副本并退出（清理器也不会删除它们）\n" +
+                "否：删除这些副本并退出\n" +
+                "取消：放弃退出和删除数据",
+                "确认卸载并删除数据", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button1);
+            if (choice == DialogResult.Cancel)
+            {
+                _statusLabel.Text = "已取消退出：保险箱配置与数据未删除。";
+                return;
+            }
+            if (choice == DialogResult.Yes)
+            {
+                VaultService.KeepOpenDirs(open);
+                protectedDirs.AddRange(open);
+            }
+            else approved.AddRange(open);
+        }
+
+        try
+        {
+            var plan = Uninstall.CreateRemovalPlan(Environment.ProcessId, Store.CurrentProcessStartTicks(),
+                AppPaths.Root, approved, protectedDirs);
+            if (!Uninstall.LaunchExternalCleaner(plan))
+            {
+                MessageBox.Show("无法启动退出后清理器，数据目录尚未删除。请关闭本程序后手动处理。\n" + AppPaths.Root,
+                    "清理未启动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("创建清理计划失败，未删除任何数据：" + ex.Message, "清理未启动",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        _uninstallExitApproved = true;
+        Close();
     }
 
     private static void ShowHelp()    {

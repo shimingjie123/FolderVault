@@ -5,6 +5,10 @@ namespace FolderVault;
 internal sealed partial class VaultService
 {
     // 职责：从容器重建索引、目录加固
+#if FOLDERVAULT_TESTHOOK
+    public static Action<string>? RebuildDirectoryHook = null;
+    public static Action<int>? RebuildScannedHook = null;
+#endif
     // ---------- 重建 ----------
 
     /// <summary>索引丢失时的兜底：扫描各固定磁盘的保险箱目录，从容器头重建记录。</summary>
@@ -15,28 +19,73 @@ internal sealed partial class VaultService
         Store.WithGlobalLock(() =>
         {
             EnsureCurrentConfig();
+            if (IndexUnreadable)
+                throw new InvalidOperationException("索引当前因权限或占用不可读，请先关闭占用程序并刷新重试，暂不执行覆盖重建。");
+
             var r = new RebuildResult();
             var cfg = LoadConfigWithLedger();
             bool cfgChanged = false;
 
-            try
+            if (!IndexMissing && !IndexDamaged) MergeDiskIndexForRewrite();
+            // O(1) 查重字典（F03）与按 ID 分组的扫描结果
+            var byId = new Dictionary<string, VaultItem>(StringComparer.OrdinalIgnoreCase);
+            foreach (var it in Items) byId[it.Id] = it;
+            var foundById = new Dictionary<string, List<(string Path, ContainerReadResult Read, bool Protected)>>(StringComparer.OrdinalIgnoreCase);
+
+            void CollectFound(string path, ContainerReadResult read, bool protectedItem)
             {
-                foreach (var scope in EnumerateVaultDirScopes(true))
+                string id = read.Meta!.Id;
+                if (!foundById.TryGetValue(id, out var list))
                 {
-                    ct.ThrowIfCancellationRequested();
+                    list = new List<(string, ContainerReadResult, bool)>();
+                    foundById[id] = list;
+                }
+                // 同一路径去重，不同目录副本分别保留供唯一性判断
+                if (!list.Any(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase)))
+                    list.Add((path, read, protectedItem));
+            }
 
-                    List<string> files;
-                    try
-                    {
-                        files = Directory.EnumerateFiles(scope.Path, "*.fv")
-                            .Where(IsContainerFile).ToList();
-                    }
-                    catch (Exception) { continue; }
+            foreach (var scope in EnumerateVaultDirScopes(true))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!Directory.Exists(scope.Path)) continue;
 
-                    foreach (var f in files)
+                IEnumerator<string>? enumerator = null;
+                try
+                {
+#if FOLDERVAULT_TESTHOOK
+                    RebuildDirectoryHook?.Invoke(scope.Path);
+#endif
+                    enumerator = Directory.EnumerateFiles(scope.Path, "*.fv").GetEnumerator();
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception)
+                {
+                    r.UnreadableDirectories++;
+                    Audit.Log("rebuild", "dir-unreadable");
+                    continue;
+                }
+
+                using (enumerator)
+                {
+                    while (true)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        // A-04：旧共用目录里属于其他账户的容器不是“损坏”，直接跳过
+                        ct.ThrowIfCancellationRequested(); // 逐项检查取消，末项也不会漏检
+                        bool hasNext;
+                        try { hasNext = enumerator.MoveNext(); }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception)
+                        {
+                            r.UnreadableDirectories++;
+                            Audit.Log("rebuild", "dir-enum-fail");
+                            break;
+                        }
+                        if (!hasNext) break;
+
+                        string f = enumerator.Current;
+                        if (!string.Equals(Path.GetExtension(f), ".fv", StringComparison.OrdinalIgnoreCase) ||
+                            !IsContainerFile(f)) continue;
+
                         if (!BelongsToCurrentUser(scope, f))
                         {
                             r.Foreign++;
@@ -44,10 +93,14 @@ internal sealed partial class VaultService
                         }
 
                         r.Scanned++;
+#if FOLDERVAULT_TESTHOOK
+                        RebuildScannedHook?.Invoke(r.Scanned);
+#endif
                         if (r.Scanned % 10 == 0) progress?.Report("已扫描 " + r.Scanned + " 个容器…");
 
                         ContainerReadResult read;
                         try { read = ContainerMeta.ReadBest(f, EncKey, MacKey, ct); }
+                        catch (OperationCanceledException) { throw; } // I05：取消绝不能计为损坏
                         catch (Exception)
                         {
                             r.Corrupt++;
@@ -58,124 +111,128 @@ internal sealed partial class VaultService
                         var meta = read.Meta;
                         if (!IsValidContainerMeta(meta, f))
                         {
-                            // 能解开但 OwnerKey 不属于当前账户：同样按“别人的容器”处理
-                            if (meta != null && !string.IsNullOrEmpty(meta.OwnerKey))
+                            if (meta != null && !string.IsNullOrEmpty(meta.OwnerKey)) r.Foreign++;
+                            else
                             {
-                                r.Foreign++;
-                                continue;
+                                r.Corrupt++;
+                                Audit.Log("rebuild", "corrupt-container");
                             }
-                            r.Corrupt++;
-                            Audit.Log("rebuild", "corrupt-container");
                             continue;
                         }
-
-                        if (Items.Any(x => string.Equals(x.Id, meta!.Id, StringComparison.OrdinalIgnoreCase)))
-                        {
-                            r.Skipped++;
-                            continue;
-                        }
-
-                        AddItem(new VaultItem
-                        {
-                            Id = meta!.Id,
-                            Name = meta.Name,
-                            OriginalPath = meta.OriginalPath,
-                            IsDirectory = meta.IsDirectory,
-                            Size = meta.Size,
-                            HiddenAt = meta.HiddenAt,
-                            ContainerPath = f,
-                            Sha256 = Convert.ToBase64String(read.FullHash),
-                            PayloadSha256 = read.PayloadHash.Length == 32
-                                ? Convert.ToBase64String(read.PayloadHash)
-                                : "",
-                            ManifestHash = meta.ManifestHash,
-                            PendingPath = ""
-                        });
-                        r.Added++;
-                    }
-                }
-
-                // 索引丢失后 .fvlock 不在 .fvaulthide 里；靠配置台账把它们补回来。
-                if (cfg?.ProtectedContainers != null)
-                {
-                    foreach (var entry in cfg.ProtectedContainers.ToList())
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        if (!File.Exists(entry.Path))
-                        {
-                            r.MissingProtected++;
-                            continue;
-                        }
-
-                        r.Scanned++;
-                        ContainerReadResult read;
-                        try { read = ContainerMeta.ReadBest(entry.Path, EncKey, MacKey, ct); }
-                        catch (Exception)
-                        {
-                            r.Corrupt++;
-                            Audit.Log("rebuild", "corrupt-protected");
-                            continue;
-                        }
-
-                        var meta = read.Meta;
-                        if (meta == null || !Guid.TryParseExact(meta.Id, "N", out _) ||
-                            string.IsNullOrWhiteSpace(meta.Name) ||
-                            string.IsNullOrWhiteSpace(meta.OriginalPath) ||
-                            !Path.IsPathFullyQualified(meta.OriginalPath) || meta.Size < 0)
-                        {
-                            r.Corrupt++;
-                            Audit.Log("rebuild", "corrupt-protected");
-                            continue;
-                        }
-
-                        if (!string.Equals(meta.Id, entry.Id, StringComparison.OrdinalIgnoreCase))
-                        {
-                            // 台账条目过期（例如文件被换成了另一个 .fvlock）：以容器头为准修正台账。
-                            EnsureLedger(cfg!);
-                            cfg!.ProtectedContainers.RemoveAll(x =>
-                                string.Equals(x.Id, entry.Id, StringComparison.OrdinalIgnoreCase) &&
-                                string.Equals(x.Path, entry.Path, StringComparison.OrdinalIgnoreCase));
-                            ConfigLedgerAdd(cfg, meta.Id, entry.Path);
-                            cfgChanged = true;
-                        }
-
-                        if (Items.Any(x => string.Equals(x.Id, meta.Id, StringComparison.OrdinalIgnoreCase)))
-                        {
-                            r.Skipped++;
-                            continue;
-                        }
-
-                        AddItem(new VaultItem
-                        {
-                            Id = meta.Id,
-                            Name = meta.Name,
-                            OriginalPath = meta.OriginalPath,
-                            IsDirectory = meta.IsDirectory,
-                            Size = meta.Size,
-                            HiddenAt = meta.HiddenAt,
-                            ContainerPath = entry.Path,
-                            Sha256 = Convert.ToBase64String(read.FullHash),
-                            PayloadSha256 = read.PayloadHash.Length == 32
-                                ? Convert.ToBase64String(read.PayloadHash)
-                                : "",
-                            ManifestHash = meta.ManifestHash,
-                            Protected = true,
-                            PendingPath = ""
-                        });
-                        r.Added++;
+                        CollectFound(f, read, false);
                     }
                 }
             }
-            catch (OperationCanceledException)
+
+            // 索引丢失后 .fvlock 不在保险箱目录里；靠配置台账把它们补回来。
+            if (cfg?.ProtectedContainers != null)
             {
-                // 取消时把已经扫描出的有效记录安全落盘，避免 UI 显示未提交的“幽灵记录”
-                if (r.Added > 0)
+                foreach (var entry in cfg.ProtectedContainers.ToList())
                 {
-                    try { Persist(allowCreateMissing: true); }
-                    catch (Exception) { r.Persisted = false; }
+                    ct.ThrowIfCancellationRequested();
+                    if (!File.Exists(entry.Path)) { r.MissingProtected++; continue; }
+
+                    r.Scanned++;
+                    if (r.Scanned % 10 == 0) progress?.Report("已扫描 " + r.Scanned + " 个容器…");
+                    ContainerReadResult read;
+                    try { read = ContainerMeta.ReadBest(entry.Path, EncKey, MacKey, ct); }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception)
+                    {
+                        r.Corrupt++;
+                        Audit.Log("rebuild", "corrupt-protected");
+                        continue;
+                    }
+
+                    var meta = read.Meta;
+                    if (meta == null || !Guid.TryParseExact(meta.Id, "N", out _) ||
+                        string.IsNullOrWhiteSpace(meta.Name) ||
+                        string.IsNullOrWhiteSpace(meta.OriginalPath) ||
+                        !Path.IsPathFullyQualified(meta.OriginalPath) || meta.Size < 0)
+                    {
+                        r.Corrupt++;
+                        Audit.Log("rebuild", "corrupt-protected");
+                        continue;
+                    }
+
+                    if (!string.Equals(meta.Id, entry.Id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        EnsureLedger(cfg!);
+                        cfg!.ProtectedContainers.RemoveAll(x =>
+                            string.Equals(x.Id, entry.Id, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(x.Path, entry.Path, StringComparison.OrdinalIgnoreCase));
+                        ConfigLedgerAdd(cfg, meta.Id, entry.Path);
+                        cfgChanged = true;
+                    }
+                    CollectFound(entry.Path, read, true);
                 }
+            }
+
+            // I04：只要有目录未能完整枚举，本次扫描结果就不是全量——绝不落盘，也保留 IndexMissing。
+            if (r.UnreadableDirectories > 0)
+            {
+                r.Persisted = false;
                 result = r;
-                throw;
+                throw new InvalidOperationException(
+                    "有 " + r.UnreadableDirectories + " 个保险箱目录因权限、占用或磁盘 I/O 错误无法读取，扫描结果不完整。" +
+                    "已保留原索引状态（未清空缺失标记、未写入部分结果）。请检查目录权限或接回磁盘后重试。");
+            }
+
+            // 在副本列表上合并结果：全部确认无误后一次原子提交，取消/失败不会在会话里留幽灵记录。
+            var working = new List<VaultItem>();
+            var workById = new Dictionary<string, VaultItem>(StringComparer.OrdinalIgnoreCase);
+            foreach (var it in Items)
+            {
+                var clone = CloneItem(it);
+                working.Add(clone);
+                workById[clone.Id] = clone;
+            }
+
+            foreach (var kv in foundById)
+            {
+                ct.ThrowIfCancellationRequested();
+                var candidates = kv.Value;
+                if (!workById.TryGetValue(kv.Key, out var existing))
+                {
+                    var first = candidates[0];
+                    var item = new VaultItem
+                    {
+                        Id = first.Read.Meta!.Id,
+                        Name = first.Read.Meta.Name,
+                        OriginalPath = first.Read.Meta.OriginalPath,
+                        IsDirectory = first.Read.Meta.IsDirectory,
+                        Size = first.Read.Meta.Size,
+                        HiddenAt = first.Read.Meta.HiddenAt,
+                        ContainerPath = first.Path,
+                        Sha256 = Convert.ToBase64String(first.Read.FullHash),
+                        PayloadSha256 = first.Read.PayloadHash.Length == 32 ? Convert.ToBase64String(first.Read.PayloadHash) : "",
+                        ManifestHash = first.Read.Meta.ManifestHash,
+                        Protected = first.Protected || first.Path.EndsWith(".fvlock", StringComparison.OrdinalIgnoreCase),
+                        PendingPath = ""
+                    };
+                    working.Add(item);
+                    workById[item.Id] = item;
+                    r.Added++;
+                    if (candidates.Count > 1) r.Skipped += candidates.Count - 1;
+                }
+                else if (!File.Exists(existing.ContainerPath) && !string.IsNullOrEmpty(existing.ContainerPath))
+                {
+                    // I06：已存在 ID 的旧路径失效，只在唯一新位置已核实时修正路径；备注原样保留。
+                    if (candidates.Count == 1)
+                    {
+                        existing.ContainerPath = candidates[0].Path;
+                        r.PathCorrected++;
+                    }
+                    else
+                    {
+                        r.AmbiguousPaths++;
+                        r.Skipped += candidates.Count;
+                    }
+                }
+                else
+                {
+                    r.Skipped += candidates.Count;
+                }
             }
 
             if (cfgChanged && cfg != null)
@@ -184,38 +241,48 @@ internal sealed partial class VaultService
                 catch (Exception) { Audit.Log("protected", "ledger-save-fail"); }
             }
 
-            // 一个容器都没恢复出来，但还有离线卷/找不到的 .fvlock：不能写空索引把“缺失”状态抹掉。
             bool offlineNow = HasOfflineKnownVolumes(cfg, out var offline);
-            if (IndexMissing && r.Added == 0 && (r.MissingProtected > 0 || offlineNow))
+            if (IndexMissing && r.Added == 0 && r.PathCorrected == 0 && (r.MissingProtected > 0 || offlineNow || r.AmbiguousPaths > 0))
             {
                 r.Persisted = false;
                 result = r;
                 string extra = offlineNow
                     ? "以下曾用过的磁盘当前离线：" + string.Join("、", offline)
+                    : r.AmbiguousPaths > 0 ? "存在同 ID 多个候选位置的记录需人工选择。"
                     : "台账中有 " + r.MissingProtected + " 个 .fvlock 当前找不到。";
                 throw new InvalidOperationException(
-                    "没有从容器恢复出任何记录。" + extra +
-                    "\n索引保持缺失状态，请接回磁盘/找回文件后再重建，以免旧记录被空索引覆盖。");
+                    "没有足够依据完成全量重建。" + extra +
+                    "\n索引保持缺失状态，请接回磁盘/找回文件或确认多副本后重试，以免旧记录被不完整索引覆盖。");
             }
 
-            if (r.Added > 0 || IndexMissing)
+            if (r.Added > 0 || r.PathCorrected > 0 || IndexMissing || IndexDamaged || _forceIndexRewrite)
             {
-                try { Persist(allowCreateMissing: true); }
-                catch (Exception)
-                {
-                    r.Persisted = false;
-                    result = r;
-                    throw;
-                }
+                Store.WithIndexLock(() => Store.SaveIndexSnapshot(working, EncKey, MacKey));
+                Items.Clear();
+                Items.AddRange(working);
+                _dirty.Clear();
+                _removed.Clear();
+                _forceIndexRewrite = false;
+                IndexMissing = false;
+                IndexDamaged = false;
+                IndexUnreadable = false;
             }
 
             result = r;
             Audit.Log("rebuild", "scanned=" + r.Scanned + "|added=" + r.Added +
-                                 "|corrupt=" + r.Corrupt + "|foreign=" + r.Foreign +
+                                 "|corrected=" + r.PathCorrected + "|corrupt=" + r.Corrupt + "|foreign=" + r.Foreign +
                                  "|missing-protected=" + r.MissingProtected);
         });
         return result!;
     }
+
+    private static VaultItem CloneItem(VaultItem x) => new()
+    {
+        Id = x.Id, Name = x.Name, OriginalPath = x.OriginalPath, IsDirectory = x.IsDirectory,
+        Size = x.Size, HiddenAt = x.HiddenAt, ContainerPath = x.ContainerPath, Sha256 = x.Sha256,
+        PayloadSha256 = x.PayloadSha256, ManifestHash = x.ManifestHash, Protected = x.Protected,
+        PendingPath = x.PendingPath, Note = x.Note
+    };
 
     public int RebuildFromContainers(out int scanned)
     {
@@ -239,7 +306,9 @@ internal sealed partial class VaultService
         try
         {
             string containerDir = Path.GetFullPath(Path.GetDirectoryName(containerPath)!);
-            foreach (var dir in AppPaths.VaultDirsFor(meta.OriginalPath))
+            foreach (var dir in AppPaths.VaultDirsFor(meta.OriginalPath)
+                         .Concat(AppPaths.RootHistory.Select(r => Path.Combine(r, AppPaths.UserVaultDirName)))
+                         .Concat(AppPaths.RootHistory.Select(r => Path.Combine(r, AppPaths.VaultDirName))))
             {
                 if (string.Equals(containerDir, Path.GetFullPath(dir), StringComparison.OrdinalIgnoreCase))
                 {

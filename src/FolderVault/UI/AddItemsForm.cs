@@ -14,10 +14,10 @@ internal sealed class AddItemsForm : Form
     private readonly List<string> _paths = new();
     private readonly List<string> _skipped = new();
     private readonly List<Label> _wrap = new();
-    private readonly ListView _list = new();
+    private readonly UiListView _list = new();
     private readonly Label _count = new();
     private readonly Label _hint = new();
-    private readonly Button _start = new();
+    private readonly UiButton _start = new();
     private readonly RadioButton _modeHide = new();
     private readonly RadioButton _modeProtect = new();
     private readonly RadioButton _modeLock = new();
@@ -33,9 +33,8 @@ internal sealed class AddItemsForm : Form
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(780, 660);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
         AllowDrop = true;
         DragEnter += OnDragEnter;
         DragDrop += OnDragDrop;
@@ -45,8 +44,8 @@ internal sealed class AddItemsForm : Form
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 8,
-            Padding = new Padding(18, 14, 18, 12),
-            BackColor = Color.White
+            Padding = new Padding(20, 16, 20, 14),
+            BackColor = Theme.Bg
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         for (int i = 0; i < 8; i++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -56,18 +55,20 @@ internal sealed class AddItemsForm : Form
         {
             Text = "添加到保险箱",
             AutoSize = true,
-            Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(32, 32, 32),
-            Margin = new Padding(0, 0, 0, 2)
+            Font = Theme.Ui(14F, FontStyle.Bold),
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 0, 0, 4)
         };
 
         var step1 = new Label
         {
             Text = "第 1 步 · 选择要处理的文件或文件夹",
             AutoSize = true,
-            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(60, 60, 60),
-            Margin = new Padding(0, 8, 0, 6)
+            Font = Theme.Heading,
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 12, 0, 6)
         };
 
         var pickRow = new TableLayoutPanel
@@ -95,7 +96,7 @@ internal sealed class AddItemsForm : Form
         pickButtons.Controls.Add(SmallButton("清空", ClearAll));
 
         _count.AutoSize = true;
-        _count.ForeColor = Color.FromArgb(110, 110, 110);
+        _count.ForeColor = Theme.TextSecondary;
         _count.Anchor = AnchorStyles.Right;
         _count.Margin = new Padding(8, 11, 0, 0);
         _count.Text = "共 0 项";
@@ -103,6 +104,7 @@ internal sealed class AddItemsForm : Form
         pickRow.Controls.Add(pickButtons, 0, 0);
         pickRow.Controls.Add(_count, 1, 0);
 
+        Theme.StyleList(_list, 28);
         _list.View = View.Details;
         _list.Dock = DockStyle.Fill;
         _list.FullRowSelect = true;
@@ -119,7 +121,7 @@ internal sealed class AddItemsForm : Form
         _list.Resize += (_, _) => SizeColumns();
 
         _hint.AutoSize = true;
-        _hint.ForeColor = Color.FromArgb(120, 120, 120);
+        _hint.ForeColor = Theme.TextMuted;
         _hint.Margin = new Padding(0, 2, 0, 8);
         _wrap.Add(_hint);
 
@@ -127,9 +129,10 @@ internal sealed class AddItemsForm : Form
         {
             Text = "第 2 步 · 要对它们做什么？",
             AutoSize = true,
-            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(60, 60, 60),
-            Margin = new Padding(0, 6, 0, 2)
+            Font = Theme.Heading,
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 10, 0, 4)
         };
 
         var options = new TableLayoutPanel
@@ -147,7 +150,9 @@ internal sealed class AddItemsForm : Form
         foreach (var radio in new[] { _modeHide, _modeProtect, _modeLock })
         {
             radio.AutoSize = true;
-            radio.ForeColor = Color.FromArgb(40, 40, 40);
+            radio.ForeColor = Theme.Text;
+            radio.Font = Theme.Body;
+            radio.BackColor = Color.Transparent;
             radio.Margin = new Padding(0, 4, 0, 0);
         }
         _modeHide.Text = "隐藏到保险箱（推荐）";
@@ -178,6 +183,11 @@ internal sealed class AddItemsForm : Form
             Text = "隐藏的文件在哪？怎么找回？",
             AutoSize = true,
             Anchor = AnchorStyles.Left,
+            BackColor = Color.Transparent,
+            LinkColor = Theme.Accent,
+            ActiveLinkColor = Theme.AccentPressed,
+            VisitedLinkColor = Theme.Accent,
+            LinkBehavior = LinkBehavior.HoverUnderline,
             Margin = new Padding(0, 11, 0, 0)
         };
         guide.LinkClicked += (_, _) => GuideForm.Show(this, null);
@@ -190,18 +200,14 @@ internal sealed class AddItemsForm : Form
             Margin = new Padding(0)
         };
         _start.Text = "开始处理（0 项）";
-        _start.AutoSize = true;
-        _start.MinimumSize = new Size(130, 32);
+        _start.Kind = UiButtonKind.Primary;
+        _start.MinimumSize = new Size(140, 34);
         _start.Margin = new Padding(0, 0, 8, 0);
         _start.Enabled = false;
         _start.Click += (_, _) => Accept();
-        var cancel = new Button
-        {
-            Text = "取消",
-            AutoSize = true,
-            MinimumSize = new Size(88, 32),
-            DialogResult = DialogResult.Cancel
-        };
+        var cancel = Theme.Button("取消", UiButtonKind.Secondary);
+        cancel.MinimumSize = new Size(88, 34);
+        cancel.DialogResult = DialogResult.Cancel;
         actions.Controls.Add(_start);
         actions.Controls.Add(cancel);
 
@@ -266,23 +272,20 @@ internal sealed class AddItemsForm : Form
         {
             Text = text,
             AutoSize = true,
-            ForeColor = Color.FromArgb(90, 90, 90),
-            Margin = new Padding(22, 0, 0, 4)
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent,
+            Margin = new Padding(22, 0, 0, 5)
         };
         _wrap.Add(label);
         return label;
     }
 
-    private static Button SmallButton(string text, Action handler)
+    private static UiButton SmallButton(string text, Action handler)
     {
-        var b = new Button
-        {
-            Text = text,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(56, 30),
-            Margin = new Padding(0, 2, 8, 2)
-        };
+        var b = Theme.Button(text, UiButtonKind.Secondary);
+        b.MinimumSize = new Size(64, 32);
+        b.Padding = new Padding(10, 0, 10, 0);
+        b.Margin = new Padding(0, 2, 8, 2);
         b.Click += (_, _) => handler();
         return b;
     }
@@ -421,14 +424,14 @@ internal sealed class AddItemsForm : Form
 
     private void UpdateHint()
     {
-        _hint.ForeColor = Color.FromArgb(120, 120, 120);
+        _hint.ForeColor = Theme.TextMuted;
         if (_skipped.Count == 0)
         {
             _hint.Text = "提示：也可以直接把文件或文件夹拖进这个窗口；支持一次处理多项。";
             return;
         }
 
-        _hint.ForeColor = Color.Firebrick;
+        _hint.ForeColor = Theme.Danger;
         string list = string.Join("；", _skipped.Take(3));
         if (_skipped.Count > 3) list += "…";
         _hint.Text = "已跳过 " + _skipped.Count + " 项：" + list;

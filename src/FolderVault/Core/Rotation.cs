@@ -33,8 +33,14 @@ internal sealed class RotationManifest
     public int RkKdfIterations { get; set; }
     public string RkWrappedSecret { get; set; } = "";
 
-    /// <summary>Q-02：用户明确放弃轮换的容器数量（只留痕，不记录路径）。</summary>
+    /// <summary>Q-02：用户明确放弃轮换的容器数量（只留痕，不记录明文路径）。</summary>
     public int AbandonedCount { get; set; }
+
+    /// <summary>固定应处理集合（Required/Abandoned 路径列表），用新数据密钥加密后 Base64，绝不落明文路径。</summary>
+    public string ProgressEncrypted { get; set; } = "";
+    /// <summary>已用新数据密钥封好的防误删锁台账字节（Base64），与配置切换在同一事务中应用。</summary>
+    public string LockLedgerNew { get; set; } = "";
+    public bool HasLockLedger { get; set; }
 
     private static readonly JsonSerializerOptions Opts = new() { WriteIndented = false };
     public static string FilePath => Path.Combine(AppPaths.Root, "rotate.json");
@@ -211,31 +217,55 @@ internal sealed class RotationManifest
         string.Equals(cfg.Salt, m.NewSalt, StringComparison.Ordinal) &&
         string.Equals(cfg.WrappedKey, m.NewWrappedKey, StringComparison.Ordinal);
 
-    public VaultConfig ToConfig(VaultConfig previous) => new()
+    public VaultConfig ToConfig(VaultConfig previous)
     {
-        Version = 4,
-        Salt = NewSalt,
-        WrappedKey = NewWrappedKey,
-        KdfIterations = NewKdfIterations,
-        ConfigId = NewConfigId,
-        KnownVolumes = previous.KnownVolumes ?? new List<string>(),
-        ProtectedContainers = previous.ProtectedContainers == null
-            ? new List<ProtectedEntry>()
-            : previous.ProtectedContainers
-                .Select(x => new ProtectedEntry { Id = x.Id, Path = x.Path })
-                .ToList(),
-        QaSalt = QaSalt,
-        QaKdfIterations = QaKdfIterations,
-        QaQuestionIds = QaQuestionIds == null ? new List<int>() : new List<int>(QaQuestionIds),
-        QaWrappedSecret = QaWrappedSecret,
-        SecretWrappedByDataKey = SecretWrappedByDataKey,
-        DataKeyWrappedBySecret = DataKeyWrappedBySecret,
-        RkSalt = RkSalt,
-        RkKdfIterations = RkKdfIterations,
-        RkWrappedSecret = RkWrappedSecret,
-        RkCreatedAt = previous.RkCreatedAt,
-        CreatedAt = previous.CreatedAt
-    };
+        var cfg = new VaultConfig
+        {
+            Version = 4,
+            Salt = NewSalt,
+            WrappedKey = NewWrappedKey,
+            KdfIterations = NewKdfIterations,
+            ConfigId = NewConfigId,
+            KnownVolumes = previous.KnownVolumes ?? new List<string>(),
+            ProtectedContainers = previous.ProtectedContainers == null
+                ? new List<ProtectedEntry>()
+                : previous.ProtectedContainers
+                    .Select(x => new ProtectedEntry { Id = x.Id, Path = x.Path })
+                    .ToList(),
+            QaSalt = QaSalt,
+            QaKdfIterations = QaKdfIterations,
+            QaQuestionIds = QaQuestionIds == null ? new List<int>() : new List<int>(QaQuestionIds),
+            QaWrappedSecret = QaWrappedSecret,
+            SecretWrappedByDataKey = SecretWrappedByDataKey,
+            DataKeyWrappedBySecret = DataKeyWrappedBySecret,
+            RkSalt = RkSalt,
+            RkKdfIterations = RkKdfIterations,
+            RkWrappedSecret = RkWrappedSecret,
+            RkCreatedAt = previous.RkCreatedAt,
+            CreatedAt = previous.CreatedAt
+        };
+        Store.CopyLocationFields(previous, cfg);
+        return cfg;
+    }
+
+    internal sealed class ProgressSet
+    {
+        public List<string> Required { get; set; } = new();
+        public List<string> Abandoned { get; set; } = new();
+    }
+
+    public void SetProgress(ProgressSet set, byte[] encKey, byte[] macKey)
+    {
+        ProgressEncrypted = Convert.ToBase64String(Crypto.EncryptBytes(
+            JsonSerializer.SerializeToUtf8Bytes(set), encKey, macKey));
+    }
+
+    public ProgressSet GetProgress(byte[] encKey, byte[] macKey)
+    {
+        if (string.IsNullOrEmpty(ProgressEncrypted)) return new ProgressSet();
+        byte[] json = Crypto.DecryptBytes(Convert.FromBase64String(ProgressEncrypted), encKey, macKey);
+        return JsonSerializer.Deserialize<ProgressSet>(json) ?? new ProgressSet();
+    }
 }
 
 /// <summary>Q-02：改密预检结果（只读，不改动任何数据）。</summary>
@@ -301,9 +331,9 @@ internal sealed partial class VaultService
 
         // 轮换期间不能有未处理的日志：日志是用旧密钥加密的，留到轮换后就读不出来了
         RecoverAllCore();
-        if (HasJournalFiles())
+        if (HasJournalFiles() || MoveJournal.Exists)
             throw new InvalidOperationException(
-                "存在无法自动处理的隐藏/恢复日志，已拒绝改密。请先在主界面确认并处理这些记录，以免丢失数据。");
+                "存在未完成的隐藏/恢复日志或数据位置搬迁（move.plan），已拒绝改密。请先完成或处理这些记录，确保现场一致后再改密。");
 
         var baseCfg = LoadConfigWithLedger();
 
@@ -325,7 +355,17 @@ internal sealed partial class VaultService
         var abandonedSet = new HashSet<string>(
             (abandoned ?? Array.Empty<string>()).Where(p => !string.IsNullOrWhiteSpace(p)),
             StringComparer.OrdinalIgnoreCase);
-        var undecryptable = FindUndecryptableContainers(ct);
+        // 只清点这一次：该精确清单会持久化进轮换清单，预检、执行和崩溃续做共用同一集合（R02）
+        var preflightWarnings = new List<string>();
+        List<string> requiredContainers = CollectRotationContainers(preflightWarnings);
+        var undecryptable = new List<string>();
+        foreach (string path in requiredContainers)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!File.Exists(path))
+                throw new IOException("改密清点过程中容器变得不可用：" + path + "。已中止改密，未改动任何配置。");
+            if (!CanOpenWith(path, EncKey, MacKey, ct)) undecryptable.Add(path);
+        }
         var unconfirmed = undecryptable.Where(p => !abandonedSet.Contains(p)).ToList();
         if (unconfirmed.Count > 0)
             throw new UndecryptableContainersException(unconfirmed);
@@ -389,6 +429,17 @@ internal sealed partial class VaultService
         byte[] newEnc = newDataKey[..32];
         byte[] newMac = newDataKey[32..];
 
+        // 严格加载锁台账：文件存在但解不开时抛异常，绝不带着空台账进入轮换（L01）
+        var lockSnapshot = LockLedger.LoadStrict(oldEnc, oldMac);
+        manifest.HasLockLedger = lockSnapshot.Count > 0 || File.Exists(LockLedger.FilePath);
+        manifest.LockLedgerNew = Convert.ToBase64String(Crypto.EncryptBytes(
+            JsonSerializer.SerializeToUtf8Bytes(lockSnapshot), newEnc, newMac));
+        manifest.SetProgress(new RotationManifest.ProgressSet
+        {
+            Required = requiredContainers,
+            Abandoned = requiredContainers.Where(p => abandonedSet.Contains(p)).ToList()
+        }, newEnc, newMac);
+
         if (qaSecret != null)
         {
             // 恢复秘密不变：分别用新数据密钥和恢复秘密重新包裹对方
@@ -416,10 +467,11 @@ internal sealed partial class VaultService
 
         try
         {
-            var rotateWarnings = RotateAllContainers(oldEnc, oldMac, newEnc, newMac, progress, abandonedSet, ct);
+            var rotateWarnings = RotateAllContainers(manifest, oldEnc, oldMac, newEnc, newMac, progress, ct);
 
-            // 容器全部轮换后，再用新密钥重写索引
-            Store.WithIndexLock(() => Store.SaveIndex(Items, newEnc, newMac));
+            // 容器全部轮换并核验后，同步用新密钥重封锁台账，再用新密钥写主备一致的全量索引快照
+            ApplyRotatedLockLedger(manifest, newEnc, newMac, ct);
+            Store.WithIndexLock(() => Store.SaveIndexSnapshot(Items, newEnc, newMac));
 
             // 最后切换配置；SaveConfig 会先写同内容备份，旧包裹密钥不会再留在磁盘上。
             // Q-03：配置已切到新密钥，台账必须用新数据密钥加密（此时 EncKey 还是旧的）。
@@ -536,9 +588,8 @@ internal sealed partial class VaultService
     {
         var result = new List<string>();
         var warnings = new List<string>();
-        List<string> containers;
-        try { containers = CollectRotationContainers(warnings); }
-        catch (Exception) { return result; }
+        // 清点失败必须抛给调用方阻断改密，不能返回空列表伪装成“没有坏容器”（R02）
+        List<string> containers = CollectRotationContainers(warnings);
 
         foreach (var c in containers)
         {
@@ -621,22 +672,27 @@ internal sealed partial class VaultService
 
         foreach (var scope in EnumerateVaultDirScopes(true))
         {
+            if (!Directory.Exists(scope.Path)) continue; // 目录确实不存在（卷在线已核实）才为空
             try
             {
+#if FOLDERVAULT_TESTHOOK
+                RotationEnumerateHook?.Invoke(scope.Path);
+#endif
                 foreach (var f in Directory.EnumerateFiles(scope.Path, "*.fv"))
                 {
-                    // Windows 的 *.fv 通配会通过 8.3 短名误匹配 .fvlock，这里按扩展名精确过滤
                     if (!string.Equals(Path.GetExtension(f), ".fv", StringComparison.OrdinalIgnoreCase))
                         continue;
-                    // A-04：旧共用目录里其他账户的容器不归我轮换，也不能因为“解不开”而阻断我的改密
                     if (!BelongsToCurrentUser(scope, f))
                         continue;
+                    if (!File.Exists(f))
+                        throw new IOException("清点时容器刚消失：" + f);
                     containers.Add(f);
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 warnings.Add("无法枚举保险箱目录：" + scope.Path);
+                throw new IOException("无法完整清点保险箱目录（" + scope.Path + "），已阻止改密，避免漏掉旧密钥容器。请检查目录权限、占用或磁盘状态后重试。", ex);
             }
         }
 
@@ -645,28 +701,42 @@ internal sealed partial class VaultService
         return list;
     }
 
-    /// <summary>把所有能找到的容器从旧密钥重加密到新密钥；已在新密钥下的容器自动跳过。</summary>
-    private List<string> RotateAllContainers(byte[] oldEnc, byte[] oldMac, byte[] newEnc, byte[] newMac,
-        IProgress<string>? progress, HashSet<string>? abandoned = null, CancellationToken ct = default)
+#if FOLDERVAULT_TESTHOOK
+    public static Action<string>? RotationEnumerateHook = null;
+#endif
+
+    /// <summary>
+    /// 按清单中持久化的固定集合逐项轮换（续做也是同一集合，不重新扫描猜测完成）。
+    /// 已完成（已可用新密钥打开）的容器幂等跳过；任何未放弃容器缺失或轮换失败立即中止，绝不切换配置。
+    /// </summary>
+    private List<string> RotateAllContainers(RotationManifest manifest,
+        byte[] oldEnc, byte[] oldMac, byte[] newEnc, byte[] newMac,
+        IProgress<string>? progress, CancellationToken ct)
     {
         var warnings = new List<string>();
-        var containers = CollectRotationContainers(warnings);
+        var set = manifest.GetProgress(newEnc, newMac);
+        var containers = set.Required.Count > 0 || manifest.ProgressEncrypted.Length > 0
+            ? set.Required
+            : CollectRotationContainers(warnings); // 仅兼容极早期无集合字段的清单
+        var abandonedSet = new HashSet<string>(set.Abandoned, StringComparer.OrdinalIgnoreCase);
 
+        // 预检之后、动手之前再确认清单非空时全部容器可定位（已用新密钥完成的除外）
+        int total = containers.Count;
         int index = 0;
         foreach (var container in containers)
         {
             ct.ThrowIfCancellationRequested();
             index++;
-            progress?.Report("正在轮换密钥 " + index + "/" + containers.Count + "…");
-            if (!File.Exists(container)) continue;
+            progress?.Report("正在轮换密钥 " + index + "/" + total + "…");
 
-            if (abandoned != null && abandoned.Contains(container))
+            if (abandonedSet.Contains(container))
             {
-                // Q-02：用户已明确放弃；跳过但必须留在结果里告知
                 warnings.Add("已按你的确认放弃轮换（改密后无法再打开）：" + container);
                 Audit.Log("rotate", "abandoned-container");
                 continue;
             }
+            if (!File.Exists(container))
+                throw new FileNotFoundException("应轮换容器当前不可见，改密已中止且配置未切换。请恢复容器可访问后重新用原密码启动续做。", container);
 
             try
             {
@@ -674,16 +744,34 @@ internal sealed partial class VaultService
 #if FOLDERVAULT_TESTHOOK
                 RotationContainerDone?.Invoke(container);
 #endif
+                if (!CanOpenWith(container, newEnc, newMac, ct))
+                    throw new CryptographicException("轮换后复核容器新密钥不可读。");
             }
-            catch (CryptographicException)
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
             {
-                // 预检已拦截"解不开"的容器；这里只可能是轮换过程中新出现的损坏
-                warnings.Add("容器已损坏，未能轮换：" + container);
-                Audit.Log("rotate", "corrupt-container");
+                Audit.Log("rotate", "container-fail|" + ex.GetType().Name);
+                throw new IOException("容器轮换失败（" + Path.GetFileName(container) + "）：" + ex.Message +
+                                      "。配置未切换到新密码；请保留 rotate.json，处理该容器后使用原主密码重启续做。", ex);
             }
         }
 
         return warnings;
+    }
+
+    private static void ApplyRotatedLockLedger(RotationManifest manifest, byte[] newEnc, byte[] newMac,
+        CancellationToken ct)
+    {
+        if (!manifest.HasLockLedger || string.IsNullOrEmpty(manifest.LockLedgerNew)) return;
+        ct.ThrowIfCancellationRequested();
+        // LockLedgerNew 保存的就是 Crypto.EncryptBytes(JSON) 的结果，与 locks.bin 文件字节格式完全一致
+        byte[] sealedFile = Convert.FromBase64String(manifest.LockLedgerNew);
+        var expected = JsonSerializer.Deserialize<List<LockEntry>>(
+            Crypto.DecryptBytes(sealedFile, newEnc, newMac)) ?? new List<LockEntry>();
+        Store.WriteAtomic(LockLedger.FilePath, sealedFile);
+        var verify = LockLedger.LoadStrict(newEnc, newMac);
+        if (verify.Count != expected.Count)
+            throw new IOException("防误删锁台账轮换后复核数量不一致，已暂停切换配置。");
     }
 
     private static void RotateOneContainer(string container, byte[] oldEnc, byte[] oldMac,

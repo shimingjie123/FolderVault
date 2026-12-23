@@ -23,8 +23,15 @@ internal sealed partial class VaultService
         HasSecurityQuestions(cfg) || HasRecoveryKey(cfg);
 
     /// <summary>未解锁时查询"是否设置过恢复密钥"（只读配置，不需要密码）。</summary>
+#if FOLDERVAULT_TESTHOOK
+    public static int RecoveryKeyConfigReadCount = 0;
+#endif
+
     public static bool TryGetRecoveryKeyConfigured()
     {
+#if FOLDERVAULT_TESTHOOK
+        RecoveryKeyConfigReadCount++;
+#endif
         try { return HasRecoveryKey(Store.LoadConfig(out _)); }
         catch (Exception) { return false; }
     }
@@ -254,6 +261,7 @@ internal sealed partial class VaultService
             RkCreatedAt = cfg.RkCreatedAt,
             CreatedAt = cfg.CreatedAt
         };
+        Store.CopyLocationFields(cfg, updated);
         Store.SaveConfig(updated);
 
         return TryUnlockCore(newPassword)

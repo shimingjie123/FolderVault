@@ -829,6 +829,14 @@ internal static class Store
             throw new InvalidDataException("配置中的恢复密钥缺少数据密钥包裹记录。");
     }
 
+    /// <summary>改密、KDF 升级、密保/恢复密钥重置等重建配置对象时必须完整继承的位置字段。</summary>
+    public static void CopyLocationFields(VaultConfig source, VaultConfig target)
+    {
+        target.VaultRoot = source.VaultRoot ?? "";
+        target.VaultRootSerial = source.VaultRootSerial ?? "";
+        target.VaultRoots = (source.VaultRoots ?? new List<string>()).ToList();
+    }
+
     public static void SaveConfig(VaultConfig cfg)
     {
         AppPaths.EnsureRoot();
@@ -858,17 +866,14 @@ internal static class Store
         try
         {
             var backup = ReadConfig(AppPaths.ConfigBackup);
-            bool ledgerSame;
-            if (string.IsNullOrEmpty(backup.ProtectedLedger))
-            {
-                ledgerSame = cfg.ProtectedContainers.Count == 0 &&
-                             (backup.LegacyProtectedContainers?.Count ?? 0) == 0;
-            }
-            else
-            {
-                var backupLedger = OpenLedger(backup.ProtectedLedger, encKey, macKey);
-                ledgerSame = SameProtectedEntries(backupLedger, cfg.ProtectedContainers);
-            }
+            // R06/R05：不假设调用方已事先把加密台账解到 cfg.ProtectedContainers；主、备分别按自身格式取真实条目列表。
+            var mainEntries = !string.IsNullOrEmpty(cfg.ProtectedLedger)
+                ? OpenLedger(cfg.ProtectedLedger, encKey, macKey)
+                : (cfg.LegacyProtectedContainers ?? cfg.ProtectedContainers ?? new List<ProtectedEntry>());
+            var backupEntries = !string.IsNullOrEmpty(backup.ProtectedLedger)
+                ? OpenLedger(backup.ProtectedLedger, encKey, macKey)
+                : (backup.LegacyProtectedContainers ?? backup.ProtectedContainers ?? new List<ProtectedEntry>());
+            bool ledgerSame = SameProtectedEntries(backupEntries, mainEntries);
 
             return backup.Version == cfg.Version &&
                    backup.KdfIterations == cfg.KdfIterations &&
@@ -886,12 +891,30 @@ internal static class Store
                        StringComparison.Ordinal) &&
                    string.Equals(backup.DataKeyWrappedBySecret, cfg.DataKeyWrappedBySecret,
                        StringComparison.Ordinal) &&
+                   string.Equals(NormalizePathForCompare(backup.VaultRoot), NormalizePathForCompare(cfg.VaultRoot),
+                       StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(backup.VaultRootSerial ?? "", cfg.VaultRootSerial ?? "",
+                       StringComparison.OrdinalIgnoreCase) &&
+                   SamePathSet(backup.VaultRoots, cfg.VaultRoots) &&
+                   SamePathSet(backup.KnownVolumes, cfg.KnownVolumes) &&
                    ledgerSame;
         }
         catch (Exception)
         {
             return false;
         }
+    }
+
+    private static string NormalizePathForCompare(string? path) =>
+        string.IsNullOrWhiteSpace(path) ? "" : AppPaths.NormalizeRootPublic(path);
+
+    private static bool SamePathSet(IEnumerable<string>? a, IEnumerable<string>? b)
+    {
+        var sa = new HashSet<string>((a ?? Array.Empty<string>())
+            .Select(NormalizePathForCompare).Where(x => x.Length > 0), StringComparer.OrdinalIgnoreCase);
+        var sb = new HashSet<string>((b ?? Array.Empty<string>())
+            .Select(NormalizePathForCompare).Where(x => x.Length > 0), StringComparer.OrdinalIgnoreCase);
+        return sa.SetEquals(sb);
     }
 
     private static bool SameIds(List<int>? a, List<int>? b)
@@ -991,12 +1014,36 @@ internal static class Store
     /// 读取主索引与备份，取代际较新的一个；主索引损坏时自动回退。
     /// 只有“备份实际读取成功”后才置 usedBackup。读出的状态再叠加 WAL 增量。
     /// </summary>
-    public static List<VaultItem> LoadIndex(byte[] encKey, byte[] macKey, out bool usedBackup)
+    public static List<VaultItem> LoadIndex(byte[] encKey, byte[] macKey, out bool usedBackup) =>
+        LoadIndexState(encKey, macKey, out usedBackup).Items;
+
+    internal sealed class WalReplayInfo
+    {
+        public long LastGeneration { get; set; }
+        public long TotalBytes { get; set; }
+        public long ValidPrefixBytes { get; set; }
+        public int RecordCount { get; set; }
+        public bool HasPartialTail { get; set; }
+        public bool Corrupt { get; set; }
+        public string CorruptReason { get; set; } = "";
+    }
+
+    internal sealed class IndexLoadState
+    {
+        public List<VaultItem> Items { get; set; } = new();
+        public long BaseGeneration { get; set; }
+        public WalReplayInfo Wal { get; set; } = new();
+    }
+
+    internal static IndexLoadState LoadIndexState(byte[] encKey, byte[] macKey) =>
+        LoadIndexState(encKey, macKey, out _);
+
+    internal static IndexLoadState LoadIndexState(byte[] encKey, byte[] macKey, out bool usedBackup)
     {
         var (env, used) = LoadBaseIndex(encKey, macKey);
         usedBackup = used;
-        var merged = ReplayWal(env.Generation, env.Items, encKey, macKey, out _, out _, out _);
-        return merged;
+        var wal = ReplayWalStrict(env.Generation, env.Items, encKey, macKey, out var merged);
+        return new IndexLoadState { Items = merged, BaseGeneration = env.Generation, Wal = wal };
     }
 
     private static (IndexEnvelope Env, bool UsedBackup) LoadBaseIndex(byte[] encKey, byte[] macKey)
@@ -1270,69 +1317,97 @@ internal static class Store
     /// 省掉保存路径里重复的一次 "解密 + JSON 解析 + WAL 回放"（5000 条约 26 ms）。
     /// knownBase 必须是当前磁盘+WAL 的完整状态，且与本次保存处于同一把索引锁内。
     /// </summary>
-    public static void SaveIndex(List<VaultItem> items, List<VaultItem>? knownBase, byte[] encKey, byte[] macKey)
+    public static void SaveIndex(List<VaultItem> items, List<VaultItem>? knownBase, byte[] encKey, byte[] macKey) =>
+        SaveIndexInternal(items, knownBase, null, encKey, macKey);
+
+#if FOLDERVAULT_TESTHOOK
+    internal static Func<bool>? IndexSaveFaultHook = null;
+#endif
+
+    internal static void SaveIndexWithState(List<VaultItem> items, IndexLoadState state, byte[] encKey, byte[] macKey) =>
+        SaveIndexInternal(items, state.Items, state, encKey, macKey);
+
+    private static void SaveIndexInternal(List<VaultItem> items, List<VaultItem>? knownBase,
+        IndexLoadState? knownState, byte[] encKey, byte[] macKey)
     {
         AppPaths.EnsureRoot();
+        bool haveBaseFile = File.Exists(AppPaths.IndexFile) || File.Exists(AppPaths.IndexBackup);
 
-        IndexEnvelope? baseEnv = null;
-        bool usedBackup = false;
-        if (knownBase != null)
+        IndexLoadState state;
+        if (knownState != null)
         {
-            baseEnv = new IndexEnvelope { Generation = PeekMaxGeneration(macKey), Items = knownBase };
+            state = knownState;
+        }
+        else if (knownBase != null)
+        {
+            // 调用方保证 knownBase 已在同一把索引锁内通过 LoadIndex 读出；此处再读一次轻量头信息以识别残尾
+            state = new IndexLoadState
+            {
+                Items = knownBase,
+                BaseGeneration = PeekGeneration(AppPaths.IndexFile, macKey),
+                Wal = InspectWalTail(macKey)
+            };
         }
         else
         {
+            // I02：已有索引但基线读不出时绝不退化为全量重写覆盖；只有首次初始化（无任何索引文件）允许从零创建。
+            if (haveBaseFile)
+            {
+                try { state = LoadIndexState(encKey, macKey, out _); }
+                catch (Exception ex)
+                {
+                    Audit.Log("index", "save-base-unreadable|" + ex.GetType().Name);
+                    throw new IOException("索引或增量日志当前无法完整读取，已拒绝写入以免丢失已提交的增量。请关闭占用程序并重试。", ex);
+                }
+            }
+            else
+            {
+                WriteSnapshot(items, 1, encKey, macKey);
+                TryDeleteWal();
+                return;
+            }
+        }
+
+        if (state.Wal.Corrupt)
+            throw new InvalidDataException("索引增量日志存在中段损坏（" + state.Wal.CorruptReason + "），已暂停写入以免覆盖有效记录。请先备份并使用「从容器重建索引」。");
+#if FOLDERVAULT_TESTHOOK
+        if (IndexSaveFaultHook != null && IndexSaveFaultHook())
+            throw new IOException("模拟索引写入失败（故障注入）");
+#endif
+
+        bool usedBackup = state.BaseGeneration >= 0 &&
+                          PeekGeneration(AppPaths.IndexFile, macKey) < state.BaseGeneration;
+        bool backupHealthy = PeekGeneration(AppPaths.IndexBackup, macKey) >= 0;
+        long generation = Math.Max(state.BaseGeneration, Math.Max(state.Wal.LastGeneration, PeekMaxGeneration(macKey))) + 1;
+        var merged = new List<VaultItem>(state.Items);
+        var delta = BuildDelta(merged, items);
+        int deltaBytes = EstimateDeltaBytes(delta);
+
+        // I01：有残尾时绝不把新记录接在残尾之后；改为把有效前缀+本次变更写成完整主备快照，成功后再轮换旧 WAL。
+        bool deltaFits = !state.Wal.HasPartialTail &&
+                         delta.Count > 0 &&
+                         delta.Upserts.Count * 2 <= Math.Max(1, items.Count) &&
+                         deltaBytes <= WalCompactDeltaBytes &&
+                         state.Wal.RecordCount + 1 < WalCompactRecords &&
+                         state.Wal.TotalBytes + deltaBytes + HeaderFixedSize < WalCompactBytes;
+
+        if (deltaFits && !usedBackup && haveBaseFile && backupHealthy)
+        {
             try
             {
-                (baseEnv, usedBackup) = LoadBaseIndex(encKey, macKey);
+                AppendWal(BuildWalRecord(delta, generation, encKey, macKey));
+                return;
             }
             catch (Exception ex)
             {
-                // 主备都读不出（或密钥已变更）：退化为全量重写，不在这里抛
-                Audit.Log("index", "snapshot-fallback|" + ex.GetType().Name);
+                // 追加失败（如占用）改走快照；快照也失败则异常原样抛出，绝不吞掉
+                Audit.Log("index", "wal-append-fail|" + ex.GetType().Name);
             }
         }
 
-        if (baseEnv != null)
-        {
-            // 没有任何索引文件（首次初始化）或只剩 WAL 时，必须落全量快照
-            bool haveBaseFile = File.Exists(AppPaths.IndexFile) || File.Exists(AppPaths.IndexBackup);
-            // 备份缺失/读不出时也要落快照：否则主备双副本会退化成"只有主索引 + WAL"
-            bool backupHealthy = PeekGeneration(AppPaths.IndexBackup, macKey) >= 0;
-            var merged = ReplayWal(baseEnv.Generation, baseEnv.Items, encKey, macKey,
-                out long walGen, out long walBytes, out int walRecords);
-
-            // 主索引损坏、靠备份读出来的：立刻用全量快照修复主索引与备份
-            bool repairNeeded = usedBackup;
-            long generation = Math.Max(baseEnv.Generation, walGen) + 1;
-            var delta = BuildDelta(merged, items);
-            int deltaBytes = EstimateDeltaBytes(delta);
-
-            bool deltaFits = delta.Upserts.Count * 2 <= Math.Max(1, items.Count) &&
-                             deltaBytes <= WalCompactDeltaBytes &&
-                             walRecords + 1 < WalCompactRecords &&
-                             walBytes + deltaBytes + HeaderFixedSize < WalCompactBytes;
-
-            if (deltaFits && !repairNeeded && haveBaseFile && backupHealthy)
-            {
-                try
-                {
-                    AppendWal(BuildWalRecord(delta, generation, encKey, macKey));
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    Audit.Log("index", "wal-append-fail|" + ex.GetType().Name);
-                }
-            }
-
-            WriteSnapshot(items, generation, encKey, macKey);
-            TryDeleteWal();
-            return;
-        }
-
-        WriteSnapshot(items, PeekMaxGeneration(macKey) + 1, encKey, macKey);
-        TryDeleteWal();
+        WriteSnapshot(items, generation, encKey, macKey);
+        if (state.Wal.HasPartialTail) ArchiveTornWal();
+        else TryDeleteWal();
     }
 
     /// <summary>
@@ -1411,37 +1486,50 @@ internal static class Store
     }
 
     /// <summary>
-    /// 把 WAL 里比主索引新的增量叠加到主索引上。尾部残缺（写到一半崩溃）只丢这一条；
-    /// 中间损坏（MAC/解密失败）停止回放并记审计，下次保存会用全量快照自愈。
+    /// 严格回放 WAL：
+    /// - 文件读取异常（权限/独占占用）直接抛出，绝不退回旧快照冒充完整状态；
+    /// - 尾部不足一个完整头、或声明长度超出文件末尾，视为可辨识的断电残尾（HasPartialTail=true），只回放有效前缀；
+    /// - 完整长度内的魔数/版本/MAC/解密失败视为中段损坏（Corrupt=true），读端可返回已认证前缀供查看，写端拒绝继续。
     /// </summary>
-    private static List<VaultItem> ReplayWal(long baseGeneration, List<VaultItem> baseItems,
-        byte[] encKey, byte[] macKey, out long lastGeneration, out long walBytes, out int recordCount)
+    private static WalReplayInfo ReplayWalStrict(long baseGeneration, List<VaultItem> baseItems,
+        byte[] encKey, byte[] macKey, out List<VaultItem> merged)
     {
-        lastGeneration = baseGeneration;
-        walBytes = 0;
-        recordCount = 0;
-
+        var info = new WalReplayInfo { LastGeneration = baseGeneration };
         if (!File.Exists(AppPaths.IndexWal))
-            return new List<VaultItem>(baseItems);
+        {
+            merged = new List<VaultItem>(baseItems);
+            return info;
+        }
 
         byte[] all;
         try { all = ReadAllBytesWithRetry(AppPaths.IndexWal); }
-        catch (Exception)
+        catch (Exception ex)
         {
-            Audit.Log("index", "wal-read-fail");
-            return new List<VaultItem>(baseItems);
+            Audit.Log("index", "wal-read-fail|" + ex.GetType().Name);
+            throw new UnauthorizedAccessException("索引增量日志（index.wal）当前无法读取，已暂停以旧快照继续。请关闭占用程序后重试。", ex);
         }
 
-        walBytes = all.Length;
+        info.TotalBytes = all.Length;
         var map = new Dictionary<string, VaultItem>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in baseItems) map[item.Id] = item;
 
         int pos = 0;
-        bool stopped = false;
-        while (pos + HeaderFixedSize <= all.Length)
+        while (pos < all.Length)
         {
+            int remaining = all.Length - pos;
+            if (remaining < HeaderFixedSize)
+            {
+                info.HasPartialTail = true; // 半条头/尾部零散字节
+                break;
+            }
+
             var span = all.AsSpan(pos);
-            if (!span[..4].SequenceEqual(WalMagic)) { stopped = true; break; }
+            if (!span[..4].SequenceEqual(WalMagic))
+            {
+                info.Corrupt = true;
+                info.CorruptReason = "偏移 " + pos + " 魔数不符";
+                break;
+            }
 
             int version = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(4, 2));
             long generation = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(6, 8));
@@ -1449,18 +1537,24 @@ internal static class Store
             int length = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(18, 4));
             if (version != IndexFormatVersion || count < 0 || length <= 0 || length > MaxPayloadBytes)
             {
-                stopped = true;
+                // 尾部头部字段尚未写全（全是 0 或半更新）按残尾；其它非法值按损坏
+                if (span.Slice(0, HeaderFixedSize).IndexOfAnyExcept((byte)0) < 0)
+                    info.HasPartialTail = true;
+                else { info.Corrupt = true; info.CorruptReason = "偏移 " + pos + " 头字段非法"; }
                 break;
             }
 
-            // 尾部没写完：只丢这一条，前面的照常回放
-            if (pos + HeaderFixedSize + length > all.Length) break;
+            if (pos + HeaderFixedSize + (long)length > all.Length)
+            {
+                info.HasPartialTail = true; // 正文写一半断电
+                break;
+            }
 
             var mac = HMACSHA256.HashData(macKey, span[..22]);
             if (!CryptographicOperations.FixedTimeEquals(mac, span.Slice(22, 32)))
             {
-                Audit.Log("index", "wal-mac-fail");
-                stopped = true;
+                info.Corrupt = true;
+                info.CorruptReason = "偏移 " + pos + " 头 MAC 失败";
                 break;
             }
 
@@ -1472,15 +1566,19 @@ internal static class Store
             }
             catch (Exception)
             {
-                Audit.Log("index", "wal-payload-fail");
-                stopped = true;
+                info.Corrupt = true;
+                info.CorruptReason = "偏移 " + pos + " 增量解密失败";
                 break;
             }
 
-            if (record == null) { stopped = true; break; }
+            if (record == null)
+            {
+                info.Corrupt = true;
+                info.CorruptReason = "偏移 " + pos + " 增量为空";
+                break;
+            }
 
-            // 已经包含在主索引快照里的老记录直接跳过（压缩后残留的 WAL 就是这种情况）
-            if (record.Generation > lastGeneration)
+            if (record.Generation > info.LastGeneration)
             {
                 foreach (var id in record.Removes) map.Remove(id);
                 foreach (var item in record.Upserts)
@@ -1488,17 +1586,71 @@ internal static class Store
                     if (!IsValidItem(item)) continue;
                     map[item.Id] = item;
                 }
-                lastGeneration = record.Generation;
+                info.LastGeneration = record.Generation;
             }
 
             pos += HeaderFixedSize + length;
-            recordCount++;
+            info.ValidPrefixBytes = pos;
+            info.RecordCount++;
         }
 
-        if (stopped)
-            Audit.Log("index", "wal-stop-at=" + pos);
+        if (info.HasPartialTail || info.Corrupt)
+            Audit.Log("index", (info.HasPartialTail ? "wal-tail-partial-at=" : "wal-corrupt-stop-at=") + pos);
+        merged = map.Values.OrderBy(x => x.HiddenAt).ToList();
+        return info;
+    }
 
-        return map.Values.ToList();
+    /// <summary>不解密 payload 的轻量 WAL 检查，供持有已回放基线的调用方识别残尾与末尾代际。</summary>
+    private static WalReplayInfo InspectWalTail(byte[] macKey)
+    {
+        var info = new WalReplayInfo();
+        if (!File.Exists(AppPaths.IndexWal)) return info;
+        byte[] all;
+        try { all = ReadAllBytesWithRetry(AppPaths.IndexWal); }
+        catch (Exception ex) { throw new UnauthorizedAccessException("无法读取 index.wal 尾部状态。", ex); }
+        info.TotalBytes = all.Length;
+        int pos = 0;
+        while (pos < all.Length)
+        {
+            if (all.Length - pos < HeaderFixedSize) { info.HasPartialTail = true; break; }
+            var span = all.AsSpan(pos);
+            if (!span[..4].SequenceEqual(WalMagic)) { info.Corrupt = true; info.CorruptReason = "魔数不符"; break; }
+            int version = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(4, 2));
+            long gen = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(6, 8));
+            int length = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(18, 4));
+            if (version != IndexFormatVersion || length <= 0 || length > MaxPayloadBytes)
+            {
+                info.Corrupt = true; info.CorruptReason = "头字段非法"; break;
+            }
+            if (pos + HeaderFixedSize + (long)length > all.Length) { info.HasPartialTail = true; break; }
+            var mac = HMACSHA256.HashData(macKey, span[..22]);
+            if (!CryptographicOperations.FixedTimeEquals(mac, span.Slice(22, 32)))
+            {
+                info.Corrupt = true; info.CorruptReason = "头 MAC 失败"; break;
+            }
+            if (gen > info.LastGeneration) info.LastGeneration = gen;
+            pos += HeaderFixedSize + length;
+            info.ValidPrefixBytes = pos;
+            info.RecordCount++;
+        }
+        return info;
+    }
+
+    /// <summary>快照已成功落盘后轮换残尾 WAL：保留一份现场副本供诊断，活跃 WAL 清空。</summary>
+    private static void ArchiveTornWal()
+    {
+        try
+        {
+            if (!File.Exists(AppPaths.IndexWal)) return;
+            string archive = AppPaths.IndexWal + ".torn";
+            File.Move(AppPaths.IndexWal, archive, true); // 先覆盖单份旧归档，随后删除活跃 WAL
+        }
+        catch (Exception ex)
+        {
+            // 移动失败时快照已包含有效前缀与本次变更，旧记录代际低于快照会被跳过；尽力删除
+            Audit.Log("index", "wal-archive-fail|" + ex.GetType().Name);
+            TryDeleteWal();
+        }
     }
 
     private static IndexDelta BuildDelta(List<VaultItem> previous, List<VaultItem> next)

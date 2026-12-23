@@ -80,6 +80,7 @@ internal static class UiSmoke
                 @"..\..\..\..\..")), ".screenshots", "_ui-move", Guid.NewGuid().ToString("N")[..6]);
             using (var move = new MoveVaultForm(svc))
             {
+                move.PumpUntilPreviewIdle();
                 move.CreateControl();
                 move.PerformLayout();
                 Check("更改位置页构建成功", move.Controls.Count >= 2);
@@ -172,6 +173,7 @@ internal static class UiSmoke
             Check("切到自定义位置成功", svc.MoveVaultRoot(customRoot).Ok);
             using (var moveBack = new MoveVaultForm(svc))
             {
+                moveBack.PumpUntilPreviewIdle();
                 moveBack.CreateControl();
                 moveBack.PerformLayout();
                 Check("自定义位置时恢复默认可点", moveBack.ResetEnabled);
@@ -221,12 +223,52 @@ internal static class UiSmoke
             File.WriteAllText(f, "secret-content");
             Check("隐藏成功", svc.Hide(f).Ok);
 
-            typeof(MainForm).GetMethod("RefreshList", BindingFlags.NonPublic | BindingFlags.Instance)!
+            typeof(MainForm).GetMethods(BindingFlags.NonPublic | BindingFlags.Instance).First(m => m.Name == "RefreshList" && m.GetParameters().Length == 0)
                 .Invoke(form, null);
             Check("刷新生效 1 行", list.Items.Count == 1);
             Check("首行名称正确", list.Items[0].Text == "机密 文件.txt");
             Check("首行类型为文件", list.Items[0].SubItems[1].Text == "文件");
-            Check("首行原路径正确", list.Items[0].SubItems[3].Text == f);
+            Check("首行原路径正确", string.Equals(list.Items[0].SubItems[3].Text, f, StringComparison.OrdinalIgnoreCase));
+
+            // 视觉层升级：自绘列表 + 空态与列表互斥 + 过滤刷新保留选中
+            Check("列表为自绘列表", list is UiListView);
+            Check("自绘列表已开启 OwnerDraw 且无网格线", ((UiListView)list).OwnerDraw && !list.GridLines);
+
+            // 搜索过滤走内存路径（RefreshList(false)）：不重读磁盘、结果即时
+            var search = (UiTextBox)typeof(MainForm)
+                .GetField("_search", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(form)!;
+            void FilterNow()
+            {
+                typeof(MainForm)
+                    .GetMethods(BindingFlags.NonPublic | BindingFlags.Instance)
+                    .First(m => m.Name == "RefreshList" && m.GetParameters().Length == 1)
+                    .Invoke(form, new object?[] { false });
+            }
+
+            search.Text = "机密";
+            FilterNow();
+            Check("内存过滤命中 1 行", list.Items.Count == 1);
+            search.Text = "不存在的关键词";
+            FilterNow();
+            Check("过滤无结果时清空列表", list.Items.Count == 0);
+            Check("过滤无结果时显示空态卡", form.EmptyGuideShown);
+            search.Text = "";
+            FilterNow();
+            Check("清空搜索恢复全部", list.Items.Count == 1 && !form.EmptyGuideShown);
+
+            var anyModal = typeof(MainForm).GetMethod("AnyModalDialogOpen",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            Check("无模态窗口时不拦截闲置锁定",
+                anyModal != null && (bool)anyModal.Invoke(form, null)! == false);
+
+            using (var probeHost = new Form { BackColor = Theme.Bg })
+            {
+                var transparentChild = new UiButton { Text = "x" };
+                probeHost.Controls.Add(transparentChild);
+                Check("透明父级也能解析出不透明底色（避免自绘控件黑块）",
+                    Theme.ResolveBackColor(transparentChild).A == 255);
+            }
 
             // A-10：主界面必须有"选择文件/文件夹"入口，且不依赖资源管理器右键
             var allButtons = AllControls(form).OfType<Button>().ToList();
@@ -293,7 +335,7 @@ internal static class UiSmoke
             Check("主界面入口可完成隐藏",
                 okList.Count == 1 && failList.Count == 0 && !File.Exists(addFile));
 
-            typeof(MainForm).GetMethod("RefreshList", BindingFlags.NonPublic | BindingFlags.Instance)!
+            typeof(MainForm).GetMethods(BindingFlags.NonPublic | BindingFlags.Instance).First(m => m.Name == "RefreshList" && m.GetParameters().Length == 0)
                 .Invoke(form, null);
             Check("主界面添加后列表变为 2 行", list.Items.Count == 2);
             Check("有记录后引导卡自动隐藏", !form.EmptyGuideShown);
@@ -513,8 +555,14 @@ internal static class UiSmoke
             Check("足够长的强口令通过", !(bool)isWeak.Invoke(null, new object[] { "Correct-Horse-9Battery" })!);
             Check("首尾空格的密码被拒绝",
                 !PasswordForm.ValidateNewPassword(" Correct-Horse-9 ", null, out _));
-            Check("不足 12 位的密码被拒绝",
-                !PasswordForm.ValidateNewPassword("Ab1!xyz1234", null, out _));
+            Check("不足 6 位的密码被拒绝",
+                !PasswordForm.ValidateNewPassword("Ab1!x", null, out _));
+            Check("连续数字 123456 被拒绝",
+                !PasswordForm.ValidateNewPassword("123456", null, out _));
+            Check("6 位普通密码通过",
+                PasswordForm.ValidateNewPassword("Ab3!xy", null, out _));
+            Check("6 位纯数字可用",
+                PasswordForm.ValidateNewPassword("482917", null, out _));
             Check("12 位以上普通密码通过",
                 PasswordForm.ValidateNewPassword("Zx7-Kite-4219", null, out _));
             Check("12 位纯数字可用",
@@ -546,6 +594,8 @@ internal static class UiSmoke
                 uiForm.CreateControl();
                 Check(label + "构建成功", uiForm.Controls.Count >= 3);
             }
+
+            UiReviewRegressionTests.Run(svc, src, Check);
         }
         catch (Exception ex)
         {

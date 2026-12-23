@@ -5,17 +5,19 @@ namespace FolderVault;
 /// </summary>
 internal static class PasswordPolicy
 {
-    /// <summary>新口令的最小长度。历史口令仍按原长度解锁，不强制改密。</summary>
-    public const int MinLength = 12;
+    /// <summary>新口令的最小长度。允许 6 位纯数字，但连续/重复/常见弱口令仍会被拒绝；历史口令仍按原长度解锁，不强制改密。</summary>
+    public const int MinLength = 6;
 
     private static readonly string[] WeakWords =
     {
-        "12345678", "123456789", "1234567890", "123456789012", "password", "passw0rd", "p@ssword",
-        "admin123", "administrator", "qwerty", "qwertyui", "11111111", "88888888", "00000000",
-        "abcd1234", "abc12345", "iloveyou", "letmein", "welcome", "monkey",
+        "123456", "1234567", "12345678", "123456789", "1234567890", "123456789012",
+        "000000", "111111", "222222", "333333", "444444", "555555", "666666", "777777", "888888", "999999",
+        "112233", "123123", "123321", "121212", "1314520", "5201314", "520520",
+        "password", "passw0rd", "p@ssword", "admin123", "administrator", "qwerty", "qwertyui",
+        "abcd1234", "abc123", "abc12345", "iloveyou", "letmein", "welcome", "monkey",
         "dragon", "football", "baseball", "sunshine", "princess", "login123",
         "folder", "vault123", "secret123", "changeme", "test1234", "654321",
-        "woaini", "5201314", "a123456", "qazwsx", "1qaz2wsx"
+        "woaini", "a123456", "qazwsx", "1qaz2wsx", "asdfgh", "zxcvbn", "1q2w3e", "q1w2e3"
     };
 
     private static readonly string[] Sequences =
@@ -36,6 +38,29 @@ internal static class PasswordPolicy
 
         foreach (var s in Sequences)
             if (lower.Contains(s, StringComparison.Ordinal)) return true;
+
+        // 长度降到 6 位后，"1234"、"abcd"、"4321" 这类短连续串也要拦下：4 个及以上同向相邻字符。
+        int run = 1, dir = 0;
+        for (int i = 1; i < p.Length; i++)
+        {
+            int d = p[i] - p[i - 1];
+            if (d == 1 || d == -1)
+            {
+                if (d == dir) run++;
+                else { dir = d; run = 2; }
+                if (run >= 4) return true;
+            }
+            else { dir = 0; run = 1; }
+        }
+
+        // 短周期重复：121212、abcabc、ababab 等。
+        for (int unit = 1; unit <= Math.Min(4, p.Length / 2); unit++)
+        {
+            bool periodic = true;
+            for (int i = unit; i < p.Length; i++)
+                if (p[i] != p[i % unit]) { periodic = false; break; }
+            if (periodic) return true;
+        }
 
         return false;
     }
@@ -74,7 +99,7 @@ internal static class PasswordPolicy
         error = "";
         if (string.IsNullOrEmpty(p) || p.Length < MinLength)
         {
-            error = "密码至少 " + MinLength + " 位（纯数字也可以，但位数不能少）。";
+            error = "密码至少 " + MinLength + " 位（纯数字也可以，但不能是连续或重复数字）。";
             return false;
         }
         // 首尾空白肉眼看不出来，是"明明确认过密码却解不开"的头号原因
@@ -85,7 +110,7 @@ internal static class PasswordPolicy
         }
         if (IsWeak(p))
         {
-            error = "这个密码太弱：别用重复字符、常见弱口令或键盘连续串。";
+            error = "这个密码太弱：别用重复字符、连续数字、常见弱口令或键盘连续串。";
             return false;
         }
         if (confirm != null && p != confirm)

@@ -15,6 +15,8 @@ internal sealed class HealthItem
     /// <summary>需要 UI 特殊处理的修复入口（如 security=打开密保设置）。</summary>
     public string FixKey { get; set; } = "";
     public Func<string>? Fix { get; set; }
+    /// <summary>供异步 UI 传入取消令牌的修复入口；与 Fix 指向同一实现。</summary>
+    public Func<CancellationToken, string>? FixWithToken { get; set; }
 }
 
 internal sealed class HealthReport
@@ -47,42 +49,59 @@ internal sealed class HealthReport
 /// <summary>Q-16：七项三方对账（配置 / 密钥 / 索引 / 容器 / 台账 / 卷 / 临时与锁）。</summary>
 internal sealed partial class VaultService
 {
-    public HealthReport RunHealthCheck(bool fullHmac, IProgress<string>? progress = null)
+    public HealthReport RunHealthCheck(bool fullHmac, IProgress<string>? progress = null,
+        CancellationToken ct = default)
     {
         var report = new HealthReport();
-
+        ct.ThrowIfCancellationRequested();
         progress?.Report("检查配置与备份…");
-        CheckConfig(report);
+        CheckConfig(report, ct);
 
+        ct.ThrowIfCancellationRequested();
         progress?.Report("检查密钥自检…");
         CheckKeys(report);
 
+        ct.ThrowIfCancellationRequested();
         progress?.Report("检查索引…");
-        CheckIndex(report);
+        CheckIndex(report, ct);
 
+        ct.ThrowIfCancellationRequested();
         progress?.Report("检查容器…");
-        CheckContainers(report, fullHmac);
+        CheckContainers(report, fullHmac, ct);
 
+        ct.ThrowIfCancellationRequested();
         progress?.Report("核对文件登记表…");
-        CheckLedger(report);
+        CheckLedger(report, ct);
 
+        ct.ThrowIfCancellationRequested();
         progress?.Report("检查磁盘可用性…");
         CheckVolumes(report);
 
+        ct.ThrowIfCancellationRequested();
         progress?.Report("检查数据位置…");
         CheckVaultRoot(report);
 
+        ct.ThrowIfCancellationRequested();
         progress?.Report("检查临时残留与防误删锁…");
         CheckTempAndLocks(report);
 
+        ct.ThrowIfCancellationRequested();
         Audit.Log("health", "run|full=" + (fullHmac ? 1 : 0) + "|fail=" + report.Failed + "|warn=" + report.Warned);
         return report;
     }
 
-    private void CheckConfig(HealthReport report)
+    private static void SetHealthFix(HealthItem item, string label, Func<CancellationToken, string> work)
+    {
+        item.FixLabel = label;
+        item.FixWithToken = work;
+        item.Fix = () => work(CancellationToken.None); // 兼容直接调用 Fix 的入口
+    }
+
+    private void CheckConfig(HealthReport report, CancellationToken ct)
     {
         var item = new HealthItem { Key = "config", Title = "配置与恢复副本" };
         report.Items.Add(item);
+        ct.ThrowIfCancellationRequested();
         try
         {
             if (!File.Exists(AppPaths.ConfigFile))
@@ -92,23 +111,25 @@ internal sealed partial class VaultService
                 return;
             }
 
-            var cfg = Store.LoadConfig(out bool fromBackup);
-            if (cfg == null)
-            {
-                item.Status = "fail";
-                item.Detail = "config.json 与恢复副本都无法读取。";
-                return;
-            }
+            // 用同一份加载结果解封台账后再比对，避免旧格式明文台账未解封时把主配置判成 0 条登记（R06）
+            var cfg = Store.LoadConfig(out bool fromBackup)
+                      ?? throw new InvalidDataException("config.json 与恢复副本都无法读取。");
+            if (!TryOpenLedgerCore(cfg, EncKey, MacKey, out _))
+                throw new InvalidOperationException("加密的文件登记表无法解开，已停止配置对账以免误判。");
+
             if (fromBackup)
             {
                 item.Status = "warn";
-                item.Detail = "主配置损坏，当前使用恢复副本。";
-                item.FixLabel = "用当前配置重写主副本";
-                item.Fix = () =>
+                item.Detail = "主配置损坏或落后，当前有效内容来自恢复副本。";
+                SetHealthFix(item, "用当前有效配置重写主副本", cancel =>
                 {
-                    SaveConfigSealed(cfg);
-                    return "已重写 config.json 与其恢复副本。";
-                };
+                    Store.WithGlobalLock(() =>
+                    {
+                        var fresh = LoadConfigWithLedger(); // 修复点击后在锁内重读现状，绝不写检查时捕获的旧对象
+                        SaveConfigSealed(fresh);
+                    });
+                    return "已用当前有效配置重写 config.json 与恢复副本。";
+                });
             }
 
             bool backupOk = Store.ConfigBackupMatches(cfg, EncKey, MacKey);
@@ -116,13 +137,16 @@ internal sealed partial class VaultService
             {
                 item.Status = "warn";
                 item.Detail = (item.Detail.Length > 0 ? item.Detail + "\n" : "") +
-                              "恢复副本缺失、损坏或与主配置不一致（可能停在改密中途）。";
-                item.FixLabel = "重建恢复副本";
-                item.Fix = () =>
+                              "恢复副本缺失、损坏或与主配置不一致（仅位置字段不同也会判为不一致）。";
+                SetHealthFix(item, "重建恢复副本", cancel =>
                 {
-                    SaveConfigSealed(cfg);
-                    return "已重建 config.json.bak，与主配置一致。";
-                };
+                    Store.WithGlobalLock(() =>
+                    {
+                        var fresh = LoadConfigWithLedger();
+                        SaveConfigSealed(fresh);
+                    });
+                    return "已用锁内最新配置重建 config.json.bak。";
+                });
             }
 
             string kdf = cfg.KdfIterations >= Crypto.DefaultIterations
@@ -203,12 +227,13 @@ internal sealed partial class VaultService
         }
     }
 
-    private void CheckIndex(HealthReport report)
+    private void CheckIndex(HealthReport report, CancellationToken ct)
     {
         var item = new HealthItem { Key = "index", Title = "索引主备与条目" };
         report.Items.Add(item);
         try
         {
+            ct.ThrowIfCancellationRequested();
             bool hasMain = File.Exists(AppPaths.IndexFile);
             bool hasBackup = File.Exists(AppPaths.IndexBackup);
             long genMain = hasMain ? Store.ReadIndexGeneration(AppPaths.IndexFile, EncKey, MacKey) : -1;
@@ -227,36 +252,45 @@ internal sealed partial class VaultService
                 "条目 " + Items.Count + " 条"
             };
             if (IndexRestoredFromBackup) parts.Add("本次从备份加载");
-            if (IndexDamaged) parts.Add("本次检测到索引损坏并已重建标记");
-            if (IndexMissing) parts.Add("索引曾整体缺失");
+            if (IndexDamaged) parts.Add("本次检测到索引损坏");
+            if (IndexMissing) parts.Add("索引整体缺失，需从容器重建");
             int walRecords = Store.WalRecordCount(MacKey);
             if (walRecords > 0) parts.Add("增量日志 " + walRecords + " 条待压缩");
             if (duplicates.Count > 0) parts.Add("重复 ID " + duplicates.Count + " 个");
             if (orphan.Count > 0) parts.Add("容器缺失 " + orphan.Count + " 条");
 
             item.Detail = string.Join("；", parts);
-            if (duplicates.Count > 0 || orphan.Count > 0 || IndexDamaged)
+            if (IndexMissing || IndexDamaged || (!hasMain && !hasBackup) || duplicates.Count > 0 || orphan.Count > 0)
             {
+                // I06：主备整体缺失、索引损坏或路径不一致一律走完整磁盘扫描重建，绝不普通 Persist 空内存
                 item.Status = "warn";
-                item.FixLabel = "按磁盘重建索引";
-                item.Fix = () =>
+                SetHealthFix(item, "从容器扫描重建索引", cancel =>
                 {
-                    var r = RebuildFromContainers();
-                    return "重建完成：扫描 " + r.Scanned + "，补回 " + r.Added + "，跳过 " + r.Skipped +
+                    var r = RebuildFromContainers(null, cancel);
+                    if (!r.Persisted) throw new InvalidOperationException("重建未完成落盘，索引状态未改变。");
+                    return "重建完成：扫描 " + r.Scanned + "，补回 " + r.Added + "，修正路径 " + r.PathCorrected +
+                           "，跳过 " + r.Skipped +
+                           (r.AmbiguousPaths > 0 ? "，多位置待人工选择 " + r.AmbiguousPaths : "") +
                            (r.Corrupt > 0 ? "，损坏 " + r.Corrupt : "") + "。";
-                };
+                });
             }
             else if (!hasMain || !hasBackup || genMain < 0 || genBackup < 0)
             {
+                // 只剩一份且另一份只是单副本缺失：可在全局锁内以磁盘最新索引为准补齐主备快照
                 item.Status = "warn";
-                item.FixLabel = "重建索引文件";
-                item.Fix = () =>
+                SetHealthFix(item, "补齐索引主备副本", _ =>
                 {
-                    Persist();
-                    return "已按当前条目重写 index.bin 与备份。";
-                };
+                    Store.WithGlobalLock(() =>
+                    {
+                        EnsureIndexUsable();
+                        MergeDiskIndexForRewrite();
+                        Store.WithIndexLock(() => Store.SaveIndexSnapshot(Items, EncKey, MacKey));
+                    });
+                    return "已按磁盘最新索引补齐主备快照。";
+                });
             }
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             item.Status = "fail";
@@ -264,7 +298,7 @@ internal sealed partial class VaultService
         }
     }
 
-    private void CheckContainers(HealthReport report, bool fullHmac)
+    private void CheckContainers(HealthReport report, bool fullHmac, CancellationToken ct)
     {
         var item = new HealthItem { Key = "container", Title = "容器存在性与 HMAC 抽检" };
         report.Items.Add(item);
@@ -278,11 +312,13 @@ internal sealed partial class VaultService
                     .Take(Math.Min(present.Count, Math.Max(5, present.Count / 10)))
                     .ToList();
 
-            int bad = 0;
+            int bad = 0, checkedCount = 0;
             var errors = new List<string>();
             foreach (var it in sample)
             {
-                var (ok, error) = VerifyItemIntegrity(it);
+                ct.ThrowIfCancellationRequested();
+                var (ok, error) = VerifyItemIntegrity(it, ct);
+                checkedCount++;
                 if (!ok)
                 {
                     bad++;
@@ -291,7 +327,7 @@ internal sealed partial class VaultService
             }
 
             item.Detail = "容器 " + present.Count + "/" + Items.Count +
-                          " 个在位；校验 " + sample.Count + " 个" +
+                          " 个在位；校验 " + checkedCount + " 个" +
                           (fullHmac ? "（全量）" : "（抽样）") +
                           (bad > 0 ? "，失败 " + bad + " 个" : "，全部通过") +
                           (missing > 0 ? "；" + missing + " 条记录找不到容器" : "") +
@@ -299,14 +335,14 @@ internal sealed partial class VaultService
             item.Status = bad > 0 ? "fail" : missing > 0 ? "warn" : "ok";
             if (missing > 0)
             {
-                item.FixLabel = "按磁盘重建索引";
-                item.Fix = () =>
+                SetHealthFix(item, "按磁盘重建索引", cancel =>
                 {
-                    var r = RebuildFromContainers();
-                    return "重建完成：扫描 " + r.Scanned + "，补回 " + r.Added + "，跳过 " + r.Skipped + "。";
-                };
+                    var r = RebuildFromContainers(null, cancel);
+                    return "重建完成：扫描 " + r.Scanned + "，补回 " + r.Added + "，修正路径 " + r.PathCorrected + "。";
+                });
             }
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             item.Status = "fail";
@@ -314,10 +350,11 @@ internal sealed partial class VaultService
         }
     }
 
-    private void CheckLedger(HealthReport report)
+    private void CheckLedger(HealthReport report, CancellationToken ct)
     {
         var item = new HealthItem { Key = "ledger", Title = "文件登记表与索引对账" };
         report.Items.Add(item);
+        ct.ThrowIfCancellationRequested();
         try
         {
             if (LedgerDamaged)
@@ -327,7 +364,7 @@ internal sealed partial class VaultService
                 return;
             }
 
-            var ledger = LedgerSnapshot();
+            var ledger = LedgerSnapshot(); // 内部使用 LoadConfigWithLedger，不解出加密台账绝不继续
             var inIndex = Items.Where(i => i.Protected &&
                                            i.ContainerPath.EndsWith(".fvlock", StringComparison.OrdinalIgnoreCase))
                 .ToList();
@@ -346,20 +383,33 @@ internal sealed partial class VaultService
             if (missingFiles.Count > 0 || notInLedger.Count > 0 || notInIndex.Count > 0)
             {
                 item.Status = "warn";
-                item.FixLabel = "修复台账";
-                item.Fix = () =>
+                SetHealthFix(item, "修复台账", cancel =>
                 {
-                    int removed = 0;
-                    foreach (var e in missingFiles) removed += RemoveLedgerEntries(e.Id);
-                    var cfg = LoadConfigWithLedger();
-                    bool added = SyncLedgerFromItems(cfg, Items);
-                    if (added) SaveConfigSealed(cfg);
-                    int recovered = notInIndex.Count > 0 ? RebuildFromContainers().Added : 0;
-                    return "已移除 " + removed + " 条失效登记" + (added ? "，补登记缺失项" : "") +
-                           (recovered > 0 ? "，索引补回 " + recovered + " 项" : "") + "。";
-                };
+                    int removed = 0, protectedKeptOffline = 0;
+                    Store.WithGlobalLock(() =>
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        MergeDiskIndexForRewrite(); // 重读最新索引与台账，不拿检查时的快照覆盖
+                        var cfg = LoadConfigWithLedger();
+                        EnsureLedger(cfg);
+                        foreach (var e in cfg.ProtectedContainers.ToList())
+                        {
+                            if (File.Exists(e.Path)) continue;
+                            if (!IsVolumeReady(e.Path)) { protectedKeptOffline++; continue; } // 离线绝不误删登记
+                            cfg.ProtectedContainers.Remove(e); // 只移除卷在线且文件仍缺失的确切条目
+                            removed++;
+                        }
+                        bool added = SyncLedgerFromItems(cfg, Items);
+                        if (removed > 0 || added) SaveConfigSealed(cfg);
+                    });
+                    var rb = RebuildFromContainers(null, cancel); // 补回未进索引的 .fvlock 并保留台账线索
+                    return "已清理 " + removed + " 条确认缺失的登记" +
+                           (protectedKeptOffline > 0 ? "，保留 " + protectedKeptOffline + " 条离线卷登记" : "") +
+                           "；补登记并重建核对完成（索引补回 " + rb.Added + " 项）。";
+                });
             }
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             item.Status = "fail";

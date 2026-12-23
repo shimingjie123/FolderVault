@@ -11,6 +11,8 @@ internal sealed class HideResult
 {
     public string Path { get; init; } = "";
     public bool Ok { get; init; }
+    /// <summary>取消已完成回滚后返回 true，供调用方显式按取消反馈（不与普通失败混淆）。</summary>
+    public bool Cancelled { get; init; }
     public string Message { get; init; } = "";
     public List<string> Warnings { get; init; } = new();
 }
@@ -155,6 +157,12 @@ internal sealed class RebuildResult{
     /// <summary>A-04：属于其他 Windows 账户、已跳过的容器数量（不是损坏，不要把用户吓一跳）。</summary>
     public int Foreign { get; set; }
     public bool Persisted { get; set; } = true;
+    /// <summary>扫描中无法枚举（权限/IO）的目录数；>0 时禁止把结果当全量落盘。</summary>
+    public int UnreadableDirectories { get; set; }
+    /// <summary>同 ID 旧路径失效、已修正为唯一核实新位置的记录数。</summary>
+    public int PathCorrected { get; set; }
+    /// <summary>同 ID 存在多个候选位置、未擅自修正而交人工选择的记录数。</summary>
+    public int AmbiguousPaths { get; set; }
 }
 
 internal sealed partial class VaultService : IVaultService
@@ -283,6 +291,7 @@ internal sealed partial class VaultService : IVaultService
 
     private bool _forceIndexRewrite;
     private bool _forgotten;
+    private string _sessionVaultRoot = "";
     private readonly Dictionary<string, VaultItem> _dirty = new();
     private readonly HashSet<string> _removed = new();
 

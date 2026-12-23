@@ -23,23 +23,24 @@ internal static class ItemQuery
             }
         }
 
+        // OrdinalIgnoreCase 对中英文文件名/备注结果稳定，且比 CurrentCulture 文化比较分配更少、速度更快
         IOrderedEnumerable<VaultItem> ordered = sortKey switch
         {
             "name" => ascending
-                ? q.OrderBy(i => i.Name, StringComparer.CurrentCultureIgnoreCase)
-                : q.OrderByDescending(i => i.Name, StringComparer.CurrentCultureIgnoreCase),
+                ? q.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+                : q.OrderByDescending(i => i.Name, StringComparer.OrdinalIgnoreCase),
             "type" => ascending
                 ? q.OrderBy(i => i.IsDirectory).ThenBy(i => i.Protected).ThenBy(i => i.Name,
-                    StringComparer.CurrentCultureIgnoreCase)
+                    StringComparer.OrdinalIgnoreCase)
                 : q.OrderByDescending(i => i.IsDirectory).ThenByDescending(i => i.Protected).ThenBy(i => i.Name,
-                    StringComparer.CurrentCultureIgnoreCase),
+                    StringComparer.OrdinalIgnoreCase),
             "size" => ascending ? q.OrderBy(i => i.Size) : q.OrderByDescending(i => i.Size),
             "original" => ascending
-                ? q.OrderBy(i => i.OriginalPath, StringComparer.CurrentCultureIgnoreCase)
-                : q.OrderByDescending(i => i.OriginalPath, StringComparer.CurrentCultureIgnoreCase),
+                ? q.OrderBy(i => i.OriginalPath, StringComparer.OrdinalIgnoreCase)
+                : q.OrderByDescending(i => i.OriginalPath, StringComparer.OrdinalIgnoreCase),
             "note" => ascending
-                ? q.OrderBy(i => i.Note, StringComparer.CurrentCultureIgnoreCase)
-                : q.OrderByDescending(i => i.Note, StringComparer.CurrentCultureIgnoreCase),
+                ? q.OrderBy(i => i.Note, StringComparer.OrdinalIgnoreCase)
+                : q.OrderByDescending(i => i.Note, StringComparer.OrdinalIgnoreCase),
             _ => ascending ? q.OrderBy(i => i.HiddenAt) : q.OrderByDescending(i => i.HiddenAt)
         };
 
@@ -47,7 +48,7 @@ internal static class ItemQuery
     }
 
     private static bool Contains(string? value, string term) =>
-        !string.IsNullOrEmpty(value) && value.Contains(term, StringComparison.CurrentCultureIgnoreCase);
+        !string.IsNullOrEmpty(value) && value.Contains(term, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>点击同一列切换升降序；换列时回到该列的默认方向（名称升序、时间降序）。</summary>
     public static (string Key, bool Ascending) NextSort(string currentKey, bool currentAsc, string clickedKey) =>

@@ -132,9 +132,10 @@ if ($git) {
         $dirty = $false
     }
 }
-if ($dirty -and -not $AllowDirty) {
-    throw ("Working tree is dirty. Commit your changes first, or pass -AllowDirty " +
-           "for a local verification build.")
+# D03：只有发布产物（-Publish）才强制要求干净工作区；本地编译与 -Test 在开发改动中应可直接运行。
+if ($Publish -and $dirty -and -not $AllowDirty) {
+    throw ("Working tree is dirty. Commit your changes first before publishing, or pass -AllowDirty " +
+           "for a local verification build (never for a formal release).")
 }
 if ($dirty) { Write-Host "[build] WARNING: building from a dirty working tree (commit $commit)" -ForegroundColor Yellow }
 

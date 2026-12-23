@@ -10,8 +10,8 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <AssemblyName>FolderVault</AssemblyName>
     <RootNamespace>FolderVault</RootNamespace>
-    <Version>2.15.0</Version>
-    <FileVersion>2.15.0.0</FileVersion>
+    <Version>2.16.0</Version>
+    <FileVersion>2.16.0.0</FileVersion>
     <Company>Local</Company>
     <Product>FolderVault 文件夹保险箱</Product>
     <AssemblyTitle>FolderVault</AssemblyTitle>

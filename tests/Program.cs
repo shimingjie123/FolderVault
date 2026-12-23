@@ -785,7 +785,31 @@ internal static class TestProgram
         Directory.CreateDirectory(recentOld);
         File.WriteAllText(Path.Combine(recentOld, "keep.txt"), "keep-1h");
         VaultService.CleanupLeftovers();
-        Check("已退出进程的 open_* 目录被清理", !Directory.Exists(deadOwner));
+        Check("无基线的退出进程目录不静默删除（T01）", Directory.Exists(deadOwner));
+        // 有完整解密基线且属主已退出、内容未改动时才自动清理
+        string trackedDead = Path.Combine(AppPaths.TempRoot, "open_999998_124_dead_tracked");
+        Directory.CreateDirectory(trackedDead);
+        File.WriteAllText(Path.Combine(trackedDead, "clean.txt"), "clean-baseline");
+        VaultService.RegisterAndMarkBaselineForTest(trackedDead);
+        string pendingText = File.ReadAllText(AppPaths.PendingFile);
+        // 将 trackedDead 的属主进程号改为不存在的进程（模拟属主已退出，非本进程活跃）
+        using (var doc = JsonDocument.Parse(pendingText))
+        {
+            var entries = doc.RootElement.EnumerateArray().Select(e => new Dictionary<string, object?>
+            {
+                ["Path"] = e.GetProperty("Path").GetString(),
+                ["Time"] = e.GetProperty("Time").GetDateTime(),
+                ["OwnerPid"] = e.GetProperty("Path").GetString() == trackedDead ? 999998 : e.GetProperty("OwnerPid").GetInt32(),
+                ["OwnerStartTicks"] = e.GetProperty("OwnerStartTicks").GetInt64(),
+                ["DecryptedAt"] = e.GetProperty("DecryptedAt").GetDateTime(),
+                ["BaselineHash"] = e.GetProperty("BaselineHash").GetString(),
+                ["BaselineComplete"] = e.GetProperty("BaselineComplete").GetBoolean()
+            }).ToList();
+            File.WriteAllBytes(AppPaths.PendingFile, JsonSerializer.SerializeToUtf8Bytes(entries));
+        }
+        VaultService.CleanupLeftovers();
+        Check("有完整基线且未编辑的退出进程目录被清理", !Directory.Exists(trackedDead));
+        try { if (Directory.Exists(deadOwner)) Directory.Delete(deadOwner, true); } catch { }
         Check("无法判定属主的新目录暂不删除", Directory.Exists(recentOld));
         if (Directory.Exists(recentOld)) Directory.Delete(recentOld, true);
 
@@ -856,6 +880,8 @@ internal static class TestProgram
         TestBatchOps(svc, work);
         TestContainerV3(svc, work);
         TestVaultRootMigration(svc, work, password);
+        ReviewRegressionTests.RunP0(work, Check);
+        ReviewRegressionTests.RunStage23(work, Check);
     }
 
     /// <summary>A-01：v3 容器——头部可独立认证、内容分块 AEAD、v2 仍可读。</summary>
@@ -1006,21 +1032,21 @@ internal static class TestProgram
             Check("批量样本隐藏成功 " + i, svc.Hide(f).Ok);
             files.Add(f);
         }
-        var created = svc.Items.Where(i => files.Contains(i.OriginalPath)).ToList();
+        var created = svc.Items.Where(i => files.Contains(i.OriginalPath, StringComparer.OrdinalIgnoreCase)).ToList();
         Check("三条记录都在索引中", created.Count == 3);
 
         var cancelled = svc.RestoreMany(created, null, new CancellationToken(true));
         Check("预取消时全部跳过", cancelled.Cancelled && cancelled.Skipped == 3 && cancelled.Success == 0);
         Check("取消后原文件仍不在原位", files.All(f => !File.Exists(f)));
-        Check("取消后索引条数不变", svc.Items.Count(i => files.Contains(i.OriginalPath)) == 3);
+        Check("取消后索引条数不变", svc.Items.Count(i => files.Contains(i.OriginalPath, StringComparer.OrdinalIgnoreCase)) == 3);
 
         var two = svc.RestoreMany(created.Take(2).ToList());
         Check("批量恢复两项成功", two.Success == 2 && two.Failed == 0 && !two.Cancelled);
         Check("恢复后内容一致", File.ReadAllText(files[0]) == "batch-content-0" &&
                                 File.ReadAllText(files[1]) == "batch-content-1");
-        Check("已恢复项移出索引", svc.Items.Count(i => files.Contains(i.OriginalPath)) == 1);
+        Check("已恢复项移出索引", svc.Items.Count(i => files.Contains(i.OriginalPath, StringComparer.OrdinalIgnoreCase)) == 1);
 
-        var last = svc.Items.First(i => i.OriginalPath == files[2]);
+        var last = svc.Items.First(i => string.Equals(i.OriginalPath, files[2], StringComparison.OrdinalIgnoreCase));
         var del = svc.DeleteMany(new[] { last });
         Check("批量删除一项成功", del.Success == 1 && del.Failed == 0);
         Check("删除后记录被移除", !svc.Items.Any(i => i.Id == last.Id));
@@ -1392,9 +1418,11 @@ internal static class TestProgram
         var (a2, am2) = Crypto.DeriveKeysLegacy("Correct-Horse-9Battery", salt, 10_000);
         Check("纯 ASCII 口令两种派生一致", a1.SequenceEqual(a2) && am1.SequenceEqual(am2));
 
-        Check("口令下限为 12 位", PasswordPolicy.MinLength == 12);
-        Check("11 位被拒绝", !PasswordPolicy.Validate("Abcdef12345", null, out _));
-        Check("12 位通过", PasswordPolicy.Validate("Abcdef123456", null, out _));
+        Check("口令下限为 6 位", PasswordPolicy.MinLength == 6);
+        Check("5 位被拒绝", !PasswordPolicy.Validate("Abc12", null, out _));
+        Check("6 位纯数字通过", PasswordPolicy.Validate("482917", null, out _));
+        Check("连续数字 123456 被拒绝", !PasswordPolicy.Validate("123456", null, out _));
+        Check("12 位通过", PasswordPolicy.Validate("Abk9mQ2x7Zp4", null, out _));
         Check("首尾空格被拒绝", !PasswordPolicy.Validate(" Abcdef123456", null, out _));
         Check("两次不一致被拒绝", !PasswordPolicy.Validate("Abcdef123456", "Abcdef123457", out _));        Check("常见口令被判定为弱", PasswordPolicy.IsWeak("password1234"));
         Check("键盘序列被判定为弱", PasswordPolicy.IsWeak("qwertyuiop12"));
@@ -1831,6 +1859,7 @@ internal static class TestProgram
         File.Copy(from, halfCopy);
         var plan = new MovePlan
         {
+            Version = 1, // 模拟旧版未带 BatchId 的中断计划
             Phase = MoveJournal.PhaseCopying,
             OldRoot = Path.GetFullPath(root2),
             NewRoot = Path.GetFullPath(root1)
@@ -2975,9 +3004,11 @@ internal static class TestProgram
             Directory.CreateDirectory(active);
             File.WriteAllText(Path.Combine(active, "draft.txt"), "unsaved");
 
+            string activeBaseline = VaultService.ComputeDirectoryBaseline(active, out bool activeComplete);
             File.WriteAllBytes(AppPaths.PendingFile, JsonSerializer.SerializeToUtf8Bytes(new[]
             {
-                new { Path = active, Time = DateTime.Now, OwnerPid = pid, OwnerStartTicks = ticks }
+                new { Path = active, Time = DateTime.Now, OwnerPid = pid, OwnerStartTicks = ticks,
+                    DecryptedAt = DateTime.UtcNow, BaselineHash = activeBaseline, BaselineComplete = activeComplete }
             }));
 
             VaultService.CleanupLeftovers();

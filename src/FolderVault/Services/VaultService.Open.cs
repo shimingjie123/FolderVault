@@ -26,53 +26,58 @@ internal sealed partial class VaultService
         }
     }
 
-    private void PurgeMissingCore(VaultItem item)
+    private void PurgeMissingCore(VaultItem staleItem)
     {
         EnsureCurrentConfig();
         EnsureIndexUsable();
 
-        if (!IsVolumeReady(item.ContainerPath))
+        // I07：按 ID 取磁盘最新记录再核对，绝不拿调用方手里的旧路径判断后直接按 ID 删新记录。
+        MergeDiskIndexForRewrite();
+        var current = Items.FirstOrDefault(x => string.Equals(x.Id, staleItem.Id, StringComparison.OrdinalIgnoreCase))
+                      ?? throw new InvalidOperationException("这条记录已不在最新索引中（可能已被其它窗口处理）。");
+
+        if (!IsVolumeReady(current.ContainerPath))
             throw new InvalidOperationException(
                 "容器所在磁盘当前不可用，无法确认容器是否真的丢失。请接回该磁盘后再移除记录。");
-        if (File.Exists(item.ContainerPath) || Directory.Exists(item.ContainerPath))
-            throw new InvalidOperationException("容器文件仍然存在，已拒绝移除索引记录。");
-        if (!string.IsNullOrEmpty(item.PendingPath) &&
-            (File.Exists(item.PendingPath) || Directory.Exists(item.PendingPath)))
+        if (File.Exists(current.ContainerPath) || Directory.Exists(current.ContainerPath))
+            throw new InvalidOperationException("容器文件仍然存在（可能已迁移到新位置），已拒绝移除索引记录并刷新列表。");
+        if (!string.IsNullOrEmpty(current.PendingPath) &&
+            (File.Exists(current.PendingPath) || Directory.Exists(current.PendingPath)))
             throw new InvalidOperationException("该项目的暂存副本仍然存在，请先重启程序让它自动还原后再试。");
 
         var rec = new RecoveryRecord
         {
             Kind = Journal.KindDelete,
             Phase = "start",
-            Id = item.Id,
-            Original = item.OriginalPath,
+            Id = current.Id,
+            Original = current.OriginalPath,
             Pending = "",
-            Container = item.ContainerPath,
-            Name = item.Name,
-            Sha256 = item.Sha256,
-            IsDirectory = item.IsDirectory,
-            Size = item.Size,
-            Protected = item.Protected,
-            HiddenAt = item.HiddenAt
+            Container = current.ContainerPath,
+            Name = current.Name,
+            Sha256 = current.Sha256,
+            IsDirectory = current.IsDirectory,
+            Size = current.Size,
+            Protected = current.Protected,
+            HiddenAt = current.HiddenAt
         };
         Journal.Save(rec, EncKey, MacKey);
 
-        RemoveItem(item);
+        RemoveItem(current);
         Persist();
-        if (item.Protected) TryUnregisterProtected(item.Id, item.ContainerPath);
+        if (current.Protected) TryUnregisterProtected(current.Id, current.ContainerPath);
         Journal.Clear(rec);
 
         // 失效的隐藏日志会反复报"容器已损坏且无暂存"，容器确认不存在后一并清掉
         try
         {
-            var hideRec = Journal.Load(item.Id, Journal.KindHide, EncKey, MacKey);
+            var hideRec = Journal.Load(current.Id, Journal.KindHide, EncKey, MacKey);
             if (hideRec != null &&
                 !File.Exists(hideRec.Pending) && !Directory.Exists(hideRec.Pending))
                 Journal.Clear(hideRec);
         }
         catch (Exception) { }
 
-        Audit.Log("purge", Audit.Mask(item.Name) + "|ok|" + item.Id[..8]);
+        Audit.Log("purge", Audit.Mask(current.Name) + "|ok|" + current.Id[..8]);
     }
 
     public string Open(VaultItem item, out bool isDirectory, IProgress<ProgressInfo>? progress = null,

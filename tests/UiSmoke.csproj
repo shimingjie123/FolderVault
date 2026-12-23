@@ -27,6 +27,7 @@
     <Compile Include="..\src\FolderVault\Core\RecoveryKey.cs" />
     <Compile Include="..\src\FolderVault\Services\VaultService.*.cs" />
     <Compile Include="..\src\FolderVault\Services\IVaultService.cs" />
+    <Compile Include="..\src\FolderVault\Services\ReleaseVerification.cs" />
     <Compile Include="..\src\FolderVault\Services\UpdateCheck.cs" />
     <Compile Include="..\src\FolderVault\UI\RecoveryKeyForm.cs" />
     <Compile Include="..\src\FolderVault\UI\SecurityQuestionsForm.cs" />
@@ -39,6 +40,9 @@
     <Compile Include="..\src\FolderVault\Shell\Shortcuts.cs" />
     <Compile Include="..\src\FolderVault\UI\WizardForm.cs" />
     <Compile Include="..\src\FolderVault\UI\UiScale.cs" />
+    <Compile Include="..\src\FolderVault\UI\Theme.cs" />
+    <Compile Include="..\src\FolderVault\UI\UiControls.cs" />
+    <Compile Include="..\src\FolderVault\UI\UiListView.cs" />
     <Compile Include="..\src\FolderVault\UI\IntegrationForm.cs" />
     <Compile Include="..\src\FolderVault\UI\PasswordForm.cs" />
     <Compile Include="..\src\FolderVault\Core\PasswordPolicy.cs" />
@@ -66,6 +70,7 @@
     <Compile Include="..\src\FolderVault\UI\MainForm.cs" />
     <Compile Include="..\src\FolderVault\UI\BusyForm.cs" />
     <Compile Include="MainFormSmoke.cs" />
+    <Compile Include="UiReviewRegressionTests.cs" />
   </ItemGroup>
 
 </Project>

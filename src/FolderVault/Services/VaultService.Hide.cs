@@ -28,7 +28,11 @@ internal sealed partial class VaultService
         {
             Audit.Log(protectInPlace ? "protect" : "hide",
                 Path.GetFileName(path) + "|lock-fail|" + ex.GetType().Name);
-            return new HideResult { Path = path, Ok = false, Message = ErrorGuide.Short(ex) };
+            return new HideResult
+            {
+                Path = path, Ok = false, Cancelled = ex is OperationCanceledException,
+                Message = ex is OperationCanceledException ? "已取消：未开始处理或已安全还原原位置。" : ErrorGuide.Short(ex)
+            };
         }
         return result!;
     }
@@ -371,7 +375,10 @@ internal sealed partial class VaultService
             {
                 Path = path,
                 Ok = false,
-                Message = ErrorGuide.Short(ex) + note,
+                Cancelled = ex is OperationCanceledException && !conflict && indexRolledBack,
+                Message = (ex is OperationCanceledException && !conflict && indexRolledBack
+                    ? "已取消：原位置已核对还原，临时副本已清理。"
+                    : ErrorGuide.Short(ex)) + note,
                 Warnings = sourceWarnings
             };
         }

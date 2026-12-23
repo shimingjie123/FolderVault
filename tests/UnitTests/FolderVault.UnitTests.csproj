@@ -55,6 +55,7 @@
     <Compile Include="..\..\src\FolderVault\Core\Rotation.cs" />
     <Compile Include="..\..\src\FolderVault\Services\ConfigImport.cs" />
     <Compile Include="..\..\src\FolderVault\Services\UpdateCheck.cs" />
+    <Compile Include="..\..\src\FolderVault\Services\ReleaseVerification.cs" />
     <Compile Include="*.cs" />
   </ItemGroup>
 

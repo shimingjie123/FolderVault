@@ -1,22 +1,17 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace FolderVault;
 
 internal sealed partial class VaultService
 {
-    // 职责：临时明文目录的登记、保留与清理
-    // ---------- 临时目录清理 ----------
-
-    /// <summary>旧版保留标记；仅用于识别/迁移旧目录，新标记写在 %TEMP%\FolderVault\kept。</summary>
+    // 职责：临时明文目录的登记、基线指纹、保留与清理（T01）
     public const string KeepMarker = "keep-open.txt";
 
     private static string KeepMarkerPath(string dir) =>
         Path.Combine(AppPaths.KeepDir, Path.GetFileName(dir.TrimEnd('\\')) + ".keep");
 
-    /// <summary>
-    /// 是否被用户标记为保留。优先看 work 目录外的新标记；
-    /// 旧版在 work 目录内写的 keep-open.txt 只有内容匹配时才认，避免用户同名文件冲突。
-    /// </summary>
     private static bool IsKept(string dir)
     {
         try
@@ -27,7 +22,6 @@ internal sealed partial class VaultService
             string text = File.ReadAllText(legacy);
             if (!text.StartsWith("保留的临时明文副本", StringComparison.Ordinal)) return false;
 
-            // 迁移到 work 目录外，后续不再受用户文件同名影响
             Directory.CreateDirectory(AppPaths.KeepDir);
             File.WriteAllText(KeepMarkerPath(dir), dir + Environment.NewLine);
             try { File.Delete(legacy); } catch (Exception) { }
@@ -35,7 +29,8 @@ internal sealed partial class VaultService
         }
         catch (Exception)
         {
-            return false;
+            // 标记读取失败时按已保留处理：宁可不自动删，也不冒丢编辑的风险
+            return true;
         }
     }
 
@@ -50,17 +45,18 @@ internal sealed partial class VaultService
         try
         {
             EnsureTempRoot();
-            // 跨进程 read-modify-write 必须串行，否则多个 --hide 进程会互相覆盖登记
             Store.WithIndexLock(() =>
             {
                 var list = ReadPending();
+                if (list == null) return;
                 list.RemoveAll(x => string.Equals(x.Path, dir, StringComparison.OrdinalIgnoreCase));
                 list.Add(new PendingEntry
                 {
                     Path = dir,
                     Time = DateTime.Now,
                     OwnerPid = Environment.ProcessId,
-                    OwnerStartTicks = Store.CurrentProcessStartTicks()
+                    OwnerStartTicks = Store.CurrentProcessStartTicks(),
+                    BaselineComplete = false // 解密未完成前一律不视为有基线
                 });
                 Store.WriteAtomic(AppPaths.PendingFile,
                     JsonSerializer.SerializeToUtf8Bytes(list));
@@ -72,17 +68,21 @@ internal sealed partial class VaultService
         }
     }
 
-    /// <summary>解密完成后记录基线时间，用于判断临时副本是否被外部编辑过。</summary>
+    /// <summary>解密完成后记录内容基线指纹（而非仅记一个时间点，避免 2 秒窗口与保留时间戳替换漏检）。</summary>
     private static void MarkPendingDecrypted(string dir)
     {
+        string fingerprint = ComputeDirectoryBaseline(dir, out bool complete);
         try
         {
             Store.WithIndexLock(() =>
             {
                 var list = ReadPending();
+                if (list == null) return;
                 var e = list.FirstOrDefault(x => string.Equals(x.Path, dir, StringComparison.OrdinalIgnoreCase));
                 if (e == null) return;
                 e.DecryptedAt = DateTime.UtcNow;
+                e.BaselineComplete = complete;
+                e.BaselineHash = complete ? fingerprint : "";
                 Store.WriteAtomic(AppPaths.PendingFile,
                     JsonSerializer.SerializeToUtf8Bytes(list));
             });
@@ -93,7 +93,12 @@ internal sealed partial class VaultService
         }
     }
 
-    /// <summary>本进程登记在册、仍存在的临时明文目录（按打开顺序）。</summary>
+    internal static void RegisterAndMarkBaselineForTest(string dir)
+    {
+        RegisterPendingCleanup(dir);
+        MarkPendingDecrypted(dir);
+    }
+
     public static List<string> ListOwnOpenDirs()
     {
         var result = new List<string>();
@@ -117,7 +122,6 @@ internal sealed partial class VaultService
         return result;
     }
 
-    /// <summary>用户选择保留临时副本：写标记防止后续自动清理，并移除登记。</summary>
     public static void KeepOpenDirs(IEnumerable<string> paths)
     {
         var kept = new List<string>();
@@ -139,6 +143,33 @@ internal sealed partial class VaultService
         RemovePendingEntries(kept);
     }
 
+    /// <summary>用户在退出弹窗中明确选择“删除副本并退出”：只删这批明确选择的目录，不走自动清扫的保守保留逻辑。</summary>
+    public static int DeleteOpenDirsExplicitly(IEnumerable<string> paths)
+    {
+        int failed = 0;
+        var deleted = new List<string>();
+        foreach (string dir in paths)
+        {
+            try
+            {
+                if (!IsInsideTemp(dir) || IsKept(dir)) continue;
+                if (Directory.Exists(dir))
+                {
+                    ClearReadOnly(dir);
+                    Directory.Delete(dir, true);
+                }
+                deleted.Add(dir);
+            }
+            catch (Exception)
+            {
+                failed++;
+                Audit.Log("cleanup", "explicit-delete-fail|" + Audit.Mask(dir));
+            }
+        }
+        RemovePendingEntries(deleted);
+        return failed;
+    }
+
     private static void RemovePendingEntries(IEnumerable<string> paths)
     {
         var set = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
@@ -148,8 +179,9 @@ internal sealed partial class VaultService
             Store.WithIndexLock(() =>
             {
                 var list = ReadPending();
+                if (list == null) return;
                 if (list.RemoveAll(x => set.Contains(x.Path)) > 0)
-                    Store.WriteAtomic(AppPaths.PendingFile, JsonSerializer.SerializeToUtf8Bytes(list));
+                    WritePendingOrDelete(list);
             });
         }
         catch (Exception)
@@ -158,26 +190,57 @@ internal sealed partial class VaultService
         }
     }
 
-    /// <summary>解密完成后目录内是否有文件被写入过（说明外部编辑器可能还有未保存内容）。</summary>
-    private static bool LooksEdited(string dir, PendingEntry entry)
+    private static void WritePendingOrDelete(List<PendingEntry> list)
     {
-        if (entry.DecryptedAt == default) return false;
-        DateTime cutoff = entry.DecryptedAt.AddSeconds(2);
+        if (list.Count == 0)
+        {
+            if (File.Exists(AppPaths.PendingFile)) File.Delete(AppPaths.PendingFile);
+        }
+        else Store.WriteAtomic(AppPaths.PendingFile, JsonSerializer.SerializeToUtf8Bytes(list));
+    }
+
+    /// <summary>
+    /// 计算目录完整基线指纹：相对路径 + 文件长度 + 修改时间 + 内容 SHA-256（以及目录项本身，能发现新建空目录）。
+    /// 任何枚举/读取异常或超过 200,000 项都令 complete=false —— 无法确认即不自动清理。
+    /// </summary>
+    internal static string ComputeDirectoryBaseline(string dir, out bool complete)
+    {
+        complete = false;
+        if (!Directory.Exists(dir)) return "";
         try
         {
-            if (!Directory.Exists(dir)) return false;
-            int guard = 0;
-            foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            var lines = new List<string>();
+            int count = 0;
+            var opts = new EnumerationOptions
             {
-                if (++guard > 200_000) return false;
-                if (File.GetLastWriteTimeUtc(f) > cutoff) return true;
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = false,
+                AttributesToSkip = 0
+            };
+            foreach (string d in Directory.EnumerateDirectories(dir, "*", opts))
+            {
+                if (++count > 200_000) return "";
+                lines.Add("D|" + Path.GetRelativePath(dir, d));
             }
+            foreach (string f in Directory.EnumerateFiles(dir, "*", opts))
+            {
+                if (++count > 200_000) return "";
+                long len = new FileInfo(f).Length;
+                long ticks = File.GetLastWriteTimeUtc(f).Ticks;
+                byte[] hash;
+                using (var fs = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 81920))
+                    hash = SHA256.HashData(fs);
+                lines.Add("F|" + Path.GetRelativePath(dir, f) + "|" + len + "|" + ticks + "|" + Convert.ToHexString(hash));
+            }
+            lines.Sort(StringComparer.Ordinal);
+            byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", lines)));
+            complete = true;
+            return Convert.ToHexString(digest);
         }
         catch (Exception)
         {
-            return false;
+            return "";
         }
-        return false;
     }
 
     public static int CleanupLeftovers()
@@ -185,7 +248,6 @@ internal sealed partial class VaultService
         int failed = 0;
         try
         {
-            // 清理是尽力而为：另一个进程长时间隐藏时不阻塞启动/退出
             Store.WithGlobalLock(TimeSpan.FromSeconds(2), () => failed = CleanupLeftoversCore());
         }
         catch (Exception)
@@ -199,67 +261,73 @@ internal sealed partial class VaultService
     private static int CleanupLeftoversCore()
     {
         int failed = 0;
-        Store.CleanupStaleTempFiles();
+        try { Store.CleanupStaleTempFiles(); } catch { }
         var list = ReadPending();
-        var keep = new List<PendingEntry>();
+        if (list == null)
+        {
+            Audit.Log("cleanup", "pending-unreadable-skip");
+            return 1; // pending.json 不可读时绝不清空登记或盲扫
+        }
+
+        var retained = new List<PendingEntry>();
+        var removedRecords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var e in list)
         {
-            if (string.IsNullOrEmpty(e.Path)) continue;
-
-            // 只删自己临时目录里的东西：pending.json 可被同用户改写，不能当删除指令用
-            if (!IsInsideTemp(e.Path))
+            if (string.IsNullOrEmpty(e.Path) || !IsInsideTemp(e.Path))
             {
-                Audit.Log("cleanup", "skip-outside");
+                removedRecords.Add(e.Path ?? ""); // 只移除非法登记项，不触碰对应路径
                 continue;
             }
-
-            if (IsActiveOwner(e.OwnerPid, e.OwnerStartTicks, e.Path)) continue;
-
+            if (IsActiveOwner(e.OwnerPid, e.OwnerStartTicks, e.Path))
+            {
+                retained.Add(e); // T01：活动实例的基线必须保留，不能被重写丢弃
+                continue;
+            }
+            if (!Directory.Exists(e.Path))
+            {
+                removedRecords.Add(e.Path);
+                continue;
+            }
             if (IsKept(e.Path))
             {
-                Audit.Log("cleanup", "skip-kept|" + Audit.Mask(e.Path));
+                retained.Add(e);
                 continue;
             }
 
-            // 解密后被外部编辑过的副本默认保留：里面可能有用户尚未保存的新内容
-            if (LooksEdited(e.Path, e))
+            if (!IsUnchangedWithCompleteBaseline(e, out string reason))
             {
                 failed++;
-                keep.Add(e);
-                Audit.Log("cleanup", "keep-edited|" + Audit.Mask(e.Path));
+                retained.Add(e);
+                Audit.Log("cleanup", "keep-unconfirmed|" + Audit.Mask(e.Path));
                 continue;
             }
 
             try
             {
-                if (Directory.Exists(e.Path))
-                {
-                    ClearReadOnly(e.Path);
-                    Directory.Delete(e.Path, true);
-                }
+                ClearReadOnly(e.Path);
+                Directory.Delete(e.Path, true);
+                removedRecords.Add(e.Path);
             }
             catch (Exception)
             {
                 failed++;
-                keep.Add(e);
+                retained.Add(e);
                 Audit.Log("cleanup", "fail|" + Audit.Mask(e.Path));
             }
         }
 
+        // 写回前在 IndexLock 内合并其它进程新写入的登记，绝不覆盖并发新增项
         try
         {
-            // 与 RegisterPendingCleanup 共用索引锁，避免跨进程读-改-写互相覆盖
             Store.WithIndexLock(() =>
             {
-                if (keep.Count == 0)
-                {
-                    if (File.Exists(AppPaths.PendingFile)) File.Delete(AppPaths.PendingFile);
-                }
-                else
-                {
-                    Store.WriteAtomic(AppPaths.PendingFile,
-                        JsonSerializer.SerializeToUtf8Bytes(keep));
-                }
+                var latest = ReadPending() ?? new List<PendingEntry>();
+                latest.RemoveAll(x => removedRecords.Contains(x.Path));
+                var mergedByPath = new Dictionary<string, PendingEntry>(StringComparer.OrdinalIgnoreCase);
+                foreach (var x in latest) if (!string.IsNullOrEmpty(x.Path)) mergedByPath[x.Path] = x;
+                foreach (var r in retained) mergedByPath[r.Path] = r; // 更新保留项的基线字段
+                WritePendingOrDelete(mergedByPath.Values.ToList());
             });
         }
         catch (Exception)
@@ -268,77 +336,63 @@ internal sealed partial class VaultService
             Audit.Log("cleanup", "pending-save-fail");
         }
 
-        failed += TrySweepOpenDirs();
+        SweepEmptyUntrackedOpenDirs();
         return failed;
     }
 
-    /// <summary>清理所有遗留的 open_* 明文目录（不碰仍被活动进程使用的目录）。</summary>
-    private static int TrySweepOpenDirs()
+    private static bool IsUnchangedWithCompleteBaseline(PendingEntry e, out string reason)
     {
-        int failed = 0;
+        reason = "";
+        if (!e.BaselineComplete || string.IsNullOrEmpty(e.BaselineHash))
+        {
+            reason = "缺少完整解密基线";
+            return false;
+        }
+        string now = ComputeDirectoryBaseline(e.Path, out bool complete);
+        if (!complete)
+        {
+            reason = "目录扫描不完整或文件正被占用";
+            return false;
+        }
+        if (!string.Equals(now, e.BaselineHash, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "临时副本与解密完成时相比发生了变化";
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>无基线的未跟踪目录只清理“确认为空目录且非活动/未保留”的外壳；有内容的保留给用户核对。</summary>
+    private static void SweepEmptyUntrackedOpenDirs()
+    {
         try
         {
-            if (!Directory.Exists(AppPaths.TempRoot)) return 0;
-            var pendingByPath = ReadPending()
-                .Where(x => !string.IsNullOrEmpty(x.Path))
-                .GroupBy(x => x.Path, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+            if (!Directory.Exists(AppPaths.TempRoot)) return;
+            var pendingPaths = new HashSet<string>(
+                (ReadPending() ?? new List<PendingEntry>()).Select(x => x.Path),
+                StringComparer.OrdinalIgnoreCase);
 
             foreach (var dir in Directory.EnumerateDirectories(AppPaths.TempRoot, "open_*"))
             {
-                string name = Path.GetFileName(dir);
-                if (TryParseOwner(name, out int pid, out long ticks))
-                {
-                    if (IsActiveOwner(pid, ticks, dir)) continue;
-                }
-                else
-                {
-                    // 旧版本目录没有进程标记：只清理一小时以前的，避免误删仍在运行的旧实例
-                    try
-                    {
-                        if (Directory.GetLastWriteTimeUtc(dir) > DateTime.UtcNow.AddHours(-1)) continue;
-                    }
-                    catch (Exception) { continue; }
-                }
-
-                if (IsKept(dir))
-                {
-                    Audit.Log("cleanup", "skip-kept|" + name);
-                    continue;
-                }
-
-                if (pendingByPath.TryGetValue(dir, out var entry) && LooksEdited(dir, entry))
-                {
-                    failed++;
-                    Audit.Log("cleanup", "keep-edited|" + name);
-                    continue;
-                }
-
+                if (pendingPaths.Contains(dir) || IsKept(dir)) continue;
+                if (TryParseOwner(Path.GetFileName(dir), out int pid, out long ticks) &&
+                    IsActiveOwner(pid, ticks, dir)) continue;
                 try
                 {
-                    ClearReadOnly(dir);
-                    Directory.Delete(dir, true);
+                    if (Directory.EnumerateFileSystemEntries(dir).Any()) continue; // 有内容无基线：保留
+                    File.SetAttributes(dir, FileAttributes.Directory);
+                    Directory.Delete(dir);
                 }
-                catch (Exception)
-                {
-                    failed++;
-                    Audit.Log("cleanup", "sweep-fail|" + name);
-                }
+                catch { }
             }
         }
-        catch (Exception)
-        {
-            failed++;
-            Audit.Log("cleanup", "sweep-fail");
-        }
-        return failed;
+        catch { }
     }
 
     private static bool TryParseOwner(string dirName, out int pid, out long ticks)
     {
         pid = 0;
         ticks = 0;
-        // open_<pid>_<startTicks>_...
         if (!dirName.StartsWith("open_", StringComparison.Ordinal)) return false;
         string[] parts = dirName.Split('_');
         if (parts.Length < 4) return false;
@@ -347,19 +401,12 @@ internal sealed partial class VaultService
 
     private static bool IsActiveOwner(int pid, long ticks, string path)
     {
-        if (pid > 0 && pid != Environment.ProcessId && Store.IsProcessAlive(pid, ticks))
-        {
-            Audit.Log("cleanup", "skip-active");
-            return true;
-        }
-
-        // 没有所有者信息时，只保护近期目录
+        if (pid > 0 && pid != Environment.ProcessId && Store.IsProcessAlive(pid, ticks)) return true;
         if (pid <= 0)
         {
             try { return Directory.GetLastWriteTimeUtc(path) > DateTime.UtcNow.AddHours(-1); }
             catch (Exception) { return true; }
         }
-
         return false;
     }
 
@@ -378,7 +425,6 @@ internal sealed partial class VaultService
         }
     }
 
-    /// <summary>锁定时把密钥从内存里抹掉，并让这个服务实例永久失效。</summary>
     public void Forget()
     {
         _forgotten = true;
@@ -395,11 +441,12 @@ internal sealed partial class VaultService
         public DateTime Time { get; set; }
         public int OwnerPid { get; set; }
         public long OwnerStartTicks { get; set; }
-        /// <summary>解密完成时间；用于判断副本是否在打开后被外部编辑过。</summary>
         public DateTime DecryptedAt { get; set; }
+        public string BaselineHash { get; set; } = "";
+        public bool BaselineComplete { get; set; }
     }
 
-    private static List<PendingEntry> ReadPending()
+    private static List<PendingEntry>? ReadPending()
     {
         try
         {
@@ -410,8 +457,7 @@ internal sealed partial class VaultService
         catch (Exception)
         {
             Audit.Log("cleanup", "pending-read-fail");
-            return new List<PendingEntry>();
+            return null; // 区分“没有文件”和“文件不可读”
         }
     }
-
 }

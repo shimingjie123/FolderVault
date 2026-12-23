@@ -25,20 +25,21 @@ internal sealed class ErrorCardForm : Form
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
         AutoScaleMode = AutoScaleMode.Dpi;
-        BackColor = Color.White;
-        Font = new Font("Microsoft YaHei UI", 9F);
-        ClientSize = new Size(560, 420);
+        ClientSize = new Size(560, 440);
+        Theme.ApplyForm(this);
 
-        int y = 14;
+        int y = 16;
 
         var title = new Label
         {
             Text = card.Title,
-            Font = new Font("Microsoft YaHei UI", 11.5F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(150, 40, 40),
+            Font = Theme.Ui(13F, FontStyle.Bold),
+            ForeColor = Theme.Danger,
+            BackColor = Color.Transparent,
             AutoSize = false,
             Location = new Point(18, y),
-            Size = new Size(524, 46)
+            Size = new Size(524, 46),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
         };
         Controls.Add(title);
         y += 50;
@@ -46,49 +47,65 @@ internal sealed class ErrorCardForm : Form
         var safetyBox = new Panel
         {
             Location = new Point(18, y),
-            Size = new Size(524, 58),
-            BackColor = Color.FromArgb(240, 248, 240),
-            Padding = new Padding(10, 8, 10, 8)
+            Size = new Size(524, 60),
+            BackColor = Theme.SuccessSoft,
+            Padding = new Padding(14, 8, 10, 8),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+        };
+        safetyBox.Paint += (_, e) =>
+        {
+            using var brush = new SolidBrush(Theme.Success);
+            e.Graphics.FillRectangle(brush, 0, 0, UiScale.Px(3), safetyBox.Height);
         };
         safetyBox.Controls.Add(new Label
         {
             Text = "你的数据安全吗\n" + card.Safety,
             Dock = DockStyle.Fill,
-            ForeColor = Color.FromArgb(40, 90, 50),
+            BackColor = Color.Transparent,
+            ForeColor = Theme.SuccessText,
             AutoSize = false
         });
         Controls.Add(safetyBox);
-        y += 66;
+        y += 68;
 
         var stepsTitle = new Label
         {
             Text = "下一步",
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
+            Font = Theme.Heading,
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent,
             Location = new Point(18, y),
             AutoSize = true
         };
         Controls.Add(stepsTitle);
-        y += 22;
+        y += 24;
 
         var steps = new Label
         {
             Text = StepsText(card.Steps),
+            Font = Theme.Body,
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent,
             Location = new Point(18, y),
             Size = new Size(524, 96),
-            AutoSize = false
+            AutoSize = false,
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
         };
         Controls.Add(steps);
-        y += 100;
+        y += 102;
 
         if (!string.IsNullOrEmpty(card.Extra))
         {
             var extra = new Label
             {
                 Text = card.Extra,
+                Font = Theme.Body,
                 Location = new Point(18, y),
                 Size = new Size(524, 40),
-                ForeColor = Color.FromArgb(90, 90, 90),
-                AutoSize = false
+                ForeColor = Theme.TextSecondary,
+                BackColor = Color.Transparent,
+                AutoSize = false,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
             Controls.Add(extra);
             y += 44;
@@ -97,7 +114,11 @@ internal sealed class ErrorCardForm : Form
         _detailLink.Text = "技术细节（排查时用）";
         _detailLink.Location = new Point(18, y);
         _detailLink.AutoSize = true;
-        _detailLink.LinkColor = Color.FromArgb(60, 100, 160);
+        _detailLink.BackColor = Color.Transparent;
+        _detailLink.LinkColor = Theme.Accent;
+        _detailLink.ActiveLinkColor = Theme.AccentPressed;
+        _detailLink.VisitedLinkColor = Theme.Accent;
+        _detailLink.LinkBehavior = LinkBehavior.HoverUnderline;
         _detailLink.LinkClicked += (_, _) => ToggleDetail();
         Controls.Add(_detailLink);
         y += 24;
@@ -105,36 +126,34 @@ internal sealed class ErrorCardForm : Form
         _detail.Text = card.Detail;
         _detail.Location = new Point(18, y);
         _detail.Size = new Size(524, 46);
-        _detail.ForeColor = Color.FromArgb(110, 110, 110);
+        _detail.ForeColor = Theme.TextMuted;
+        _detail.BackColor = Color.Transparent;
         _detail.Visible = false;
         _detail.AutoSize = false;
+        _detail.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         Controls.Add(_detail);
 
-        var copy = new Button
-        {
-            Text = "复制诊断信息",
-            Location = new Point(18, 372),
-            Size = new Size(118, 30)
-        };
+        int buttonTop = 440 - 18 - 34;
+
+        var copy = Theme.Button("复制诊断信息", UiButtonKind.Secondary, autoSize: false);
+        copy.Location = new Point(18, buttonTop);
+        copy.Size = new Size(126, 34);
+        copy.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
         copy.Click += (_, _) => CopyDiagnostics();
         Controls.Add(copy);
 
-        var terms = new Button
-        {
-            Text = "术语看不懂？",
-            Location = new Point(144, 372),
-            Size = new Size(110, 30)
-        };
+        var terms = Theme.Button("术语看不懂？", UiButtonKind.Secondary, autoSize: false);
+        terms.Location = new Point(152, buttonTop);
+        terms.Size = new Size(114, 34);
+        terms.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
         terms.Click += (_, _) => ShowGlossary();
         Controls.Add(terms);
 
-        var ok = new Button
-        {
-            Text = "知道了",
-            DialogResult = DialogResult.OK,
-            Location = new Point(442, 372),
-            Size = new Size(100, 30)
-        };
+        var ok = Theme.Button("知道了", UiButtonKind.Primary, autoSize: false);
+        ok.DialogResult = DialogResult.OK;
+        ok.Location = new Point(442, buttonTop);
+        ok.Size = new Size(100, 34);
+        ok.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
         Controls.Add(ok);
         AcceptButton = ok;
         CancelButton = ok;
@@ -153,7 +172,7 @@ internal sealed class ErrorCardForm : Form
         _detailShown = !_detailShown;
         _detail.Visible = _detailShown;
         _detailLink.Text = _detailShown ? "收起技术细节" : "技术细节（排查时用）";
-        if (_detailShown) Height = Math.Max(Height, UiScale.Px(520));
+        if (_detailShown) Height = Math.Max(Height, UiScale.Px(540));
     }
 
     private void CopyDiagnostics()

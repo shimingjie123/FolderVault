@@ -2,35 +2,42 @@ using System.Text.Json;
 
 namespace FolderVault;
 
-/// <summary>单个待搬容器（A-11）。</summary>
+/// <summary>单个待搬容器（A-11）。意图字段先于文件操作落盘，恢复时不信任内存布尔值。</summary>
 internal sealed class MoveEntry
 {
     public string Id { get; set; } = "";
-    /// <summary>原文件路径（回到"每个磁盘一个"的默认布局时，用它决定去哪个盘）。</summary>
     public string OriginalPath { get; set; } = "";
     public string From { get; set; } = "";
     public string To { get; set; } = "";
     public long Size { get; set; }
-    /// <summary>索引里没有对应记录的容器（孤儿），搬完只保留文件，不改索引。</summary>
     public bool Orphan { get; set; }
-    /// <summary>已经从 From 搬到 To（或已改名）；崩溃续跑据此判断。</summary>
+
+    /// <summary>兼容旧计划：已完成搬运。新逻辑以实际文件身份与落盘索引为准。</summary>
     public bool Done { get; set; }
-    /// <summary>只在同卷改名时为真：回滚只需改回名字。</summary>
+    /// <summary>兼容旧计划：已执行同卷改名。崩溃可能发生在改名后、该标志写盘前。</summary>
     public bool Renamed { get; set; }
+
+    /// <summary>rename / copy（计划 Version≥2 时在意图阶段写入）。</summary>
+    public string Operation { get; set; } = "";
+    /// <summary>pending / intent / ready。intent 落盘后才允许触碰源文件。</summary>
+    public string State { get; set; } = "pending";
+    /// <summary>本次跨卷复制的独占暂存路径（与 To 同目录，发布前 To 不会出现半成品）。</summary>
+    public string Staging { get; set; } = "";
+    /// <summary>计划落盘时确认 To 尚不存在：只有为 true 才证明 To 若出现必非用户原有文件。</summary>
+    public bool TargetAbsentAtPlan { get; set; }
+    /// <summary>源容器密文的 SHA-256（hex），用于核对 To/From 是否为本批那份精确字节。</summary>
+    public string CipherSha256 { get; set; } = "";
 }
 
-/// <summary>
-/// A-11：迁移"保险箱根目录"的中途状态。
-/// 与隐藏/恢复的 <see cref="RecoveryRecord"/> 分开存（<c>journal/move.plan</c>），
-/// 因为它描述的是"一批容器 + 两个目录"，塞进单条记录会让那套严格校验失效。
-/// </summary>
 internal sealed class MovePlan
 {
-    public int Version { get; set; } = 1;
+    /// <summary>1=旧格式（无批次所有权信息）；2=带 BatchId、意图与目标预先不存在证明。</summary>
+    public int Version { get; set; } = 2;
     public string Phase { get; set; } = MoveJournal.PhasePlanned;
     public string OldRoot { get; set; } = "";
     public string NewRoot { get; set; } = "";
     public string NewRootSerial { get; set; } = "";
+    public string BatchId { get; set; } = "";
     public List<MoveEntry> Items { get; set; } = new();
     public int OwnerPid { get; set; }
     public long OwnerStartTicks { get; set; }
@@ -41,20 +48,116 @@ internal static class MoveJournal
 {
     public const string PhasePlanned = "planned";
     public const string PhaseCopying = "copying";
-    public const string PhaseCopied = "copied";
+    public const string PhaseCopied = "copied"; // 文件已就绪但索引尚未提交（历史名保留）
     public const string PhaseReindexed = "reindexed";
+    public const string PhaseConfigCommitted = "config-committed";
     public const string PhaseDeletePending = "delete-pending";
     public const string PhaseConflict = "conflict";
 
     private static readonly string[] Phases =
     {
-        PhasePlanned, PhaseCopying, PhaseCopied, PhaseReindexed, PhaseDeletePending, PhaseConflict
+        PhasePlanned, PhaseCopying, PhaseCopied, PhaseReindexed, PhaseConfigCommitted,
+        PhaseDeletePending, PhaseConflict
     };
 
     private static readonly JsonSerializerOptions Opts = new() { WriteIndented = false };
 
-    /// <summary>刻意不用 .bin：它不属于"单条 hide/restore 日志"，不该被那套加载与隔离逻辑当成损坏记录。</summary>
     public static string FilePath => Path.Combine(AppPaths.JournalDir, "move.plan");
+    /// <summary>F01：逐项意图/完成的追加式加密事件帧（静态全表只在阶段边界写 move.plan）。</summary>
+    public static string EventsPath => Path.Combine(AppPaths.JournalDir, "move.events");
+
+    private static readonly byte[] EventMagic = { (byte)'F', (byte)'M', (byte)'V', (byte)'1' };
+    private const int EventHeaderSize = 8;
+
+    public static long JournalBytesWrittenForTest;
+    public static long JournalFlushesForTest;
+
+    public static void ResetIoCounters()
+    {
+        JournalBytesWrittenForTest = 0;
+        JournalFlushesForTest = 0;
+    }
+
+    internal sealed class MoveEventRecord
+    {
+        public int Index { get; set; }
+        public string State { get; set; } = "";
+        public string CipherSha256 { get; set; } = "";
+    }
+
+    /// <summary>追加一条小型加密事件（写透 + Flush(true)），绝不重写整份计划表。</summary>
+    public static void AppendEvent(int index, string state, string cipherSha256, byte[] encKey, byte[] macKey)
+    {
+        AppPaths.EnsureRoot();
+        Directory.CreateDirectory(AppPaths.JournalDir);
+        var ev = new MoveEventRecord { Index = index, State = state, CipherSha256 = cipherSha256 };
+        byte[] payload = Crypto.EncryptBytes(JsonSerializer.SerializeToUtf8Bytes(ev, Opts), encKey, macKey);
+        byte[] frame = new byte[EventHeaderSize + payload.Length];
+        EventMagic.CopyTo(frame, 0);
+        BitConverter.GetBytes(payload.Length).CopyTo(frame, 4);
+        payload.CopyTo(frame, EventHeaderSize);
+
+        using (var fs = new FileStream(EventsPath, FileMode.Append, FileAccess.Write, FileShare.None,
+                   4096, FileOptions.WriteThrough))
+        {
+            fs.Write(frame, 0, frame.Length);
+            fs.Flush(true);
+        }
+        JournalBytesWrittenForTest += frame.Length;
+        JournalFlushesForTest++;
+    }
+
+    /// <summary>
+    /// 读取不可变基线计划并叠加完整事件帧；尾部残缺帧只丢未写完的那条（恢复端再核对真实文件身份兜底）。
+    /// 事件文件存在但读取失败时抛异常，绝不把残缺计划当成完整清单。
+    /// </summary>
+    public static MovePlan? LoadEffective(byte[] encKey, byte[] macKey)
+    {
+        var plan = Load(encKey, macKey);
+        if (plan == null) return null;
+        if (!File.Exists(EventsPath)) return plan;
+
+        byte[] all = Store.ReadAllBytesWithRetry(EventsPath); // 读取异常直接抛出给调用方保留现场
+        int pos = 0;
+        int applied = 0;
+        while (pos < all.Length)
+        {
+            int remaining = all.Length - pos;
+            if (remaining < EventHeaderSize) break; // 半条帧头残尾
+            var span = all.AsSpan(pos);
+            if (!span[..4].SequenceEqual(EventMagic)) break; // 追加式尾部残字节，后续不再解读
+            int length = BitConverter.ToInt32(span.Slice(4, 4));
+            if (length <= 0 || length > 65536 || pos + EventHeaderSize + (long)length > all.Length)
+                break; // 半条正文或非法长度残尾
+
+            MoveEventRecord? ev;
+            try
+            {
+                byte[] plain = Crypto.DecryptBytes(span.Slice(EventHeaderSize, length).ToArray(), encKey, macKey);
+                ev = JsonSerializer.Deserialize<MoveEventRecord>(plain, Opts);
+            }
+            catch (Exception) { break; } // 该帧未写完整/认证失败，停止回放
+            if (ev == null || ev.Index < 0 || ev.Index >= plan.Items.Count) break;
+
+            var entry = plan.Items[ev.Index];
+            if (ev.State == "intent")
+            {
+                if (entry.State != "ready") entry.State = "intent"; // 单调：不回退已 ready 的项
+                if (ev.CipherSha256.Length > 0) entry.CipherSha256 = ev.CipherSha256;
+            }
+            else if (ev.State == "ready")
+            {
+                entry.State = "ready";
+                entry.Done = true;
+                entry.Renamed = string.Equals(entry.Operation, "rename", StringComparison.Ordinal);
+                if (ev.CipherSha256.Length > 0) entry.CipherSha256 = ev.CipherSha256;
+            }
+            pos += EventHeaderSize + length;
+            applied++;
+        }
+        if (pos < all.Length) Audit.Log("move", "event-tail-skipped-at=" + pos);
+        return plan;
+    }
 
     public static bool Exists
     {
@@ -74,11 +177,14 @@ internal static class MoveJournal
         plan.UpdatedAt = DateTime.Now;
 
         AppPaths.EnsureRoot();
+        Directory.CreateDirectory(AppPaths.JournalDir);
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(plan, Opts);
-        Store.WriteAtomic(FilePath, Crypto.EncryptBytes(json, encKey, macKey));
+        byte[] sealedBytes = Crypto.EncryptBytes(json, encKey, macKey);
+        Store.WriteAtomic(FilePath, sealedBytes);
+        JournalBytesWrittenForTest += sealedBytes.Length;
+        JournalFlushesForTest++;
     }
 
-    /// <summary>读取；不存在或无法解析返回 null（无法解析时由调用方决定是否隔离）。</summary>
     public static MovePlan? Load(byte[] encKey, byte[] macKey)
     {
         try
@@ -101,7 +207,8 @@ internal static class MoveJournal
         try
         {
             if (File.Exists(FilePath)) File.Delete(FilePath);
-            return true;
+            if (File.Exists(EventsPath)) File.Delete(EventsPath);
+            return !File.Exists(FilePath) && !File.Exists(EventsPath);
         }
         catch (Exception)
         {
@@ -109,7 +216,6 @@ internal static class MoveJournal
         }
     }
 
-    /// <summary>把读不出内容的迁移日志改名隔离，避免它永久挡住后续迁移。</summary>
     public static bool Quarantine()
     {
         try
@@ -118,6 +224,7 @@ internal static class MoveJournal
             string target = FilePath + ".quarantined-" +
                             DateTime.Now.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture);
             File.Move(FilePath, target);
+            if (File.Exists(EventsPath)) File.Move(EventsPath, target + ".events");
             return true;
         }
         catch (Exception)
@@ -132,9 +239,13 @@ internal static class MoveJournal
     private static bool IsValid(MovePlan plan, out string error)
     {
         error = "";
-        if (plan.Version != 1) { error = "版本不支持"; return false; }
+        if (plan.Version != 1 && plan.Version != 2) { error = "版本不支持"; return false; }
+        if (plan.Version == 2 && !Guid.TryParseExact(plan.BatchId, "N", out _))
+        {
+            error = "批次 ID 非法";
+            return false;
+        }
         if (!Phases.Contains(plan.Phase)) { error = "阶段未知"; return false; }
-        // NewRoot 为空表示"回到默认逐卷布局"，此时每个条目各自落在原路径所在磁盘
         bool toDefault = plan.NewRoot.Length == 0;
         if (!toDefault && !Path.IsPathFullyQualified(plan.NewRoot)) { error = "新根目录不是绝对路径"; return false; }
         if (plan.OldRoot.Length > 0 && !Path.IsPathFullyQualified(plan.OldRoot))
@@ -160,6 +271,15 @@ internal static class MoveJournal
             if (!toDefault && !Path.GetFullPath(e.To).StartsWith(newRoot, StringComparison.OrdinalIgnoreCase))
             {
                 error = "目标路径不在新根目录下";
+                return false;
+            }
+            if (e.Staging.Length > 0 &&
+                (!Path.IsPathFullyQualified(e.Staging) ||
+                 !string.Equals(Path.GetDirectoryName(e.Staging), Path.GetDirectoryName(e.To),
+                     StringComparison.OrdinalIgnoreCase) ||
+                 !Path.GetFileName(e.Staging).StartsWith(".fvmove-", StringComparison.Ordinal)))
+            {
+                error = "暂存路径不合法";
                 return false;
             }
             if (e.Orphan) continue;

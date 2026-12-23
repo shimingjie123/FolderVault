@@ -25,6 +25,7 @@
     <Compile Include="..\src\FolderVault\Core\RecoveryKey.cs" />
     <Compile Include="..\src\FolderVault\Services\VaultService.*.cs" />
     <Compile Include="..\src\FolderVault\Services\IVaultService.cs" />
+    <Compile Include="..\src\FolderVault\Services\ReleaseVerification.cs" />
     <Compile Include="..\src\FolderVault\Services\UpdateCheck.cs" />
     <Compile Include="..\src\FolderVault\Services\FileLock.cs" />
     <Compile Include="..\src\FolderVault\Shell\ShellNative.cs" />
@@ -46,6 +47,7 @@
     <Compile Include="..\src\FolderVault\Services\VaultService.cs" />
     <Compile Include="..\src\FolderVault\Services\ConfigImport.cs" />
     <Compile Include="Program.cs" />
+    <Compile Include="ReviewRegressionTests.cs" />
   </ItemGroup>
 
 </Project>

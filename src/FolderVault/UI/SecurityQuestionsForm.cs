@@ -11,9 +11,9 @@ internal sealed class SecurityQuestionsForm : Form
 {
     private readonly bool _recovery;
     private readonly int[] _configuredIds = Array.Empty<int>();
-    private readonly TextBox[] _answerBoxes = new TextBox[SecurityQuestions.Count];
-    private readonly TextBox _newPwd = new();
-    private readonly TextBox _newPwd2 = new();
+    private readonly UiTextBox[] _answerBoxes = new UiTextBox[SecurityQuestions.Count];
+    private readonly UiTextBox _newPwd = new();
+    private readonly UiTextBox _newPwd2 = new();
     private readonly Label _err = new();
 
     public int[] QuestionIds { get; private set; } = Array.Empty<int>();
@@ -34,11 +34,10 @@ internal sealed class SecurityQuestionsForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Microsoft YaHei UI", 9F);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
-        int y = 16;
+        int y = 18;
         var hint = new Label
         {
             Text = recovery
@@ -48,11 +47,12 @@ internal sealed class SecurityQuestionsForm : Form
             Left = 16,
             Top = y,
             Width = 508,
-            Height = 50,
-            ForeColor = Color.FromArgb(70, 70, 70)
+            Height = 52,
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent
         };
         Controls.Add(hint);
-        y += 58;
+        y += 62;
 
         for (int i = 0; i < SecurityQuestions.Count; i++)
         {
@@ -66,21 +66,24 @@ internal sealed class SecurityQuestionsForm : Form
                 Left = 16,
                 Top = y,
                 Width = 508,
-                Height = 20
+                Height = 20,
+                ForeColor = Theme.Text,
+                BackColor = Color.Transparent
             });
             y += 24;
 
-            var answer = new TextBox
+            var answer = new UiTextBox
             {
                 Left = 16,
                 Top = y,
                 Width = 508,
+                Height = 32,
                 ImeMode = ImeMode.On,
                 MaxLength = 128
             };
             _answerBoxes[i] = answer;
             Controls.Add(answer);
-            y += 34;
+            y += 40;
         }
 
         Controls.Add(new Label
@@ -90,61 +93,60 @@ internal sealed class SecurityQuestionsForm : Form
             Top = y,
             Width = 508,
             Height = 20,
-            ForeColor = Color.FromArgb(100, 100, 100)
+            ForeColor = Theme.TextMuted,
+            BackColor = Color.Transparent
         });
         y += 28;
 
         if (recovery)
         {
-            Controls.Add(new Label { Text = "新主密码", Left = 16, Top = y, Width = 200 });
+            Controls.Add(new Label { Text = "新主密码", Left = 16, Top = y, Width = 200, ForeColor = Theme.Text, BackColor = Color.Transparent });
             _newPwd.Left = 16;
             _newPwd.Top = y + 22;
             _newPwd.Width = 508;
+            _newPwd.Height = 32;
+            _newPwd.Font = Theme.Mono(10F);
             _newPwd.UseSystemPasswordChar = true;
             _newPwd.MaxLength = 128;
             Controls.Add(_newPwd);
-            y += 52;
+            y += 60;
 
-            Controls.Add(new Label { Text = "再输一次", Left = 16, Top = y, Width = 200 });
+            Controls.Add(new Label { Text = "再输一次", Left = 16, Top = y, Width = 200, ForeColor = Theme.Text, BackColor = Color.Transparent });
             _newPwd2.Left = 16;
             _newPwd2.Top = y + 22;
             _newPwd2.Width = 508;
+            _newPwd2.Height = 32;
+            _newPwd2.Font = Theme.Mono(10F);
             _newPwd2.UseSystemPasswordChar = true;
             _newPwd2.MaxLength = 128;
             Controls.Add(_newPwd2);
-            y += 52;
+            y += 60;
         }
 
         _err.Left = 16;
         _err.Top = y;
         _err.Width = 508;
         _err.Height = 36;
-        _err.ForeColor = Color.Firebrick;
+        _err.ForeColor = Theme.Danger;
+        _err.BackColor = Color.Transparent;
         _err.Text = error ?? "";
         Controls.Add(_err);
-        y += 40;
+        y += 44;
 
-        ClientSize = new Size(540, y + 48);
+        ClientSize = new Size(540, y + 52);
 
-        var ok = new Button
-        {
-            Text = recovery ? "重置密码" : "确定",
-            Left = ClientSize.Width - 196,
-            Top = ClientSize.Height - 40,
-            Width = 80,
-            Height = 30,
-            FlatStyle = FlatStyle.System
-        };
-        var cancel = new Button
-        {
-            Text = "取消",
-            Left = ClientSize.Width - 100,
-            Top = ClientSize.Height - 40,
-            Width = 80,
-            Height = 30,
-            DialogResult = DialogResult.Cancel,
-            FlatStyle = FlatStyle.System
-        };
+        int okW = recovery ? 96 : 84;
+        var ok = Theme.Button(recovery ? "重置密码" : "确定", UiButtonKind.Primary, autoSize: false);
+        ok.Left = ClientSize.Width - 16 - 84 - 8 - okW;
+        ok.Top = ClientSize.Height - 16 - 34;
+        ok.Width = okW;
+        ok.Height = 34;
+        var cancel = Theme.Button("取消", UiButtonKind.Secondary, autoSize: false);
+        cancel.Left = ClientSize.Width - 16 - 84;
+        cancel.Top = ClientSize.Height - 16 - 34;
+        cancel.Width = 84;
+        cancel.Height = 34;
+        cancel.DialogResult = DialogResult.Cancel;
         ok.Click += OnOk;
         Controls.Add(ok);
         Controls.Add(cancel);

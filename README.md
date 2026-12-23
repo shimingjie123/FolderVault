@@ -2,7 +2,17 @@
 
 本地文件夹/文件的“右键加密 + 密码门禁 + 防误删锁定”工具。三种用法：把项目**移出原位并加密**（隐藏到保险箱）、在原位置生成 `.fvlock` 加密文件（加密文件/文件夹）、或用 NTFS 权限防止误删（不加密）。忘记主密码时，可用提前抄下的**恢复密钥**（推荐）或密保问题答案重置密码。
 
-当前版本 **2.15.0**（2026-12-17）：**A-09 更新通道** 正式绑定 GitHub 仓库 `shimingjie123/FolderVault`——「帮助 → 检查更新」内置 Release 更新源与内嵌验签公钥，打 `v2.x.x` 标签即自动测试、构建、签名清单并发布 Release。2.14.0 落地 **A-11 数据位置可迁移**——可以把保险箱数据从「每块磁盘根目录各一个隐藏文件夹」改到你指定的文件夹，内置迁移向导（复制/改名 → 全量校验 → 更新登记 → 删旧），中途中断会自动收尾。2.13.0 落地 **A-07 安装器**——提供每用户安装包（不需要管理员权限、桌面与开始菜单快捷方式、「程序和功能」里的卸载项），免安装便携版照常保留；安装包同样未签名。2.12.0 落地 **A-01 容器格式 v3**——元数据独立认证、内容 1 MiB 分块 AES-256-GCM，重建索引/扫描台账/改密预检只读 KB 级头部；哈希口径与 v2 完全一致，索引无需迁移，旧容器仍可读，改密轮换自动升级。2.11.0 完成 A-06 第二步（长操作 `await`）；2.10.x 补齐 A-09 工程化尾部；2.9.0 拆出 `IVaultService` 契约；2.8.1 索引采用「明文头 + 加密 payload + 增量 WAL」，5000 条规模下一次操作索引成本 89 ms → 36 ms（见 [索引 IO 基准](docs/perf/PERF_2.8.1_索引IO基准.md)）；2.7.0 新增**恢复密钥**。
+当前版本 **2.16.0**（2026-12-23）：**可靠性、数据恢复与流畅度专项整改**——依据质量与可靠性审查完成 44 项问题（P0 4 / P1 20 / P2 12 / 性能 8），并修复跨卷孤儿暂存名误判的新缺陷；新增 160 项自动化回归断言（三套测试合计 999 项通过），同时合入界面视觉升级与 6 位口令下限。详见 [CHANGELOG.md](CHANGELOG.md) 2.16.0 小节、[整改实施与验收报告](docs/review/整改实施与验收报告.md) 与 [优化后性能对比验收](docs/perf/PERF_2026-12-23_优化后对比验收.md)；密码学、容器格式 v3 与配置主版本号均未变，历史数据无需迁移。2.15.0 落地 **A-09 更新通道** 正式绑定 GitHub 仓库 `shimingjie123/FolderVault`——「帮助 → 检查更新」内置 Release 更新源与内嵌验签公钥，打 `v2.x.x` 标签即自动测试、构建、签名清单并发布 Release。2.14.0 落地 **A-11 数据位置可迁移**——可以把保险箱数据从「每块磁盘根目录各一个隐藏文件夹」改到你指定的文件夹，内置迁移向导（复制/改名 → 全量校验 → 更新登记 → 删旧），中途中断会自动收尾。2.13.0 落地 **A-07 安装器**——提供每用户安装包（不需要管理员权限、桌面与开始菜单快捷方式、「程序和功能」里的卸载项），免安装便携版照常保留；安装包同样未签名。2.12.0 落地 **A-01 容器格式 v3**——元数据独立认证、内容 1 MiB 分块 AES-256-GCM，重建索引/扫描台账/改密预检只读 KB 级头部；哈希口径与 v2 完全一致，索引无需迁移，旧容器仍可读，改密轮换自动升级。2.11.0 完成 A-06 第二步（长操作 `await`）；2.10.x 补齐 A-09 工程化尾部；2.9.0 拆出 `IVaultService` 契约；2.8.1 索引采用「明文头 + 加密 payload + 增量 WAL」，5000 条规模下一次操作索引成本 89 ms → 36 ms（见 [索引 IO 基准](docs/perf/PERF_2.8.1_索引IO基准.md)）；2.7.0 新增**恢复密钥**。
+
+### 2.16.0 主要变更
+
+- **迁移与恢复事务化**：搬迁意图先行写入追加型 `move.events`（100→1000 项日志字节严格 10 倍线性），提交点按磁盘索引与根配置实际内容判定，顺序为「索引 → 根配置 → 清旧 → 清计划」；跨卷使用独占暂存名与无覆盖发布，回退按真实文件身份核验，归属不明保留现场报冲突；孤儿同样完整解密/哈希核验。
+- **改密、索引与锁台账**：改密清点不完整/容器消失/未收尾迁移一律阻断，轮换清单加密保存可续做，并同步重封 `locks.bin` 且继承位置字段；WAL 残尾先写主备快照再归档为 `index.wal.torn`，占用或中段损坏阻断写入；备注与失效清理锁内作用于最新磁盘记录；健康检查与重建走完整扫描、不落部分结果；配置导入候选与主备比对补全位置字段。
+- **临时副本与卸载清理**：临时副本以解密完成基线指纹判定编辑，不确定一律保留；卸载删数据严格晚于真实退出，由独立 `--uninstall-cleanup` 子进程校验进程身份、单实例与配置哈希后才执行。
+- **性能与流畅度**：搜索/排序纯内存（搜索阶段 0 次文件探测、0 次配置读），>200 行启用 `VirtualMode`；5,000 条全匹配重复同步 P95 0.01 ms、真实交替冷切换 P95 16 ms；首屏/刷新/健康检查后台执行（持锁 1.5 s 时 UI 心跳最大 8.4 ms）；批量解锁单次落盘；跨卷复制缓冲池化并把进度通知从 79.47 次/秒降到 1.20 次/秒；同卷 500 小容器搬迁写盘量 82.28 → 3.38 MiB。
+- **界面与交互**：主列表全部自绘（扁平表头、排序箭头、选中色条、悬停、焦点框与高对比度适配）；搜索框图标/清除、空态引导卡、状态栏多选计数与行悬停完整路径；搬迁输入防抖即时作废计划、「中止」不误关窗、搜索/排序按 ID 恢复选中与滚动锚点。
+- **兼容性**：容器格式 v3/v2、GCM 与 KDF 参数、`config.json Version=4`、`index.bin` 与 WAL 记录格式均未改；`move.plan` 兼容旧 `Version=1`；`IVaultService` 仅增量扩展（`ReadIndexSnapshotFromDisk`、`ApplyIndexSnapshot`、`RunHealthCheck` 默认参数等）。
+- **测试**：xUnit 71、集成 772、UI 冒烟 156 全通过（另有既有 EFS 环境限制 `[SKIP]` 1 项未计入）；发布前已核对本地沙箱安装/覆盖/卸载与离线发布校验夹具。真实断电、物理拔盘/写满、GUI 卸载点击、高对比度/读屏、多显示器 DPI、IME、远端发布实测与 24h soak 仍属待实机项，详见验收报告第 8 节。
 
 ### 2.15.0 主要变更
 
@@ -23,14 +33,14 @@
 - **位置校验**：拒绝网络盘/U 盘/FAT、系统目录、程序目录、数据目录、整个磁盘根目录、非空文件夹（避免和你的文件混在一起）、保险箱目录自身；路径过长也会拒绝（给容器名留余量）。
 - **改密、重建、健康检查都认得新位置**：扫描范围包含当前与历史位置，改密时会连同历史位置里的孤儿容器一起轮换；历史位置离线则阻止改密。健康检查新增「保险箱数据位置」一项，能报出「目录不见了」「盘符变了（卷序列号不一致）」「索引里有容器落在已知位置之外」。
 - **兼容**：容器格式仍为 v3、索引结构与 `IVaultService` 契约不变；`config.json` 只追加 `VaultRoot / VaultRoots / VaultRootSerial` 三个可选字段（不写即旧布局，旧版本读到会忽略），不升 `Version`。
-- 迁移前后的差异与取舍见 [A-11 设计文档](docs/design/DESIGN_A-11_保险箱数据目录可迁移方案.md)；测试：652 项集成自测（新增 45 项）+ 118 项 UI 冒烟（新增 32 项）+ 66 项 xUnit（新增 12 项）全绿，主工程 0 警告。
+- 迁移前后的差异与取舍见 [A-11 设计文档](docs/design/DESIGN_A-11_保险箱数据目录可迁移方案.md)；测试（2.14.0 发布时历史基线）：652 项集成自测（新增 45 项）+ 118 项 UI 冒烟（新增 32 项）+ 66 项 xUnit（新增 12 项）全绿，主工程 0 警告。当前测试数量（xUnit 71 / 集成 772 / UI 156）见下方「测试」一节。
 
 ### 2.13.0 主要变更
 
 - **安装器（A-07）**：`build.ps1 -Publish -Installer` 用 Inno Setup 编译出 `dist\FolderVault-Setup-<版本>.exe`，安装到 `%LOCALAPPDATA%\Programs\FolderVault`（每用户，不需要管理员权限、不弹 UAC）。
 - **安装内容**：程序本体 + `app.ico` + `使用说明.txt`；开始菜单文件夹（FolderVault / 使用说明 / 卸载）、可选桌面快捷方式、「程序和功能」里的卸载项。
 - **不写右键菜单注册表**：右键菜单与 `.fvlock` 关联仍由程序在首次创建保险箱时自己注册，安装器不碰这些键，避免与便携版互相覆盖。
-- **卸载只删程序**：`--unregister "<本安装的 exe>"` 只清掉指向本次安装的右键项（便携版不受影响），文件、快捷方式与卸载项由安装器移除；**保险箱数据一律保留**（`%LOCALAPPDATA%\FolderVault` 与各盘 `.fvaulthide-u-*`），卸载前后都会明确说明。
+- **卸载只删程序**：`--unregister "<本安装的 exe>"` 只清掉指向本次安装的右键项（便携版不受影响），文件、快捷方式与卸载项由安装器移除；**保险箱数据一律保留**（`%LOCALAPPDATA%\FolderVault`、各盘 `.fvaulthide-u-*`、自定义数据目录及原处的 `.fvlock`），卸载前后提示都会明确列出。卸载向导中勾选“删除数据”也必须先验证主密码、再由主界面完成临时副本保留/删除确认；只有主程序真正退出、无其它实例、配置哈希未变时独立清理器才执行，超时或取消退出一律不删。
 - **未签名**：安装包与 exe 一样没有代码签名，`build-info.txt` 记 `InstallerSigned: no (unsigned)`；SmartScreen 拦截时点「更多信息 → 仍要运行」。
 - **简体中文向导**：官方 Inno 分发不带中文语言文件，仓库随附一份未修改的 `installer\Languages\ChineseSimplified.isl`（来源与哈希见下文「安装器」一节）。
 - 脚本见 [installer/FolderVault.iss](installer/FolderVault.iss)，需要 Inno Setup 6.3+（`winget install --id JRSoftware.InnoSetup -e`）；CI 每次推送都会编译安装器并上传 artifact。
@@ -129,7 +139,7 @@ P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs
 ### 未发布改动 · P1 可信度与日常体验（随 2.6.0 发布）
 
 - **文件登记表加密**：`.fvlock` 台账不再明文写在 `config.json`，改为数据密钥密封的 `ProtectedLedger`；旧配置在解锁时自动迁移。审计日志里的文件名一律改为 `n=<hash>`，不再出现完整路径。
-- **口令策略与输入体验**：新口令至少 12 位，拒绝常见词/键盘序列；派生密钥前统一 Unicode NFC，旧口令仍可解锁并在成功后静默重包裹。密码框加宽、可显示密码、带强度条与逐条规则提示。
+- **口令策略与输入体验**：新口令至少 6 位（可用纯数字），拒绝连续/重复数字、常见词/键盘序列；派生密钥前统一 Unicode NFC，旧口令仍可解锁并在成功后静默重包裹。密码框加宽、可显示密码、带强度条与逐条规则提示。
 - **错误文案三段式**：所有错误统一为「发生了什么 / 数据是否安全 / 下一步怎么做」，附 10 条术语白话解释；技术细节折叠展示，可一键复制脱敏诊断信息。
 - **恢复日志与 part 文件收尾**：日志删不掉不再静默，汇总进启动报告并可在健康检查中重试；`*.part` 文件名带进程号与启动时间，只清理「属主已死」的残留。恢复阶段写不进去时标记 `unknown` 并给出明确去处，不再假装成功。
 - **真实进度与取消**：隐藏/恢复/打开/校验都有确定进度、速度与剩余时间（EMA 平滑），可随时取消；取消后容器与索引保持原样，临时明文会清理。
@@ -144,7 +154,7 @@ P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs
 ## 快速开始
 
 1. 装安装包：双击 `FolderVault-Setup-<版本>.exe`（每用户安装，不需要管理员权限，会创建开始菜单条目并可选桌面快捷方式）；或用便携版直接双击 `dist\FolderVault.exe`。两种方式首次启动都会先显示 5 步新手引导。
-2. 第一次运行会让你**设置主密码**（至少 12 位、首尾不要有空格，可用纯数字；忘记且未设置密保问题时无法恢复）。
+2. 第一次运行会让你**设置主密码**（至少 6 位、首尾不要有空格，可用纯数字，但不能是 123456 这类连续或重复数字；忘记且未设置密保问题时无法恢复）。
 3. 设置完自动注册右键菜单，之后在资源管理器里右键文件/文件夹，可选择「隐藏到保险箱」「加密文件/文件夹」「锁定防误删」。`FolderVault.exe` 和右键菜单都会显示程序图标。
 4. 不想用右键菜单时，直接打开主界面点左下角「＋ 选择文件 / 文件夹…」，或把文件/文件夹拖进窗口；选好对象后再选「隐藏到保险箱」「原地加密」或「只锁定防误删」。
 
@@ -190,7 +200,7 @@ P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs
 
 1. 双击安装包 `FolderVault-Setup-<版本>.exe`（装到 `%LOCALAPPDATA%\Programs\FolderVault`，不需要管理员权限），或直接双击便携版 `dist\FolderVault.exe`。程序是自包含单文件，不需要目标机预装 .NET。
 2. 第一次运行会弹出「设置主密码」：
-   - 至少 12 位，可以使用纯数字；
+   - 至少 6 位，可以使用纯数字（123456、111111 这类连续或重复数字会被拒绝）；
    - 首尾不能有空格或换行（复制粘贴最容易带进来）；
    - 不能是重复字符、常见弱口令或键盘连续串；
    - 需要输入两次确认。
@@ -578,7 +588,8 @@ P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs
 | 配置（含被密码包裹的数据密钥、可选的恢复密钥/密保包裹数据、`.fvlock` 台账、KnownVolumes） | `%LOCALAPPDATA%\FolderVault\config.json` |
 | 配置同内容备份 | `config.json.bak` |
 | 加密索引 | `index.bin`：54 字节明文头（magic/格式版本/代际/条目数/payload 长度/头 MAC）+ 加密条目 payload；同内容 `index.bin.bak` |
-| 索引增量日志 | `index.wal`：每次小改动追加一条加密增量（upsert/remove + 代际），超 64 条或 512 KB 后压缩回 `index.bin` |
+| 索引增量日志 | `index.wal`：每次小改动追加一条加密增量（upsert/remove + 代际），超 64 条或 512 KB 后压缩回 `index.bin`；断电残尾在下次保存时先落完整快照再归档旧 WAL；暂时不可读或中段损坏拒绝写入 |
+| 数据位置迁移日志 | `journal/move.plan`（阶段基线）+ `journal/move.events`（逐项意图/完成追加事件流），完成后自动清理 |
 | 每操作加密日志 | `journal\<hide\|restore\|delete>_<id>.bin` |
 | 加密容器 | 默认：与源文件同盘的 `X:\.fvaulthide-u-<账户键>\<id>.fv`；改过数据位置后：`<你选的文件夹>\.fvaulthide-u-<账户键>\<id>.fv` |
 | 原位密码保护文件 | 原目录下的 `原名.fvlock`（加密文件，可见） |
@@ -593,7 +604,7 @@ P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs
 
 1. 点「浏览…」选一个**本机固定磁盘（NTFS）上的空文件夹**，或直接输入路径；留空表示回到默认布局。
 2. 看一下预览：要搬几个容器、多少数据、同盘（改名，几秒）还是跨盘（复制一遍）、目标盘空间够不够。
-3. 点「开始搬迁」。搬的过程中可以「中止」（关窗等于中止）；中止、断电或误关程序都不会只剩一份——没校验完的副本会在下次启动时清掉，数据留在原处。
+3. 点「开始搬迁」。修改输入框后按钮会立即禁用并后台重新预览；搬迁中可点「中止」，标题栏关窗则会在安全回退后自动关闭。中止/断电时只有**已核实属于本批且源文件仍在（或已核回原位）**的副本才自动清理；归属不明或已提交不一致的现场一律保留新旧文件和迁移日志并报冲突，绝不误删最后一份或原本就在目标处的文件。
 4. 搬完打开一两个文件确认能解密，再跑一次「工具 → 健康检查」，看「保险箱数据位置」这一项。
 
 按钮什么时候是灰的：当前就处在默认布局时「恢复默认」禁用（右侧写着「当前已经是默认位置」）；目标位置与当前位置相同、又没有容器要搬时「开始搬迁」禁用（预览里会说明"没有需要搬迁的容器"）。搬迁中界面会显示「第 N/M 个 · 阶段 · 文件名 · 百分比」。
@@ -619,7 +630,7 @@ P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs
 - 索引丢失/损坏时：**工具 → 从容器重建索引**。每个 `.fv` 容器都带加密元数据（原名、原路径、类型、大小、时间）：v3 的元数据是独立 AEAD 块，只读几 KB；v2 的元数据在加密流开头，需整份解密。`.fvlock` 通过配置台账一起找回；重建在后台扫描，可取消，并报告损坏/跳过数量。外部复制、未登记的 `.fvlock` 可以先用「工具 → 扫描并登记 .fvlock」。
 - 如果 `index.bin` 与 `.bak` **整体缺失**，程序会标记「索引缺失」并暂停隐藏/恢复/删除/改密，防止新索引覆盖旧记录；此时直接用「从容器重建索引」恢复。容器缺失的旧记录在从备份恢复时会自动剔除并持久化。
 - 索引主备都不可读时会明确提示「索引损坏」，不会再误报「已从备份恢复」。索引回写失败也会单独提示。
-- 索引采用「快照 + 增量日志」：`index.bin` 头部是明文（代际、条目数、payload 长度）且受头 MAC 保护，判新旧不必解密；小改动只往 `index.wal` 追加一条加密增量，超过 64 条或 512 KB 自动压缩回快照。WAL 尾部写到一半崩溃只会丢那一条，前面的照常回放。
+- 索引采用「快照 + 增量日志」：`index.bin` 头部是明文（代际、条目数、payload 长度）且受头 MAC 保护，判新旧不必解密；小改动只往 `index.wal` 追加一条加密增量，超过 64 条或 512 KB 自动压缩回快照。WAL 尾部写到一半崩溃只丢残尾那一条，且下次保存会先写完整主备快照再归档残尾 WAL（不会把新记录接在残尾后）；若 WAL 被独占占用或中段损坏无法确认完整回放，程序会暂停写入并要求关闭占用/重建，绝不拿旧快照覆盖已提交的增量。
 
 ## 可靠性与崩溃恢复
 
@@ -632,8 +643,8 @@ P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs
 - 打开/恢复的临时明文目录带当前用户隔离 ACL；ACL 设置失败会**中止**解密，不再带警告继续落盘。清理只处理确定没有活动进程使用的遗留目录，另一个实例正在使用的临时副本不会被误删。
 - 退出时若仍有本进程打开的临时副本，会弹窗让你选择保留或删除；崩溃后重启时，被发现"打开后被编辑过"的副本也会默认保留。选择保留的状态记录在 `%TEMP%\FolderVault\kept`，不再被自动清理（需手动删除）；旧版 `keep-open.txt` 标记会自动迁移。
 - 隐藏失败且索引回滚未能落盘时，会保留 `rollback-pending` 恢复日志，下次启动继续撤除失效记录；容器确认丢失的索引记录可在主界面用「移除失效记录」清除，无需手改加密索引。
-- 改密前会核对配置中记录的所有"曾用过保险箱"的磁盘是否在线；有磁盘离线时直接中止，避免未入索引的容器永久留在旧密钥下。改过数据位置时，历史位置目录离线同样阻止改密。
-- **换数据位置（A-11）**走独立的两阶段流程：`journal/move.plan` 记录每个容器的 from/to 与阶段（planned/copying/copied/reindexed/delete-pending）。索引改动前中断 → 下次启动删除未完成的副本、把改过名的改回去；索引改动后中断 → 只往前收尾（删旧、清日志），绝不回滚成"索引指向旧路径但旧文件已删"。
+- 改密前会核对配置中记录的所有"曾用过保险箱"的磁盘是否在线；有磁盘离线时直接中止，避免未入索引的容器永久留在旧密钥下。改过数据位置时，历史位置目录离线同样阻止改密。目录枚举失败、清点清单内容器中途消失或轮换失败也会**直接阻断改密**（配置不切换到新密码）；轮换清单以新密钥加密保存固定应处理集合，恢复可访问后用原密码启动只按该集合幂等续做。改密同步重封防误删锁台账 `locks.bin`，并保留 `VaultRoot / VaultRoots / VaultRootSerial`；未收尾的搬迁计划 `move.plan` 阻断改密。
+- **换数据位置（A-11）**走「先写意图、再动文件；索引先提交、根配置后提交、最后才删旧与清计划」的事务流程：不可变计划基线存 `journal/move.plan`，逐项意图/完成追加到小型加密事件流 `journal/move.events`（避免逐项重写全表造成平方级写放大）。提交与否以磁盘索引与根配置的实际内容判定，不依赖内存标志或 `copied` 阶段名。同卷改名即使崩溃发生在写回标志之前，也能凭密文哈希/完整容器身份把唯一副本移回源位置；目标原有文件或归属不明文件绝不自动删除，未完成回退时保留 `move.plan` 报冲突；续跑可重复执行（幂等）。跨卷复制先写独占 `.fvmove-*` 暂存并全量解密+密文 SHA-256 核验（孤儿容器同样核验），再无覆盖发布。
 
 ## 安全模型（请如实理解）
 
@@ -675,7 +686,8 @@ P2 的完整审查与落地记录见 [2.5.0 审查与桌面化升级方案](docs
 - 打开文件会解出临时副本；主界面退出和双击 `.fvlock` 打开后都会询问保留或删除，未保存的编辑不会在无提示的情况下被丢弃。文件被 Office 等程序占用时清理失败会保留，下次再试。临时副本不是安全擦除。
 - 每次从右键菜单隐藏都要输一次密码（没有常驻进程缓存密码，这是刻意设计）。
 - 主界面闲置 5 分钟自动清屏并要求重新输入密码（3 次机会）；取消则退出。数据密钥、KEK 和 PBKDF2 中间结果在使用后会从内存数组清零；被锁定/替换的服务实例会永久失效。密码以托管字符串形式输入，无法保证彻底擦除。
-- 多进程同时操作通过数据目录文件锁串行化；一个实例改密后，其他已解锁实例会检测到配置代际变化并拒绝继续写入。
+- 多进程同时操作通过数据目录文件锁串行化；一个实例改密后，其他已解锁实例会检测到配置代际变化并拒绝继续写入；另一个实例迁移数据根后，本窗口在下次操作时检测根配置变化并同步运行时根与索引，手动刷新在后台线程读取索引不阻塞窗口。
+- `IVaultService` 本轮增量变更（不改变既有方法语义）：新增 `ReadIndexSnapshotFromDisk()` 与 `ApplyIndexSnapshot(...)` 供界面后台刷新，以及可选默认参数 `RunHealthCheck(..., CancellationToken ct = default)`；仓库内唯一实现为 `VaultService`，既有调用代码无需改动。容器格式 v3、KDF 参数、`config.json` `Version`（4）与 `index.bin` 格式版本均未改动，仅新增可选字段。
 - 旧版本容器没有保存 ACL/属性/时间戳/清单哈希；还原时会明确提示权限按目标目录继承，恢复收尾对旧记录只能退化为大小核对。
 - 旧版 **v2 容器**仍可读写，但重建索引、扫描台账、改密预检都要整份解密；升级到 v3 发生在下一次修改主密码（轮换）或重新隐藏时。新建容器一律为 v3。
 - **2.11 及更早的 exe 读不了 v3 容器**（会报"不是有效的保险箱容器文件"）。升级后请保留 2.12+ 的 exe，不要用旧版打开新保险箱。
@@ -727,7 +739,7 @@ dotnet publish src/FolderVault/FolderVault.csproj -c Release -r win-x64 ^
   -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist
 ```
 
-`build.ps1 -Publish` 会先清理输出目录，再发布并写入 `dist\FolderVault.exe.sha256` 和 `dist\build-info.txt`（git commit、是否 dirty、构建时间、SDK、哈希、ProductVersion、是否签名）。脚本在脏工作区会拒绝发布；本地验证可显式加 `-AllowDirty`。产物 `dist\FolderVault.exe`（约 49 MB，自包含，不依赖目标机运行时）。`dist\app.ico` 是右键菜单和 `.fvlock` 文件类型使用的图标资源，请与 `FolderVault.exe` 放在同一目录，移动程序时一起移动；发布目录还会带 `FolderVault.pdb`（符号文件，便于定位崩溃，不分发也不影响运行）。正式分发请从干净 commit 构建，并用与安装包不同的渠道公布哈希。
+`build.ps1 -Publish` 会先清理输出目录，再发布并写入 `dist\FolderVault.exe.sha256` 和 `dist\build-info.txt`（git commit、是否 dirty、构建时间、SDK、哈希、ProductVersion、是否签名）。**只有 `-Publish` 在脏工作区且未加 `-AllowDirty` 时拒绝运行**；日常 `build.ps1`、`-Test` 在本地有未提交改动时可直接运行（本地验证发布产物才加 `-AllowDirty`，正式发版不要加）。产物 `dist\FolderVault.exe`（自包含单文件，不依赖目标机运行时）。`dist\app.ico` 由发布目标自动复制到输出目录，是右键菜单和 `.fvlock` 文件类型使用的图标资源；GitHub Release 同时上传 `FolderVault.exe` 与 `app.ico`，下载便携版时请将这两个文件放在同一目录。`dist\FolderVault.pdb` 为符号文件，不分发。正式分发请从干净 commit 构建，并用与安装包不同的渠道公布哈希。
 
 自包含产物**不会**随目标机的 .NET 运行时自动获得安全修复；请跟随 .NET 安全公告重新构建并发布，同时保留 `global.json` 的 SDK 基线。
 
@@ -781,10 +793,10 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Sign -Thumbprint 
 `update.json` 格式（工作流自动生成）：
 
 ```json
-{"product":"FolderVault","version":"2.15.0",
- "url":"https://github.com/shimingjie123/FolderVault/releases/download/v2.15.0/FolderVault-Setup-2.15.0.exe",
- "sha256":"<64 位十六进制>","published":"2026-12-17T00:00:00Z",
- "notes":["A-09 更新通道绑定 GitHub 仓库（Releases 自动发布）"]}
+{"product":"FolderVault","version":"2.16.0",
+ "url":"https://github.com/shimingjie123/FolderVault/releases/download/v2.16.0/FolderVault-Setup-2.16.0.exe",
+ "sha256":"<64 位十六进制>","published":"2026-12-23T10:00:00Z",
+ "notes":["可靠性加固、数据恢复与流畅度专项整改（2026-12-23）"]}
 ```
 
 - `update.json` 用发布方私钥对**原始字节**做 ECDSA P-256 / SHA-256 签名，Base64 写入 `update.json.sig`。
@@ -797,15 +809,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Sign -Thumbprint 
 ```powershell
 # 1) 升版本：改 src/FolderVault/FolderVault.csproj 的 <Version>，在 CHANGELOG.md 顶部加同版本小节
 # 2) 提交并推送
-git add -A; git commit -m "chore: release 2.15.0"; git push origin master
+git add -A; git commit -m "chore: release 2.16.0"; git push origin master
 # 3) 打 tag 推送，触发 .github/workflows/release.yml
-git tag -a v2.15.0 -m "FolderVault 2.15.0"; git push origin v2.15.0
+git tag -a v2.16.0 -m "FolderVault 2.16.0"; git push origin v2.16.0
 ```
 
-工作流做的事：校验 tag 与 csproj 版本一致 → `build.ps1 -Test -Publish -Installer` →
+工作流做的事：校验 tag 与 csproj 版本一致 → `build.ps1 -Test -Publish -Installer`（与 CI 同一入口，要求干净工作区）→
 从 CHANGELOG 取本版本小节（整节作 Release 说明，`###` 标题作 `notes`）→ 用 Secret `UPDATE_SIGNING_KEY`
-里的私钥签名 `update.json` 并自验 → `gh release create` 上传安装包、`.sha256`、`build-info.txt`、
-`update.json`、`update.json.sig` → 冒烟检查 `releases/latest/download/update.json` 可达。
+里的私钥签名 `update.json` 并自验 → `gh release create` 上传安装包、`.sha256`、`FolderVault.exe`、`FolderVault.exe.sha256`、`app.ico`、`build-info.txt`、
+`update.json`、`update.json.sig` → 运行 `tools/verify-release.ps1` 校验 `releases/download/<tag>` 清单已就绪、`latest` 清单版本等于本次 tag、签名一致，且从 `latest` 实际下载的安装包 SHA256 与本次本地构建完全一致（传播延迟自动重试，内容错误立即失败），并检查 `latest/app.ico` 可下载。
 
 - 发布私钥：一次性生成，离线保管在 `update-keys/update-private.pem`（`.gitignore` 已忽略），
   并通过 `gh secret set UPDATE_SIGNING_KEY` 存入 GitHub Actions Secret；绝不提交进仓库。
@@ -821,8 +833,8 @@ git tag -a v2.15.0 -m "FolderVault 2.15.0"; git push origin v2.15.0
 pwsh -File .\tools\update-sign.ps1 -Init -OutDir .\update-keys
 
 # 2) 用已发布的 exe 生成清单并签名（手工发版时才需要）
-pwsh -File .\tools\update-sign.ps1 -Version 2.15.0 `
-  -Exe .\dist\FolderVault-Setup-2.15.0.exe -Url https://github.com/shimingjie123/FolderVault/releases/download/v2.15.0/FolderVault-Setup-2.15.0.exe `
+pwsh -File .\tools\update-sign.ps1 -Version 2.16.0 `
+  -Exe .\dist\FolderVault-Setup-2.16.0.exe -Url https://github.com/shimingjie123/FolderVault/releases/download/v2.16.0/FolderVault-Setup-2.16.0.exe `
   -Notes "修了某问题" -Key .\update-keys\update-private.pem -OutDir .\feed
 
 # 3) 发布前自查
@@ -841,11 +853,13 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 也可以单独运行（三套测试各有独立工程，建议依次跑，避免抢 CPU/IO）：
 
 ```
-dotnet test -c Release tests\UnitTests\FolderVault.UnitTests.csproj   # 67 项纯逻辑（xUnit）
-dotnet run -c Release --project tests\VaultTests.csproj               # 652 项核心逻辑（集成）
-dotnet run -c Release --project tests\UiSmoke.csproj                  # 118 项 UI 冒烟
+dotnet test -c Release tests\UnitTests\FolderVault.UnitTests.csproj   # 71 项纯逻辑/离线发布夹具（xUnit）
+dotnet run -c Release --project tests\VaultTests.csproj               # 772 项核心逻辑与故障恢复（集成，含审查回归）
+dotnet run -c Release --project tests\UiSmoke.csproj                  # 156 项 UI 布局、交互与性能冒烟
 dotnet run -c Release --project bench\Bench.csproj                    # 索引 IO 基准（Q-22，可选）
 ```
+
+> 若本机 `PATH` 上的 `dotnet` 只有运行时，把命令中的 `dotnet` 换成 `D:\Develop\dotnet-sdk-10\dotnet.exe`（或 `build.ps1 -Dotnet ...`）。工作区有本地改动时，`build.ps1 -Test` 不需要 `-AllowDirty`（该开关只在 `-Publish` 时用到）。部分跨卷与 EFS 场景依赖运行机器硬件：没有第二块 NTFS 固定卷或未启用 EFS 时会明确打印 `[SKIP]`，不把未执行断言算作通过。
 
 三套工程使用独立的 `obj/bin` 目录，互不覆盖。分工：`UnitTests` 只测不落盘的纯函数（派生、加解密、策略、清单验签）；`VaultTests` 用真实临时目录测事务与崩溃恢复；`UiSmoke` 只构造窗体、校验布局与菜单入口，不弹交互。覆盖：
 
@@ -870,14 +884,15 @@ dotnet run -c Release --project bench\Bench.csproj                    # 索引 I
 - NTFS 防误删锁定后不能修改、新建、删除、重命名，解除后恢复可写（文件和文件夹）；联接路径和 `.fv` 容器拒绝锁定；
 - 硬链接、第三方 ADS 被拒绝隐藏；只读/隐藏属性与修改时间可恢复；`keep-open.txt` 文件名不再被误认作保留标记；
 - 冲突恢复日志可隔离；`Forget` 后的服务拒绝写入密保；
-- 密码下限 8 位、首尾空白被拒绝、改密拒绝与当前相同的密码；
+- 密码下限 6 位（拒绝连续/重复/常见弱口令，可用非连续 6 位纯数字）、首尾空白被拒绝、改密拒绝与当前相同的密码；
 - 解锁框按钮不与「确定」重叠、按钮都在客户区内、工具菜单维护入口存在（UI 布局回归）。
 - 保险箱目录与容器 ACL 收紧/放宽后重新收紧；空间预检的估算与拒绝；
 - 改密预检：解不开的容器必须显式确认放弃，否则阻断；清理失效登记的预览、离线卷区分与撤销；
 - 崩溃日志写入、路径脱敏、诊断导出内容与「不含路径/文件名/密钥」；
 - 快捷方式创建、读取目标、指向错误判定、删除与失败原因；
 - 首次启动向导步数与前进/后退、入口与集成页状态识别（UI）。
-- 自定义数据位置：11 条根目录校验规则（网络/系统/程序/数据目录/卷根/非空/过长）、同卷迁移改索引与删旧、未入索引的容器一起搬、中断在复制阶段的清理、切回默认布局、改密与健康检查认得新位置；`config.json` 只追加可选字段、旧布局行为不变。
+- 自定义数据位置：根目录校验、同卷/跨卷迁移改索引与根配置一致性、孤儿容器全量核验一起搬、改名后未写标志断电回退、原有目标同名保护、事件流残尾恢复、空间预检按卷核算；`config.json` 只追加可选字段、旧布局行为不变。
+- 2026-12-23 审查整改专项回归：M01/M02/R02/D04 故障注入与两次幂等恢复、WAL 残尾首次保存冷读/WAL 占用阻断、备注与迁移并发、不可枚举目录重建阻断、同 ID 唯一新位置修正、主备位置字段一致性、导入空箱与全离线区分、锁队列原子认领与批量单次写、临时副本基线哈希识别保留时间戳替换、搬迁输入版本校验与中止路由、5000 行 VirtualMode 搜索性能与持锁心跳。完整清单见 [整改单与实施进度](docs/review/整改单与实施进度.md) 与 [整改实施与验收报告](docs/review/整改实施与验收报告.md)。
 - 纯逻辑单元（xUnit）：PBKDF2 确定性与 NFC 组合归一、容器篡改/错密钥必须失败、流式加解密往返与明文哈希一致、口令下限与弱口令/键盘序列、恢复密钥 4-4-4 展示与 O/I/L/U 手抄容错、搜索多词全命中与排序方向、错误卡三段式、更新清单拒绝 http/坏哈希/异产品、ECDSA 验签通过与被篡改拒绝、版本比较含 `+commit` 后缀、根目录校验 12 项。
 
 ## 源码结构
@@ -886,7 +901,7 @@ dotnet run -c Release --project bench\Bench.csproj                    # 索引 I
 
 ```
 src/FolderVault/
-  Program.cs                 入口与 --hide / --protect / --lock / --unlock / --open-locked / --restore-locked / --register / --unregister
+  Program.cs                 入口与 --hide / --protect / --lock / --unlock / --open-locked / --restore-locked / --register / --unregister / --uninstall-cleanup
   FolderVault.csproj         工程文件（app.ico / app.manifest / 可选 update.pub 都在这一层）
 
   Core/                      加密、容器格式与落盘
@@ -928,7 +943,8 @@ src/FolderVault/
     LockLedger.cs            防误删锁的加密台账文件格式
     FileLock.cs              NTFS 防误删锁定/解除（只读：拒绝改写/新建/删除/改名）
     BatchOps.cs              批量恢复/删除的结果类型与汇总
-    HealthCheck.cs           配置/索引/容器/台账/卷/临时目录三方对账与一键修复
+    HealthCheck.cs           配置/索引/容器/台账/卷/临时目录三方对账与一键修复（支持取消令牌与异步令牌修复）
+    ReleaseVerification.cs   D01 发布后清单/签名/安装包哈希离线一致性校验（配 tools/verify-release.ps1）
     EnvironmentCheck.cs      环境体检（各卷文件系统、剩余空间、OneDrive 重定向、杀软排除建议）
     ConfigImport.cs          从恢复副本导入配置（先证明能打开容器，再备份、原子替换）
     UpdateCheck.cs           更新清单解析、ECDSA 验签、版本比较
@@ -936,7 +952,7 @@ src/FolderVault/
 
   UI/                        窗体与面向用户的文案
     MainForm.cs              主界面、后台重建、配置导出
-    PasswordForm.cs          设置密码 / 解锁（≥12 位、弱口令检查、双找回入口）
+    PasswordForm.cs          设置密码 / 解锁（≥6 位、弱口令检查、双找回入口）
     SecurityQuestionsForm.cs 密保设置 / 找回界面
     RecoveryKeyForm.cs       恢复密钥展示页（只显示一次）/ 找回输入页
     WizardForm.cs            首次启动 5 步新手引导
@@ -957,7 +973,7 @@ src/FolderVault/
     ShellNative.cs           回收站 API（含中止与存在性复核）
     Shortcuts.cs             桌面 / 开始菜单快捷方式（IShellLink）、指向校验与自动修复
 
-tests/            67 项 xUnit 单测（tests/UnitTests）+ 652 项核心自测 + 118 项 UI 冒烟
+tests/            71 项 xUnit 单测（tests/UnitTests，含 ReleaseVerification）+ 772 项核心集成自测（ReviewRegressionTests.cs）+ 156 项 UI 冒烟与交互回归（UiReviewRegressionTests.cs）
 bench/            索引 IO 基准（Q-22），不参与发布
 installer/        Inno Setup 脚本、随包使用说明、简体中文语言文件
 tools/            update-sign.ps1（更新密钥对、清单签名、发布前验签）

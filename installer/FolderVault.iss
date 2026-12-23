@@ -1,4 +1,4 @@
-; FolderVault 安装器（A-07）。由 build.ps1 -Publish -Installer 调用 ISCC.exe 编译。
+﻿; FolderVault 安装器（A-07）。由 build.ps1 -Publish -Installer 调用 ISCC.exe 编译。
 ; 需要 Inno Setup 6.3 或更新（用到 ArchitecturesAllowed=x64compatible 与 {userpf}）。
 ; 本文件含中文，必须保存为带 BOM 的 UTF-8，否则 ISCC 会按 ANSI 解析成乱码。
 ;
@@ -10,7 +10,7 @@
 ;   - 永不删除保险箱数据：%LOCALAPPDATA%\FolderVault 与各盘 .fvaulthide-u-* 一律原样保留。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.15.0"
+  #define MyAppVersion "2.16.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"
@@ -83,7 +83,8 @@ begin
     exit;
 
   Msg := '卸载 FolderVault 不会删除任何保险箱数据：' + #13#10 +
-         '加密容器、各盘上的保险箱目录和配置都会原样保留。' + #13#10#13#10 +
+         '加密容器、各磁盘根目录下的保险箱目录（以及你用「更改数据位置」指定过的自定义目录）' + #13#10 +
+         '和 %LOCALAPPDATA%\FolderVault 配置、原处的 .fvlock 文件都会原样保留。' + #13#10#13#10 +
          '指向本次安装的右键菜单与 .fvlock 关联会一并注销；' + #13#10 +
          '其他位置的 FolderVault（便携版）不受影响。' + #13#10#13#10 +
          '如果保险箱里还有加密文件，或者有文件夹处于「防误删锁定」状态，' + #13#10 +
@@ -103,7 +104,9 @@ begin
 
     Msg := '程序已卸载，保险箱数据已保留：' + #13#10 +
            ExpandConstant('{localappdata}\FolderVault') + #13#10 +
-           '以及各磁盘根目录下的 .fvaulthide-u-* 目录。' + #13#10#13#10 +
+           '以及各磁盘根目录下的 .fvaulthide-u-* 目录、你曾经设置过的自定义数据目录，' + #13#10 +
+           '还有各原文件夹里的 .fvlock 原位加密文件。' + #13#10 +
+           '（若曾在多个自定义位置之间迁移，可在重新安装后查看配置的 VaultRoots 历史位置。）' + #13#10#13#10 +
            '重新安装后，用原来的主密码即可继续使用。' + #13#10 +
            '确认不再需要这些数据时可以手动删除——删除后无法恢复。';
     MsgBox(Msg, mbInformation, MB_OK);

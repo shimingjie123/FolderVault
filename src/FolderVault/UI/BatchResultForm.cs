@@ -23,74 +23,85 @@ internal sealed class BatchResultForm : Form
         _summary = summary;
         Text = title;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(720, 460);
-        MinimumSize = new Size(600, 380);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        ClientSize = new Size(720, 468);
+        MinimumSize = new Size(620, 400);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
         var head = new Label
         {
-            Left = 14,
-            Top = 14,
-            Width = 690,
-            Height = 52,
+            Left = 20,
+            Top = 16,
+            Width = 680,
+            Height = 48,
             Text = summary,
-            ForeColor = Color.FromArgb(60, 60, 60)
+            Font = Theme.Body,
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent,
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
         };
         Controls.Add(head);
 
-        var list = new ListView
+        var list = new UiListView
         {
-            Left = 14,
-            Top = 72,
-            Width = 692,
-            Height = 320,
+            Left = 20,
+            Top = 76,
+            Width = 680,
+            Height = 324,
             View = View.Details,
             FullRowSelect = true,
             HideSelection = false,
             Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom
         };
+        Theme.StyleList(list, 28);
         list.Columns.Add("项目", 230);
         list.Columns.Add("结果", 80);
         list.Columns.Add("说明", 500);
+        void FitColumns()
+        {
+            int w = list.ClientSize.Width;
+            if (w < 200 || list.Columns.Count < 3) return;
+            int c0 = Math.Max(UiScale.Px(160), (int)(w * 0.32));
+            int c1 = UiScale.Px(80);
+            list.Columns[0].Width = c0;
+            list.Columns[1].Width = c1;
+            list.Columns[2].Width = Math.Max(UiScale.Px(200), w - c0 - c1 - 4);
+        }
+        list.Resize += (_, _) => FitColumns();
         foreach (var r in rows)
         {
             var row = new ListViewItem(r.Name);
             row.SubItems.Add(r.Status);
             row.SubItems.Add(r.Detail);
-            if (r.Status == "失败") row.ForeColor = Color.Firebrick;
-            else if (r.Status == "改名") row.ForeColor = Color.FromArgb(170, 110, 0);
+            if (r.Status == "失败") row.ForeColor = Theme.Danger;
+            else if (r.Status == "改名") row.ForeColor = Theme.Warning;
+            else if (r.Status == "成功") row.ForeColor = Theme.Success;
             list.Items.Add(row);
         }
         Controls.Add(list);
 
-        var copy = new Button
-        {
-            Text = "复制结果",
-            Width = 100,
-            Height = 32,
-            Left = 14,
-            Top = 406,
-            Anchor = AnchorStyles.Left | AnchorStyles.Bottom
-        };
+        // 底部留白不足时优先压缩列表，不挤压按钮
+        list.Height = Math.Max(80, ClientSize.Height - 76 - 12 - 34 - 16);
+
+        var copy = Theme.Button("复制结果", UiButtonKind.Secondary, autoSize: false);
+        copy.Size = new Size(100, 34);
+        copy.Left = 20;
+        copy.Top = ClientSize.Height - 16 - 34;
+        copy.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
         copy.Click += (_, _) => Copy();
         Controls.Add(copy);
 
-        var close = new Button
-        {
-            Text = "关闭",
-            Width = 88,
-            Height = 32,
-            Left = 618,
-            Top = 406,
-            DialogResult = DialogResult.OK,
-            Anchor = AnchorStyles.Right | AnchorStyles.Bottom
-        };
+        var close = Theme.Button("关闭", UiButtonKind.Primary, autoSize: false);
+        close.Size = new Size(88, 34);
+        close.Left = 720 - 20 - 88;
+        close.Top = ClientSize.Height - 16 - 34;
+        close.DialogResult = DialogResult.OK;
+        close.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         Controls.Add(close);
         AcceptButton = close;
         CancelButton = close;
         UiScale.Apply(this);
+        FitColumns();
     }
 
     private void Copy()

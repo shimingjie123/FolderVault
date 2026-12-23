@@ -9,10 +9,10 @@ namespace FolderVault;
 /// </summary>
 internal sealed class EnvironmentForm : Form
 {
-    private readonly ListView _list = new();
-    private readonly TextBox _detail = new();
+    private readonly UiListView _list = new();
+    private readonly UiTextBox _detail = new(true);
     private readonly Label _summary = new();
-    private readonly Button _copy = new();
+    private readonly UiButton _copy = new();
     private EnvironmentReport? _report;
 
     internal EnvironmentForm()
@@ -21,62 +21,63 @@ internal sealed class EnvironmentForm : Form
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(820, 540);
         MinimumSize = new Size(680, 460);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
-        _summary.Left = 14;
-        _summary.Top = 12;
-        _summary.Width = 790;
-        _summary.Height = 40;
-        _summary.ForeColor = Color.FromArgb(70, 70, 70);
+        _summary.Left = 16;
+        _summary.Top = 14;
+        _summary.Width = 788;
+        _summary.Height = 36;
+        _summary.Font = Theme.Body;
+        _summary.ForeColor = Theme.TextSecondary;
+        _summary.BackColor = Color.Transparent;
         _summary.Text = "正在检查…";
         _summary.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         Controls.Add(_summary);
 
-        _list.Left = 14;
-        _list.Top = 56;
-        _list.Width = 790;
-        _list.Height = 270;
+        _list.Left = 16;
+        _list.Top = 58;
+        _list.Width = 788;
+        _list.Height = 258;
         _list.View = View.Details;
         _list.FullRowSelect = true;
         _list.MultiSelect = false;
         _list.HideSelection = false;
+        Theme.StyleList(_list, 28);
         _list.Columns.Add("状态", 70);
         _list.Columns.Add("检查项", 300);
         _list.Columns.Add("下一步", 410);
         _list.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         _list.SelectedIndexChanged += (_, _) => ShowSelected();
+        _list.Resize += (_, _) => FitColumns();
         Controls.Add(_list);
 
-        _detail.Left = 14;
-        _detail.Top = 336;
-        _detail.Width = 790;
-        _detail.Height = 140;
-        _detail.Multiline = true;
+        _detail.Left = 16;
+        _detail.Top = 326;
+        _detail.Width = 788;
+        _detail.Height = 152;
         _detail.ReadOnly = true;
         _detail.ScrollBars = ScrollBars.Vertical;
-        _detail.BackColor = Color.FromArgb(248, 249, 250);
+        _detail.Font = Theme.Body;
         _detail.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
         Controls.Add(_detail);
 
-        var run = new Button
-        {
-            Text = "重新检查",
-            Width = 108,
-            Height = 32,
-            Left = 470,
-            Top = 492,
-            Anchor = AnchorStyles.Right | AnchorStyles.Bottom
-        };
+        int bottomTop = 540 - 16 - 34;
+
+        var run = Theme.Button("重新检查", UiButtonKind.Primary, autoSize: false);
+        run.Size = new Size(108, 34);
+        run.Left = 492;
+        run.Top = bottomTop;
+        run.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         run.Click += (_, _) => RunCheck();
         Controls.Add(run);
 
         _copy.Text = "复制报告";
-        _copy.Width = 100;
-        _copy.Height = 32;
-        _copy.Left = 588;
-        _copy.Top = 492;
+        _copy.Kind = UiButtonKind.Secondary;
+        _copy.Size = new Size(100, 34);
+        _copy.AutoSize = false;
+        _copy.Left = 608;
+        _copy.Top = bottomTop;
         _copy.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         _copy.Enabled = false;
         _copy.Click += (_, _) =>
@@ -95,21 +96,28 @@ internal sealed class EnvironmentForm : Form
         };
         Controls.Add(_copy);
 
-        var close = new Button
-        {
-            Text = "关闭",
-            Width = 88,
-            Height = 32,
-            Left = 696,
-            Top = 492,
-            DialogResult = DialogResult.Cancel,
-            Anchor = AnchorStyles.Right | AnchorStyles.Bottom
-        };
+        var close = Theme.Button("关闭", UiButtonKind.Secondary, autoSize: false);
+        close.Size = new Size(88, 34);
+        close.Left = 716;
+        close.Top = bottomTop;
+        close.DialogResult = DialogResult.Cancel;
+        close.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         Controls.Add(close);
         CancelButton = close;
 
         Shown += (_, _) => RunCheck();
         UiScale.Apply(this);
+    }
+
+    private void FitColumns()
+    {
+        int w = _list.ClientSize.Width;
+        if (w < 300 || _list.Columns.Count < 3) return;
+        int c0 = UiScale.Px(70);
+        int c1 = UiScale.Px(300);
+        _list.Columns[0].Width = c0;
+        _list.Columns[1].Width = c1;
+        _list.Columns[2].Width = Math.Max(UiScale.Px(240), w - c0 - c1 - 4);
     }
 
     private void RunCheck()
@@ -131,10 +139,10 @@ internal sealed class EnvironmentForm : Form
             row.SubItems.Add(f.NextStep.Replace("\n", " ／ ", StringComparison.Ordinal));
             row.ForeColor = f.Level switch
             {
-                EnvLevel.Ok => Color.FromArgb(30, 120, 60),
-                EnvLevel.Advice => Color.FromArgb(70, 70, 70),
-                EnvLevel.Warning => Color.FromArgb(170, 110, 0),
-                _ => Color.Firebrick
+                EnvLevel.Ok => Theme.Success,
+                EnvLevel.Advice => Theme.TextSecondary,
+                EnvLevel.Warning => Theme.Warning,
+                _ => Theme.Danger
             };
             _list.Items.Add(row);
         }

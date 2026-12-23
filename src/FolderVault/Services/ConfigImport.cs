@@ -41,13 +41,20 @@ internal sealed partial class VaultService
         CryptographicOperations.ZeroMemory(dataKey);
         try
         {
-            var candidates = CollectImportCandidates(cfg, enc, mac);
-            if (extraCandidates != null)
-                candidates = candidates.Concat(extraCandidates).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var (rawCandidates, expectedHintCount, offlineRoots) = CollectImportCandidates(cfg, enc, mac);
+            if (extraCandidates != null) rawCandidates.AddRange(extraCandidates);
+            // R04：先去重并筛出真实可访问的文件，再取样——绝不先 Take(5) 把后面的在线候选截掉
+            var accessible = rawCandidates
+                .Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p))
+                .Where(p => p.EndsWith(".fv", StringComparison.OrdinalIgnoreCase) ||
+                            p.EndsWith(".fvlock", StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
             int tried = 0, verified = 0;
-            foreach (string c in candidates.Take(5))
+            foreach (string c in accessible.Take(5))
             {
-                if (!File.Exists(c)) continue;
                 tried++;
                 try
                 {
@@ -56,7 +63,7 @@ internal sealed partial class VaultService
                 }
                 catch (Exception)
                 {
-                    // 单个容器打不开不阻断，但至少要有一个能打开
+                    // 单个损坏不阻断其它样本，但至少需要一个验证成功
                 }
             }
 
@@ -64,7 +71,19 @@ internal sealed partial class VaultService
             {
                 return new ImportConfigResult
                 {
-                    Message = "这份配置的密钥打不开当前任何一个容器，可能来自另一个保险箱。已取消导入，原配置未改动。"
+                    Message = "这份配置的密钥打不开当前抽检的 " + tried + " 个可访问容器，可能来自另一个保险箱或文件已损坏。已取消导入，原配置未改动。"
+                };
+            }
+
+            if (tried == 0 && (expectedHintCount > 0 || offlineRoots.Count > 0))
+            {
+                string reason = offlineRoots.Count > 0
+                    ? "以下位置所在磁盘当前不可用：" + string.Join("、", offlineRoots.Take(4))
+                    : "台账或额外候选中有 " + expectedHintCount + " 条记录，但对应文件当前都找不到或不可访问。";
+                return new ImportConfigResult
+                {
+                    Message = "无法验证这份配置，而不是确认它是空箱：" + reason +
+                              "\n已取消导入，原配置未改动。请接回磁盘后重试，或在调用时补充至少一个在线容器的路径。"
                 };
             }
 
@@ -108,8 +127,8 @@ internal sealed partial class VaultService
 
             Audit.Log("config", "import|ok|verified=" + verified.ToString(CultureInfo.InvariantCulture));
             string detail = verified > 0
-                ? "已用新配置的密钥验证 " + verified + " 个容器可解密。"
-                : "当前没有可验证的容器（空保险箱），已跳过密钥验证。";
+                ? "已用新配置的密钥验证 " + verified + " 个容器可完整解密。"
+                : "已核实当前根、历史根、已知卷保险箱目录与文件台账均无容器，确为空保险箱。";
             return new ImportConfigResult
             {
                 Ok = true,
@@ -143,44 +162,80 @@ internal sealed partial class VaultService
         }
     }
 
-    /// <summary>可用于"密钥是否匹配"验证的容器：台账里的 .fvlock + 已知卷保险箱目录里的 .fv。</summary>
-    private static List<string> CollectImportCandidates(VaultConfig cfg, byte[] enc, byte[] mac)
+    /// <summary>
+    /// 收集待导入配置的验证候选：台账 + 导入配置的当前根、历史根 + 已知卷的两种保险箱目录。
+    /// 返回 (原始候选路径, 台账期望条数, 离线根列表)。目录枚举失败不会静默当成空箱。
+    /// </summary>
+    private static (List<string> Candidates, int ExpectedHintCount, List<string> OfflineRoots) CollectImportCandidates(
+        VaultConfig cfg, byte[] enc, byte[] mac)
     {
         var list = new List<string>();
+        var offlineRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int expectedHints = 0;
+
+        void CheckVolumeReady(string pathOrRoot)
+        {
+            try
+            {
+                string root = Path.GetPathRoot(pathOrRoot) ?? pathOrRoot;
+                if (!new DriveInfo(root).IsReady) offlineRoots.Add(root);
+            }
+            catch { offlineRoots.Add(pathOrRoot); }
+        }
+
         try
         {
             if (!string.IsNullOrEmpty(cfg.ProtectedLedger))
-                list.AddRange(Store.OpenLedger(cfg.ProtectedLedger, enc, mac).Select(e => e.Path));
-            if (cfg.LegacyProtectedContainers is { Count: > 0 })
-                list.AddRange(cfg.LegacyProtectedContainers.Select(e => e.Path));
-
-            foreach (string volume in cfg.KnownVolumes ?? new List<string>())
             {
-                // A-04：新布局（按账户）与 2.5.0 的共用目录都要看；共用目录里只取自己的容器
-                string userDir;
-                string legacyDir;
                 try
                 {
-                    userDir = Path.Combine(volume, AppPaths.UserVaultDirName);
-                    legacyDir = Path.Combine(volume, AppPaths.VaultDirName);
+                    var entries = Store.OpenLedger(cfg.ProtectedLedger, enc, mac);
+                    expectedHints += entries.Count;
+                    foreach (var e in entries) { list.Add(e.Path); CheckVolumeReady(e.Path); }
                 }
-                catch (Exception) { continue; }
+                catch { expectedHints++; } // 台账解不开时不能当成 0 条
+            }
+            if (cfg.LegacyProtectedContainers is { Count: > 0 })
+            {
+                expectedHints += cfg.LegacyProtectedContainers.Count;
+                list.AddRange(cfg.LegacyProtectedContainers.Select(e => e.Path));
+            }
 
-                foreach (var dir in new[] { userDir, legacyDir })
+            var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var customRoot in new[] { cfg.VaultRoot }.Concat(cfg.VaultRoots ?? new List<string>()))
+            {
+                if (string.IsNullOrWhiteSpace(customRoot)) continue;
+                CheckVolumeReady(customRoot);
+                dirs.Add(Path.Combine(customRoot, AppPaths.UserVaultDirName));
+                dirs.Add(Path.Combine(customRoot, AppPaths.VaultDirName));
+            }
+            foreach (string volume in cfg.KnownVolumes ?? new List<string>())
+            {
+                if (string.IsNullOrWhiteSpace(volume)) continue;
+                CheckVolumeReady(volume);
+                try
                 {
-                    if (!Directory.Exists(dir)) continue;
-                    try
-                    {
-                        list.AddRange(Directory.EnumerateFiles(dir, "*.fv")
-                            .Where(f => Path.GetExtension(f).Equals(".fv", StringComparison.OrdinalIgnoreCase))
-                            .Where(f => !string.Equals(dir, legacyDir, StringComparison.OrdinalIgnoreCase) ||
-                                        SecurityUtil.FileOwnedByCurrentUser(f)));
-                    }
-                    catch (Exception) { }
+                    dirs.Add(Path.Combine(volume, AppPaths.UserVaultDirName));
+                    dirs.Add(Path.Combine(volume, AppPaths.VaultDirName));
                 }
+                catch { }
+            }
+
+            foreach (var dir in dirs)
+            {
+                if (!Directory.Exists(dir)) continue;
+                try
+                {
+                    list.AddRange(Directory.EnumerateFiles(dir, "*.fv")
+                        .Where(f => Path.GetExtension(f).Equals(".fv", StringComparison.OrdinalIgnoreCase))
+                        .Where(f => !Path.GetFileName(dir).Equals(AppPaths.VaultDirName, StringComparison.OrdinalIgnoreCase) ||
+                                    SecurityUtil.FileOwnedByCurrentUser(f)));
+                }
+                catch { expectedHints++; } // 目录存在但读不出来：不可当成空目录
             }
         }
-        catch (Exception) { }
-        return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        catch (Exception) { expectedHints++; }
+
+        return (list.Distinct(StringComparer.OrdinalIgnoreCase).ToList(), expectedHints, offlineRoots.ToList());
     }
 }

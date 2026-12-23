@@ -102,6 +102,7 @@ jobs:
             "dist/FolderVault-Setup-$ver.exe.sha256" `
             "dist/FolderVault.exe" `
             "dist/FolderVault.exe.sha256" `
+            "dist/app.ico" `
             "dist/build-info.txt" `
             "feed/update.json" `
             "feed/update.json.sig" `
@@ -109,21 +110,21 @@ jobs:
             --notes-file release-notes.md
           if ($LASTEXITCODE -ne 0) { throw "gh release create 失败" }
 
-      - name: Smoke-test the published feed
+      - name: Verify published release assets and feed content (D01)
         shell: pwsh
         run: |
-          $base = "https://github.com/${{ github.repository }}/releases/latest/download/"
-          $ok = $false
-          for ($i = 1; $i -le 5; $i++) {
-            try {
-              Invoke-WebRequest -Uri ($base + "update.json") -UseBasicParsing -TimeoutSec 20 | Out-Null
-              $sig = Invoke-WebRequest -Uri ($base + "update.json.sig") -UseBasicParsing -TimeoutSec 20
-              Write-Host ("feed reachable, sig bytes=" + $sig.Content.Length)
-              $ok = $true
-              break
-            } catch {
-              Write-Host ("attempt $i failed: " + $_.Exception.Message)
-              Start-Sleep -Seconds 3
-            }
-          }
-          if (-not $ok) { throw "发布后的更新源不可达：$base" }
+          $ver = $env:RELEASE_VERSION
+          $setup = "dist/FolderVault-Setup-$ver.exe"
+          # 严格比对 tag 资产、latest 清单版本/签名/SHA256 与 latest 实际下载的安装包内容哈希
+          & ./tools/verify-release.ps1 -ExpectedVersion $ver `
+            -LocalManifestPath "feed/update.json" `
+            -LocalSignaturePath "feed/update.json.sig" `
+            -LocalInstallerPath $setup `
+            -Repository "${{ github.repository }}" `
+            -MaxAttempts 10 -DelaySeconds 6
+          if ($LASTEXITCODE -ne 0) { throw "发布后的版本/签名/哈希一致性校验失败（退出码 $LASTEXITCODE）" }
+
+          # 便携版随附图标资产也可从 latest 下载
+          $iconTmp = Join-Path $env:RUNNER_TEMP "fv-release-app.ico"
+          Invoke-WebRequest -Uri "https://github.com/${{ github.repository }}/releases/latest/download/app.ico" -OutFile $iconTmp -UseBasicParsing -TimeoutSec 20
+          if (-not (Test-Path -LiteralPath $iconTmp) -or (Get-Item $iconTmp).Length -lt 100) { throw "latest 缺少有效的 app.ico 便携版图标资产" }

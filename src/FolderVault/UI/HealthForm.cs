@@ -9,12 +9,12 @@ namespace FolderVault;
 internal sealed class HealthForm : Form
 {
     private readonly IVaultService _svc;
-    private readonly ListView _list = new();
-    private readonly TextBox _detail = new();
+    private readonly UiListView _list = new();
+    private readonly UiTextBox _detail = new(true);
     private readonly Label _summary = new();
     private readonly CheckBox _full = new();
-    private readonly Button _fix = new();
-    private readonly Button _run = new();
+    private readonly UiButton _fix = new();
+    private readonly UiButton _run = new();
     private HealthReport? _report;
 
     private HealthForm(IVaultService svc)
@@ -24,80 +24,86 @@ internal sealed class HealthForm : Form
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(860, 600);
         MinimumSize = new Size(720, 520);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
-        _summary.Left = 14;
-        _summary.Top = 12;
-        _summary.Width = 830;
-        _summary.Height = 40;
-        _summary.ForeColor = Color.FromArgb(70, 70, 70);
+        _summary.Left = 16;
+        _summary.Top = 14;
+        _summary.Width = 828;
+        _summary.Height = 36;
+        _summary.Font = Theme.Body;
+        _summary.ForeColor = Theme.TextSecondary;
+        _summary.BackColor = Color.Transparent;
         _summary.Text = "点击「重新检查」开始对账。";
+        _summary.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         Controls.Add(_summary);
 
-        _list.Left = 14;
-        _list.Top = 56;
-        _list.Width = 830;
-        _list.Height = 300;
+        _list.Left = 16;
+        _list.Top = 58;
+        _list.Width = 828;
+        _list.Height = 270;
         _list.View = View.Details;
         _list.FullRowSelect = true;
         _list.MultiSelect = false;
         _list.HideSelection = false;
+        Theme.StyleList(_list, 28);
         _list.Columns.Add("状态", 70);
         _list.Columns.Add("检查项", 200);
         _list.Columns.Add("结果", 550);
         _list.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         _list.SelectedIndexChanged += (_, _) => ShowSelectedDetail();
+        _list.Resize += (_, _) => FitColumns();
         Controls.Add(_list);
 
-        _detail.Left = 14;
-        _detail.Top = 366;
-        _detail.Width = 830;
-        _detail.Height = 130;
-        _detail.Multiline = true;
+        _detail.Left = 16;
+        _detail.Top = 338;
+        _detail.Width = 828;
+        _detail.Height = 200;
         _detail.ReadOnly = true;
         _detail.ScrollBars = ScrollBars.Vertical;
-        _detail.BackColor = Color.FromArgb(248, 249, 250);
+        _detail.Font = Theme.Body;
         _detail.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
         Controls.Add(_detail);
 
+        int bottomTop = 600 - 16 - 34;
+
         _full.Text = "容器校验用全量（默认抽样 5 个或 10%）";
-        _full.Left = 14;
-        _full.Top = 508;
-        _full.Width = 320;
+        _full.Left = 16;
+        _full.Top = bottomTop + 6;
+        _full.Width = 380;
+        _full.Height = 24;
+        _full.ForeColor = Theme.TextSecondary;
+        _full.BackColor = Color.Transparent;
         _full.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
         Controls.Add(_full);
 
         _run.Text = "重新检查";
-        _run.Width = 110;
-        _run.Height = 32;
-        _run.Left = 428;
-        _run.Top = 504;
+        _run.Kind = UiButtonKind.Primary;
+        _run.Size = new Size(110, 34);
+        _run.AutoSize = false;
+        _run.Left = 426;
+        _run.Top = bottomTop;
         _run.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         _run.Click += (_, _) => RunCheck();
         Controls.Add(_run);
 
         _fix.Text = "修复";
-        _fix.Width = 96;
-        _fix.Height = 32;
-        _fix.Left = 546;
-        _fix.Top = 504;
+        _fix.Kind = UiButtonKind.Secondary;
+        _fix.Size = new Size(96, 34);
+        _fix.AutoSize = false;
+        _fix.Left = 544;
+        _fix.Top = bottomTop;
         _fix.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         _fix.Enabled = false;
         _fix.Click += (_, _) => RunFix();
         Controls.Add(_fix);
 
-        var copy = new Button
-        {
-            Text = "复制报告",
-            Width = 100,
-            Height = 32,
-            Left = 650,
-            Top = 504,
-            Anchor = AnchorStyles.Right | AnchorStyles.Bottom,
-            Enabled = false
-        };
+        var copy = Theme.Button("复制报告", UiButtonKind.Secondary, autoSize: false);
+        copy.Size = new Size(100, 34);
+        copy.Left = 648;
+        copy.Top = bottomTop;
+        copy.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
+        copy.Enabled = false;
         copy.Click += (_, _) =>
         {
             if (_report == null) return;
@@ -114,16 +120,12 @@ internal sealed class HealthForm : Form
         };
         Controls.Add(copy);
 
-        var close = new Button
-        {
-            Text = "关闭",
-            Width = 88,
-            Height = 32,
-            Left = 758,
-            Top = 504,
-            DialogResult = DialogResult.Cancel,
-            Anchor = AnchorStyles.Right | AnchorStyles.Bottom
-        };
+        var close = Theme.Button("关闭", UiButtonKind.Secondary, autoSize: false);
+        close.Size = new Size(88, 34);
+        close.Left = 756;
+        close.Top = bottomTop;
+        close.DialogResult = DialogResult.Cancel;
+        close.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         Controls.Add(close);
         CancelButton = close;
         _copyButton = copy;
@@ -132,33 +134,56 @@ internal sealed class HealthForm : Form
         UiScale.Apply(this);
     }
 
-    private readonly Button _copyButton;
+    private readonly UiButton _copyButton;
+
+    private void FitColumns()
+    {
+        int w = _list.ClientSize.Width;
+        if (w < 300 || _list.Columns.Count < 3) return;
+        int c0 = UiScale.Px(70);
+        int c1 = UiScale.Px(200);
+        _list.Columns[0].Width = c0;
+        _list.Columns[1].Width = c1;
+        _list.Columns[2].Width = Math.Max(UiScale.Px(240), w - c0 - c1 - 4);
+    }
 
     private HealthItem? Selected =>
         _list.SelectedItems.Count > 0 ? _list.SelectedItems[0].Tag as HealthItem : null;
 
+    private bool _busyOperation;
+
     private async void RunCheck()
     {
+        if (_busyOperation) return; // 检查与修复互斥，防重复点击
         bool full = _full.Checked;
         HealthReport? report = null;
+        _busyOperation = true;
         try
         {
             _run.Enabled = false;
+            _fix.Enabled = false;
             _summary.Text = "正在检查…";
-            await BusyForm.RunProgressAsync(this, "健康检查", (_, status, _) =>
+            bool completed = await BusyForm.RunProgressAsync(this, "健康检查", (ct, status, _) =>
             {
-                report = _svc.RunHealthCheck(full, status);
+                report = _svc.RunHealthCheck(full, status, ct); // U03：传入令牌，不再丢弃
             });
+            if (!completed)
+            {
+                _summary.Text = "健康检查已取消，未修改任何数据。";
+                return;
+            }
             _report = report;
             Fill(report);
         }
         catch (Exception ex)
         {
-            _summary.Text = "检查失败：" + ex.Message;
+            _summary.Text = "检查未完成（数据未改动）：" + ex.Message;
         }
         finally
         {
+            _busyOperation = false;
             _run.Enabled = true;
+            ShowSelectedDetail();
         }
     }
 
@@ -185,10 +210,10 @@ internal sealed class HealthForm : Form
             row.SubItems.Add(item.Detail.Replace("\n", " ／ ", StringComparison.Ordinal));
             row.ForeColor = item.Status switch
             {
-                "ok" => Color.FromArgb(30, 120, 60),
-                "warn" => Color.FromArgb(170, 110, 0),
-                "fail" => Color.Firebrick,
-                _ => Color.FromArgb(70, 70, 70)
+                "ok" => Theme.Success,
+                "warn" => Theme.Warning,
+                "fail" => Theme.Danger,
+                _ => Theme.TextSecondary
             };
             _list.Items.Add(row);
         }
@@ -214,8 +239,9 @@ internal sealed class HealthForm : Form
         _fix.Enabled = item.FixLabel.Length > 0;
     }
 
-    private void RunFix()
+    private async void RunFix()
     {
+        if (_busyOperation) return;
         var item = Selected;
         if (item == null || item.FixLabel.Length == 0) return;
 
@@ -233,24 +259,37 @@ internal sealed class HealthForm : Form
                 "重设恢复密钥", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
-        if (item.Fix == null) return;
+        if (item.Fix == null && item.FixWithToken == null) return;
 
+        _busyOperation = true;
         string message = "";
+        bool completed = false;
         try
         {
+            _run.Enabled = false;
             _fix.Enabled = false;
-            message = item.Fix();
+            completed = await BusyForm.RunCancellableAsync(this, item.FixLabel, (ct, status) =>
+            {
+                status.Report("正在执行：" + item.FixLabel + "（可在安全点取消）");
+                message = item.FixWithToken != null ? item.FixWithToken(ct) : item.Fix!();
+            });
+            if (!completed)
+                message = "修复已取消。数据未按不完整结果提交；请重新检查确认当前状态。";
         }
         catch (Exception ex)
         {
-            message = "修复失败：" + ex.Message;
+            message = "修复未完成：" + ex.Message + "\n\n数据不会被当作已修复；请根据上方原因处理后重新检查。";
         }
         finally
         {
-            _fix.Enabled = true;
+            _busyOperation = false;
+            _run.Enabled = true;
+            ShowSelectedDetail();
         }
-        MessageBox.Show(this, message, "修复结果", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        RunCheck();
+
+        MessageBox.Show(this, message, completed ? "修复结果" : "修复未完成/已取消", MessageBoxButtons.OK,
+            completed ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        if (completed) RunCheck(); // F06：只复查一次
     }
 
     public static void Show(IWin32Window? owner, IVaultService svc)

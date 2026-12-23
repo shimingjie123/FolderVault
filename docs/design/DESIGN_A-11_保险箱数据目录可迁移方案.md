@@ -371,3 +371,31 @@ public static IEnumerable<string> VaultDirsFor(string fullPath) =>
 - 200% DPI 走查截图：`W13`（默认布局：恢复默认禁用 + 就地提示 + 开始禁用）、`W14`（选定目标）、
   `W15`（第 3/8 个 · 25% 进度条）、`W16`（最小窗口）、`W18`（自定义根：恢复默认可点）、
   `W19`（中止后：结论留在进度区、按钮可再用）。
+
+---
+
+## 13. 2026-12-23 审查后事务语义修订（现行有效实现以此节为准）
+
+第 3.4/3.5/12 节描述的是 2.14.0 首次落地版本。2026-12-23 质量审查在合成样本上复现了 M01/M02 两处 P0（同卷改名完成但 `Renamed` 尚未写盘被恢复删唯一副本、回滚误删原有目标），并发现 M03–M08 提交与恢复判定问题。现行实现已修订如下（上方旧文保留作设计演进记录）：
+
+1. **计划与事件分离（`journal/move.plan` + `journal/move.events`）**
+   - `move.plan` 是加密基线快照（`Version=2`，含 `BatchId`、所有条目的 `From/To/Staging/Operation/TargetAbsentAtPlan`），只在阶段切换时原子写（全程常数次）；旧 `Version=1` 计划仍可读。
+   - `move.events` 为追加式加密帧流（`FVM1` magic + 长度 + AES/HMAC 密文），每条记录 `{Index, State(intent|ready), CipherSha256}`，写透 `Flush(true)`。回放只接受完整帧，尾部残帧忽略；状态推进单调（`ready` 不被晚到的 `intent` 回退）。总写入字节随条目数线性增长。
+2. **意图先于动作、所有权由事实与身份共同证明**
+   - 每项先把源密文 `CipherSha256` 和 `intent` 事件落盘，再执行同卷 `File.Move` 或跨卷复制到独占 `.fvmove-<batch>-<id>.part` 暂存文件。
+   - 跨卷暂存必须同时满足：密文 SHA-256 与源一致、完整解密/内容哈希/元数据绑定校验通过（**孤儿容器也不再只读头部，与登记容器一样全量核验**）、源文件哈希未在复制期间变化；随后 `File.Move(staging, To)` 无覆盖发布。发布前 `To` 绝不出现半成品。
+3. **提交点按落盘事实判断**
+   - 顺序固定：全部条目 ready → 最后取消检查 → 提交索引（`Persist` 原子写入/WAL）→ 保存新根与历史根配置并回读核对 → 清理已核实源文件 → 删除 `move.plan` 与 `move.events`。
+   - 续跑 `GetMoveCommitState` 重新读取磁盘索引与 `config.json`：`IndexMissing/IndexUnreadable` 或路径半新半旧判为 `MixedOrUnknown`；非孤儿项全部指向新路径（或空箱/全孤儿时根配置已是目标根）判为 `Committed`。`copied` 只是“文件就绪”日志阶段，绝不单独作为索引已提交证据。
+4. **回退与恢复的不可违反规则**
+   - `Version=2` 回退时逐项确认 `From` 存在且密文哈希（或完整解密元数据 Id）匹配原计划身份；`From` 缺失而 `To` 确认是本批原件（哈希一致）时把 `To` **移回** `From`，绝不删除唯一副本。
+   - `To` 存在但身份不属于本批（如回滚/迁移期间外部出现的同名文件）：**保留不删**。`Version=1` 缺少 `TargetAbsentAtPlan` 的旧计划仅在 `From` 完好且 `To` 与 `From` 密文哈希完全相同时清理冗余副本，否则保留现场报冲突。
+   - 只有所有源文件均核实完好、待清理副本处理完毕，且 `MoveJournal.Clear()` 返回 true（同时删除 `move.events`）才清除日志；否则写为 `PhaseConflict` 并保留全部文件与日志。回滚成功后重载会话磁盘索引与根目录。
+5. **取消与空间预检**
+   - 最后一次取消检查在索引提交前；进入提交段后不再响应取消，始终向前完成根配置与清理收尾。返回结果的 `Cancelled` / `Committed` 与实际落盘一致，界面提示不再把“已提交”说成“已回退到原位置”。已提交清旧阶段界面按钮变为“收尾中”并禁用。
+   - 空间预检按真实卷序列号分组，只累加跨卷复制字节；逐卷读取 `DriveInfo.AvailableFreeSpace`（含可用为 0 的情况，不再被 `free > 0` 漏拦）；同卷改名只需少量元数据余量。无法读取可用空间时保守阻断并说明卷位置。
+6. **多实例与界面一致性**
+   - `MoveVaultRoot` 在全局锁内重读最新配置根与索引（`MergeDiskIndexForRewrite`，保留同 ID 对象引用），执行只生成一次可执行清单；预览结果若已被 `TextChanged` 作废则禁止提交。其他窗口会话发现配置根变化时，在 `EnsureCurrentConfig` 中自动切换 `AppPaths` 根并重读索引。
+   - 迁移期间新打开的其它根不影响 `VaultRoots` 历史记录；改密/找回/KDF 升级统一通过 `Store.CopyLocationFields` 继承三个位置字段。
+   - 改密前若 `move.plan` 仍存在（自动恢复无法收尾），直接阻断改密，避免旧密钥轮换后 `move.plan` 无法续跑。
+7. **新增验证**：确定性断电故障注入（`after-intent`、`after-rename-before-save`、`after-index-save`、`before-root-config-save`、`after-config-save` 等）、同卷与真实跨物理卷（D↔E NTFS）正常/取消/回退/两次重复恢复、事件流残尾恢复、双实例并发、空间预检边界均通过；详见《整改实施与验收报告》。

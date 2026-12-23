@@ -440,18 +440,40 @@ internal sealed partial class VaultService
     /// <summary>Q-17：设置/清除备注。备注明文存索引，只用于辨认，不要写密码。</summary>
     public void SetNote(VaultItem item, string? note)
     {
-        EnsureCurrentConfig();
-        EnsureIndexUsable();
-        var target = Items.FirstOrDefault(i => string.Equals(i.Id, item.Id, StringComparison.OrdinalIgnoreCase))
-                     ?? throw new InvalidOperationException("这条记录已不在索引里，请刷新后重试。");
         string trimmed = (note ?? "").Trim();
         if (trimmed.Length > 200) throw new InvalidOperationException("备注最多 200 个字符。");
 
-        target.Note = trimmed;
-        TouchItem(target);
-        Persist();
-        Audit.Log("item", "note|" + target.Id[..8] + "|" + (trimmed.Length == 0 ? "clear" : "set"));
+        // I03：在全局锁内读取最新磁盘索引，只改 Note 字段：
+        // 1) 不基于旧会话对象整条 upsert，绝不回写 B 迁移后的旧路径或复活 B 已删除的项；
+        // 2) 不碰会话 _dirty，写失败也不会把本次备注残留到下一次 Persist。
+        Store.WithGlobalLock(() =>
+        {
+            EnsureCurrentConfig();
+            EnsureIndexUsable();
+            Store.WithIndexLock(() =>
+            {
+                var state = Store.LoadIndexState(EncKey, MacKey);
+                var next = state.Items.Select(CloneVaultItem).ToList();
+                var latest = next.FirstOrDefault(i => string.Equals(i.Id, item.Id, StringComparison.OrdinalIgnoreCase))
+                             ?? throw new InvalidOperationException("这条记录已不在索引里（可能已被其它窗口恢复或删除），未修改备注。");
+                latest.Note = trimmed;
+                Store.SaveIndexWithState(next, state, EncKey, MacKey);
+
+                // 写盘成功后再同步本会话内存对象，不无条件重读一次索引
+                var local = Items.FirstOrDefault(i => string.Equals(i.Id, latest.Id, StringComparison.OrdinalIgnoreCase));
+                if (local != null) local.Note = trimmed;
+            });
+        });
+        Audit.Log("item", "note|" + item.Id[..8] + "|" + (trimmed.Length == 0 ? "clear" : "set"));
     }
+
+    private static VaultItem CloneVaultItem(VaultItem x) => new()
+    {
+        Id = x.Id, Name = x.Name, OriginalPath = x.OriginalPath, IsDirectory = x.IsDirectory,
+        Size = x.Size, HiddenAt = x.HiddenAt, ContainerPath = x.ContainerPath, Sha256 = x.Sha256,
+        PayloadSha256 = x.PayloadSha256, ManifestHash = x.ManifestHash, Protected = x.Protected,
+        PendingPath = x.PendingPath, Note = x.Note
+    };
 
     private void AddItem(VaultItem item)
     {
@@ -492,20 +514,23 @@ internal sealed partial class VaultService
         Store.WithIndexLock(() =>
         {
             bool filesMissing = !File.Exists(AppPaths.IndexFile) && !File.Exists(AppPaths.IndexBackup);
-            if (filesMissing && !allowCreateMissing && !IndexMissing)
+            if (filesMissing && !allowCreateMissing)
             {
-                // 会话期间索引被外部删除：此时写盘只会保存本次变更，旧记录会变成孤儿容器
+                // I06：即使 IndexMissing 已为 true，也只有完整扫描重建（allowCreateMissing）才能写空索引；
+                // 普通 Persist 绝不允许把内存空列表直接落盘并清掉缺失标志。
                 IndexMissing = true;
                 throw new InvalidOperationException(
-                    "索引文件在操作期间被删除。请使用「工具 → 从容器重建索引」恢复后再试。");
+                    "索引文件缺失或当前不可写。请使用「工具 → 从容器重建索引」完整扫描恢复后再试。");
             }
 
-            var disk = _forceIndexRewrite ? new List<VaultItem>() : Store.LoadIndex(EncKey, MacKey);
-            var merged = MergeWithDisk(disk);
+            var state = _forceIndexRewrite
+                ? new Store.IndexLoadState { Items = new List<VaultItem>() }
+                : Store.LoadIndexState(EncKey, MacKey);
+            var merged = MergeWithDisk(state.Items);
             // A-05：解锁/修复需要把主备写成同代际，强制走全量快照；普通操作走增量 WAL
-            if (forceSnapshot) Store.SaveIndexSnapshot(merged, EncKey, MacKey);
-            // Q-22：disk 刚在锁内读过，直接当基线，省掉保存路径里重复的一次解密+解析
-            else Store.SaveIndex(merged, _forceIndexRewrite ? null : disk, EncKey, MacKey);
+            if (forceSnapshot || _forceIndexRewrite) Store.SaveIndexSnapshot(merged, EncKey, MacKey);
+            // Q-22：复用锁内已读取的磁盘与 WAL 回放状态，省掉二次读取；残尾时自动落快照
+            else Store.SaveIndexWithState(merged, state, EncKey, MacKey);
 
             Items.Clear();
             Items.AddRange(merged);
@@ -540,8 +565,79 @@ internal sealed partial class VaultService
     {
         if (_forceIndexRewrite) return;
         var merged = MergeWithDisk(Store.LoadIndex(EncKey, MacKey));
+        // 原地复用同 ID 的 VaultItem 对象：UI 和调用方可能已持有这些对象的引用，
+        // 若整批替换为新反序列化实例，后续改 ContainerPath 等字段不会反映到旧引用上。
+        var existingById = new Dictionary<string, VaultItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var cur in Items) existingById[cur.Id] = cur;
+        var next = new List<VaultItem>(merged.Count);
+        foreach (var inc in merged)
+        {
+            if (existingById.TryGetValue(inc.Id, out var cur))
+            {
+                cur.Name = inc.Name;
+                cur.OriginalPath = inc.OriginalPath;
+                cur.ContainerPath = inc.ContainerPath;
+                cur.PendingPath = inc.PendingPath;
+                cur.Size = inc.Size;
+                cur.HiddenAt = inc.HiddenAt;
+                cur.Sha256 = inc.Sha256;
+                cur.PayloadSha256 = inc.PayloadSha256;
+                cur.ManifestHash = inc.ManifestHash;
+                cur.IsDirectory = inc.IsDirectory;
+                cur.Protected = inc.Protected;
+                cur.Note = inc.Note;
+                next.Add(cur);
+            }
+            else next.Add(inc);
+        }
         Items.Clear();
-        Items.AddRange(merged);
+        Items.AddRange(next);
+        _dirty.Clear();
+        _removed.Clear();
+    }
+
+    public List<VaultItem> ReadIndexSnapshotFromDisk()
+    {
+        EnsureCurrentConfig();
+        EnsureIndexUsable();
+        List<VaultItem> result = new();
+        Store.WithIndexLock(TimeSpan.FromSeconds(3), () =>
+        {
+            if (!File.Exists(AppPaths.IndexFile) && !File.Exists(AppPaths.IndexBackup))
+            {
+                IndexMissing = true;
+                throw new InvalidOperationException("索引文件已被删除。请使用「工具 → 从容器重建索引」恢复列表。");
+            }
+            result = Store.LoadIndex(EncKey, MacKey); // 返回全新反序列化对象列表，后台持有安全
+        });
+        return result;
+    }
+
+    public void ApplyIndexSnapshot(IReadOnlyList<VaultItem> snapshot)
+    {
+        var current = new Dictionary<string, VaultItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var it in Items) current[it.Id] = it;
+        Items.Clear();
+        foreach (var inc in snapshot)
+        {
+            if (current.TryGetValue(inc.Id, out var existing))
+            {
+                existing.Name = inc.Name;
+                existing.OriginalPath = inc.OriginalPath;
+                existing.ContainerPath = inc.ContainerPath;
+                existing.PendingPath = inc.PendingPath;
+                existing.Size = inc.Size;
+                existing.HiddenAt = inc.HiddenAt;
+                existing.Sha256 = inc.Sha256;
+                existing.PayloadSha256 = inc.PayloadSha256;
+                existing.ManifestHash = inc.ManifestHash;
+                existing.IsDirectory = inc.IsDirectory;
+                existing.Protected = inc.Protected;
+                existing.Note = inc.Note;
+                Items.Add(existing);
+            }
+            else Items.Add(inc);
+        }
         _dirty.Clear();
         _removed.Clear();
     }

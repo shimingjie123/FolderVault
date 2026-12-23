@@ -19,7 +19,7 @@ internal sealed class UninstallForm : Form
     private readonly CheckBox _chkData = NewCheck();
 
     private readonly Label _dataNote = new();
-    private readonly Button _run = new();
+    private readonly UiButton _run = new();
 
     public bool ExitRequested { get; private set; }
 
@@ -32,9 +32,8 @@ internal sealed class UninstallForm : Form
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(720, 560);
         MinimumSize = new Size(660, 520);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
         AutoScroll = true;
 
         int y = 14;
@@ -75,36 +74,37 @@ internal sealed class UninstallForm : Form
 
         AddStep(ref y, 0, _chkData, "删除 FolderVault 数据（配置、索引、日志、锁台账）",
             $"数据目录：{AppPaths.Root}（约 {Uninstall.SizeText(_state.DataBytes)}）。");
-        _dataNote.Left = 44;
+        _dataNote.Left = 52;
         _dataNote.Top = y;
-        _dataNote.Width = 640;
+        _dataNote.Width = 644;
         _dataNote.Height = 64;
-        _dataNote.ForeColor = Color.Firebrick;
+        _dataNote.ForeColor = Theme.Danger;
+        _dataNote.BackColor = Color.Transparent;
         _dataNote.Text = "删除后，保险箱里的 .fv 容器将永久无法解密；如需保留内容，请先在主界面全部恢复。\n" +
                          "此操作需要再次输入主密码确认。程序会在退出后自动删除数据目录。";
         Controls.Add(_dataNote);
         y += 68;
 
         _run.Text = "开始清理";
+        _run.Kind = UiButtonKind.Primary;
+        _run.AutoSize = false;
         _run.Width = 120;
-        _run.Height = 34;
-        _run.Left = 470;
+        _run.Height = 36;
+        _run.Left = 476;
         _run.Top = y + 6;
         _run.Click += (_, _) => RunPlan();
 
-        var close = new Button
-        {
-            Text = "关闭",
-            Width = 92,
-            Height = 34,
-            Left = 600,
-            Top = y + 6,
-            DialogResult = DialogResult.Cancel
-        };
+        var close = Theme.Button("关闭", UiButtonKind.Secondary, autoSize: false);
+        close.Text = "关闭";
+        close.Width = 92;
+        close.Height = 36;
+        close.Left = 604;
+        close.Top = y + 6;
+        close.DialogResult = DialogResult.Cancel;
         Controls.Add(_run);
         Controls.Add(close);
         CancelButton = close;
-        ClientSize = new Size(720, y + 58);
+        ClientSize = new Size(720, y + 66);
         UiScale.Apply(this);
     }
 
@@ -113,19 +113,21 @@ internal sealed class UninstallForm : Form
         AutoSize = false,
         Width = 22,
         Height = 22,
-        Left = 16
+        Left = 24,
+        BackColor = Color.Transparent
     };
 
     private void AddHeader(ref int y, string text)
     {
         var label = new Label
         {
-            Left = 16,
+            Left = 24,
             Top = y,
-            Width = 672,
+            Width = 656,
             Height = 52,
             Text = text,
-            ForeColor = Color.FromArgb(70, 70, 70)
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent
         };
         Controls.Add(label);
         y += 58;
@@ -135,26 +137,28 @@ internal sealed class UninstallForm : Form
     {
         var head = new Label
         {
-            Left = number > 0 ? 44 : 44,
+            Left = 52,
             Top = y,
-            Width = 640,
+            Width = 644,
             Height = 22,
             Text = number > 0 ? number.ToString(CultureInfo.InvariantCulture) + ". " + title : title,
-            Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(35, 35, 35)
+            Font = Theme.Ui(9.5F, FontStyle.Bold),
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent
         };
         var body = new Label
         {
-            Left = 44,
+            Left = 52,
             Top = y + 22,
-            Width = 640,
+            Width = 644,
             Height = 36,
             Text = detail,
-            ForeColor = Color.FromArgb(90, 90, 90)
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent
         };
         if (number > 0)
         {
-            check.Left = 16;
+            check.Left = 24;
             check.Top = y + 2;
             Controls.Add(check);
         }
@@ -226,7 +230,7 @@ internal sealed class UninstallForm : Form
             report.AppendLine("• 临时残留：" + (left == 0 ? "已清理。" : "还有 " + left + " 个正在使用，稍后会自动清理。"));
         }
 
-        bool removeData = false;
+        DataRemovalApproved = false;
         if (_chkData.Checked)
         {
             string? pw = PasswordForm.AskPassword("确认删除数据",
@@ -242,31 +246,29 @@ internal sealed class UninstallForm : Form
             }
             else
             {
-                removeData = true;
+                DataRemovalApproved = true;
             }
         }
 
+        string currentRoot = AppPaths.CustomRoot;
+        string dataHint = currentRoot.Length > 0
+            ? currentRoot + "（当前自定义数据位置）以及各盘根目录下可能遗留的 .fvaulthide-u-* 目录"
+            : "各盘根目录下的 .fvaulthide-u-* 保险箱目录";
         string tail = (failed > 0 ? "\n有 " + failed + " 项失败，可修正后重试。\n" : "\n") +
                       "仍需手工处理：\n" +
-                      "1) 结束本程序，删除程序所在文件夹（本向导不会删程序文件）。\n" +
-                      "2) 如果还有留在原目录的 .fvlock，先在本程序里恢复后再删程序。\n" +
-                      "3) 记录已删除后，保险箱目录（默认各盘根目录，或你指定的文件夹）里的 .fv 容器也将无法解密，可一并删除。";
+                      "1) 结束本程序后删除程序文件/程序所在文件夹（本向导不会删程序文件）。\n" +
+                      "2) 原目录中的 .fvlock 原位加密文件不会自动删除，请先「取消加密」恢复或手动处理。\n" +
+                      "3) 配置与密钥删除后，保险箱容器将无法解密：" + dataHint + "（若确认不再需要且已备份，可一并删除）。";
 
-        if (removeData)
+        if (DataRemovalApproved)
         {
-            string script = Uninstall.WriteRemovalScript(AppPaths.Root, AppPaths.TempRoot, Environment.ProcessId);
-            if (Uninstall.LaunchScript(script))
-            {
-                MessageBox.Show(this,
-                    report + "\n数据目录将在本程序退出后自动删除。\n\n" + tail,
-                    "清理完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                ExitRequested = true;
-                DialogResult = DialogResult.OK;
-                Close();
-                return;
-            }
-            failed++;
-            report.AppendLine("• 删除数据：无法启动清理脚本，请手工删除 " + AppPaths.Root);
+            // D04：此处只返回“用户已验证密码并选择删除数据”，由主界面先完成退出前临时副本询问与确认；
+            // 若用户取消退出，则根本不生成清理计划，更不会在后台先跑删除脚本。
+            report.AppendLine("• 删除数据：已确认密码；将在主程序确认退出后再执行，若取消退出则数据保留。");
+            ExitRequested = true;
+            DialogResult = DialogResult.OK;
+            Close();
+            return;
         }
 
         MessageBox.Show(this, report + tail, "清理结果", MessageBoxButtons.OK,
@@ -275,11 +277,14 @@ internal sealed class UninstallForm : Form
         Close();
     }
 
-    public static bool Run(IWin32Window? owner, IVaultService svc)
+    /// <summary>返回 (是否请求退出主程序, 是否已验证密码选择删除数据)。清理计划由 MainForm 在退出确认后创建。</summary>
+    public static (bool ExitRequested, bool DataRemovalApproved) Run(IWin32Window? owner, IVaultService svc)
     {
         using var f = new UninstallForm(svc);
         if (owner != null) f.ShowDialog(owner);
         else f.ShowDialog();
-        return f.ExitRequested;
+        return (f.ExitRequested, f.ExitRequested && f.DataRemovalApproved);
     }
+
+    private bool DataRemovalApproved { get; set; }
 }

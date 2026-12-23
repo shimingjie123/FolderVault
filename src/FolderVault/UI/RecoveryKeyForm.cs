@@ -12,9 +12,9 @@ namespace FolderVault;
 internal sealed class RecoveryKeyForm : Form
 {
     private readonly string _code;
-    private readonly TextBox _display = new();
+    private readonly UiTextBox _display = new();
     private readonly CheckBox _wroteDown = new();
-    private readonly TextBox _confirm = new();
+    private readonly UiTextBox _confirm = new();
     private readonly Label _err = new();
 
     internal RecoveryKeyForm(string code)
@@ -29,20 +29,20 @@ internal sealed class RecoveryKeyForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(560, 430);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        ClientSize = new Size(560, 416);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
         var title = new Label
         {
             Text = "这是你的恢复密钥（只显示这一次）",
             Left = 24,
-            Top = 18,
+            Top = 20,
             Width = 512,
-            Height = 26,
-            Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(30, 30, 30)
+            Height = 28,
+            Font = Theme.Ui(15F, FontStyle.Bold),
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent
         };
         Controls.Add(title);
 
@@ -51,44 +51,40 @@ internal sealed class RecoveryKeyForm : Form
             Text = "忘记主密码时，用它可以把保险箱重新打开。请抄在纸上，或存进密码管理器；" +
                    "不要截图发给别人，也不要和保险箱放在同一块磁盘上。",
             Left = 24,
-            Top = 50,
+            Top = 54,
             Width = 512,
-            Height = 54,
-            ForeColor = Color.FromArgb(80, 80, 80)
+            Height = 50,
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent
         };
         Controls.Add(hint);
 
         _display.Left = 24;
         _display.Top = 112;
         _display.Width = 400;
-        _display.Height = 44;
+        _display.Height = 46;
         _display.ReadOnly = true;
         _display.TextAlign = HorizontalAlignment.Center;
-        _display.Font = new Font("Consolas", 18F, FontStyle.Bold);
-        _display.BackColor = Color.FromArgb(248, 249, 250);
+        _display.Font = Theme.Mono(18F, FontStyle.Bold);
         _display.Text = code;
         Controls.Add(_display);
 
-        var copy = new Button
-        {
-            Text = "复制",
-            Left = 436,
-            Top = 112,
-            Width = 100,
-            Height = 44,
-            FlatStyle = FlatStyle.System
-        };
+        var copy = Theme.Button("复制", UiButtonKind.Secondary, autoSize: false);
+        copy.Left = 436;
+        copy.Top = 112;
+        copy.Width = 100;
+        copy.Height = 46;
         copy.Click += (_, _) =>
         {
             try
             {
                 Clipboard.SetText(_code);
-                _err.ForeColor = Color.FromArgb(30, 110, 60);
+                _err.ForeColor = Theme.Success;
                 _err.Text = "已复制到剪贴板；粘贴到密码管理器后请清空剪贴板。";
             }
             catch (Exception ex)
             {
-                _err.ForeColor = Color.Firebrick;
+                _err.ForeColor = Theme.Danger;
                 _err.Text = "复制失败：" + ex.Message;
             }
         };
@@ -96,52 +92,50 @@ internal sealed class RecoveryKeyForm : Form
 
         _wroteDown.Text = "我已经把这串密钥抄下来 / 存进密码管理器";
         _wroteDown.Left = 24;
-        _wroteDown.Top = 172;
+        _wroteDown.Top = 176;
         _wroteDown.Width = 512;
         _wroteDown.Height = 24;
+        _wroteDown.ForeColor = Theme.Text;
+        _wroteDown.BackColor = Color.Transparent;
         Controls.Add(_wroteDown);
 
         Controls.Add(new Label
         {
             Text = "再输一次以确认（分隔符可省略，O/I/L 会自动纠正为 0/1）：",
             Left = 24,
-            Top = 206,
+            Top = 212,
             Width = 512,
-            Height = 22
+            Height = 22,
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent
         });
         _confirm.Left = 24;
-        _confirm.Top = 232;
+        _confirm.Top = 238;
         _confirm.Width = 512;
-        _confirm.Font = new Font("Consolas", 14F);
+        _confirm.Height = 40;
+        _confirm.Font = Theme.Mono(14F);
         _confirm.MaxLength = 24;
         Controls.Add(_confirm);
 
         _err.Left = 24;
-        _err.Top = 278;
+        _err.Top = 288;
         _err.Width = 512;
-        _err.Height = 54;
-        _err.ForeColor = Color.Firebrick;
+        _err.Height = 50;
+        _err.ForeColor = Theme.Danger;
+        _err.BackColor = Color.Transparent;
         Controls.Add(_err);
 
-        var ok = new Button
-        {
-            Text = "确定",
-            Left = 356,
-            Top = 350,
-            Width = 84,
-            Height = 32,
-            FlatStyle = FlatStyle.System
-        };
-        var cancel = new Button
-        {
-            Text = "取消",
-            Left = 452,
-            Top = 350,
-            Width = 84,
-            Height = 32,
-            DialogResult = DialogResult.Cancel,
-            FlatStyle = FlatStyle.System
-        };
+        var ok = Theme.Button("确定", UiButtonKind.Primary, autoSize: false);
+        ok.Left = 356;
+        ok.Top = 360;
+        ok.Width = 84;
+        ok.Height = 34;
+        var cancel = Theme.Button("取消", UiButtonKind.Secondary, autoSize: false);
+        cancel.Left = 452;
+        cancel.Top = 360;
+        cancel.Width = 84;
+        cancel.Height = 34;
+        cancel.DialogResult = DialogResult.Cancel;
         ok.Click += (_, _) =>
         {
             if (!_wroteDown.Checked)
@@ -249,9 +243,9 @@ internal sealed class RecoveryKeyForm : Form
 /// <summary>找回时收集"恢复密钥 + 新主密码"。</summary>
 internal sealed class RecoveryKeyInputForm : Form
 {
-    private readonly TextBox _code = new();
-    private readonly TextBox _pwd = new();
-    private readonly TextBox _pwd2 = new();
+    private readonly UiTextBox _code = new();
+    private readonly UiTextBox _pwd = new();
+    private readonly UiTextBox _pwd2 = new();
     private readonly Label _err = new();
 
     private RecoveryKeyInputForm(string? error)
@@ -264,73 +258,69 @@ internal sealed class RecoveryKeyInputForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(540, 360);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        ClientSize = new Size(540, 380);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
         Controls.Add(new Label
         {
             Text = "输入当初抄下的 12 位恢复密钥，并设置新的主密码。\n" +
                    "分隔符可省略；O/I/L 会自动纠正为 0/1。",
-            Left = 16,
-            Top = 14,
-            Width = 508,
+            Left = 20,
+            Top = 16,
+            Width = 500,
             Height = 44,
-            ForeColor = Color.FromArgb(70, 70, 70)
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent
         });
 
-        Controls.Add(new Label { Text = "恢复密钥", Left = 16, Top = 64, Width = 200 });
-        _code.Left = 16;
-        _code.Top = 86;
-        _code.Width = 508;
-        _code.Font = new Font("Consolas", 14F);
+        Controls.Add(new Label { Text = "恢复密钥", Left = 20, Top = 66, Width = 200, ForeColor = Theme.Text, BackColor = Color.Transparent });
+        _code.Left = 20;
+        _code.Top = 88;
+        _code.Width = 500;
+        _code.Height = 40;
+        _code.Font = Theme.Mono(14F);
         _code.MaxLength = 24;
         Controls.Add(_code);
 
-        Controls.Add(new Label { Text = "新主密码", Left = 16, Top = 134, Width = 200 });
-        _pwd.Left = 16;
-        _pwd.Top = 156;
-        _pwd.Width = 508;
+        Controls.Add(new Label { Text = "新主密码", Left = 20, Top = 140, Width = 200, ForeColor = Theme.Text, BackColor = Color.Transparent });
+        _pwd.Left = 20;
+        _pwd.Top = 162;
+        _pwd.Width = 500;
+        _pwd.Height = 34;
         _pwd.UseSystemPasswordChar = true;
         _pwd.MaxLength = 128;
         Controls.Add(_pwd);
 
-        Controls.Add(new Label { Text = "再输一次", Left = 16, Top = 190, Width = 200 });
-        _pwd2.Left = 16;
-        _pwd2.Top = 212;
-        _pwd2.Width = 508;
+        Controls.Add(new Label { Text = "再输一次", Left = 20, Top = 204, Width = 200, ForeColor = Theme.Text, BackColor = Color.Transparent });
+        _pwd2.Left = 20;
+        _pwd2.Top = 226;
+        _pwd2.Width = 500;
+        _pwd2.Height = 34;
         _pwd2.UseSystemPasswordChar = true;
         _pwd2.MaxLength = 128;
         Controls.Add(_pwd2);
 
-        _err.Left = 16;
-        _err.Top = 248;
-        _err.Width = 508;
-        _err.Height = 52;
-        _err.ForeColor = Color.Firebrick;
+        _err.Left = 20;
+        _err.Top = 268;
+        _err.Width = 500;
+        _err.Height = 48;
+        _err.ForeColor = Theme.Danger;
+        _err.BackColor = Color.Transparent;
         _err.Text = error ?? "";
         Controls.Add(_err);
 
-        var ok = new Button
-        {
-            Text = "重置密码",
-            Left = 344,
-            Top = 312,
-            Width = 84,
-            Height = 30,
-            FlatStyle = FlatStyle.System
-        };
-        var cancel = new Button
-        {
-            Text = "取消",
-            Left = 440,
-            Top = 312,
-            Width = 84,
-            Height = 30,
-            DialogResult = DialogResult.Cancel,
-            FlatStyle = FlatStyle.System
-        };
+        var ok = Theme.Button("重置密码", UiButtonKind.Primary, autoSize: false);
+        ok.Left = 328;
+        ok.Top = 330;
+        ok.Width = 96;
+        ok.Height = 34;
+        var cancel = Theme.Button("取消", UiButtonKind.Secondary, autoSize: false);
+        cancel.Left = 432;
+        cancel.Top = 330;
+        cancel.Width = 88;
+        cancel.Height = 34;
+        cancel.DialogResult = DialogResult.Cancel;
         ok.Click += (_, _) =>
         {
             if (RecoveryKey.Normalize(_code.Text).Length != RecoveryKey.Length)

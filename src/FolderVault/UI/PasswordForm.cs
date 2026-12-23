@@ -13,8 +13,8 @@ internal enum UnlockRecovery
 
 internal sealed class PasswordForm : Form
 {
-    private readonly TextBox _pwd = new();
-    private readonly TextBox _pwd2 = new();
+    private readonly UiTextBox _pwd = new();
+    private readonly UiTextBox _pwd2 = new();
     private readonly Label _err = new();
     private readonly Label _strength = new();
     private readonly Panel _strengthBar = new();
@@ -44,10 +44,9 @@ internal sealed class PasswordForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(420, confirm ? 336 : 250);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        ClientSize = new Size(420, confirm ? 340 : 256);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
         var lblHint = new Label
         {
@@ -55,33 +54,36 @@ internal sealed class PasswordForm : Form
             Left = 20,
             Top = 16,
             Width = 380,
-            Height = 46,
-            ForeColor = Color.FromArgb(70, 70, 70)
+            Height = 48,
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent
         };
 
-        var lbl1 = new Label { Text = "密码", Left = 20, Top = 70, AutoSize = true };
+        var lbl1 = new Label { Text = "密码", Left = 20, Top = 75, AutoSize = true, ForeColor = Theme.Text, BackColor = Color.Transparent };
         _pwd.Left = 84;
-        _pwd.Top = 67;
+        _pwd.Top = 68;
         _pwd.Width = 316;
+        _pwd.Height = 34;
         _pwd.UseSystemPasswordChar = true;
         _pwd.MaxLength = 128;
-        _pwd.Font = new Font("Consolas", 10F);
+        _pwd.Font = Theme.Mono(10F);
 
         Controls.AddRange(new Control[] { lblHint, lbl1, _pwd });
 
-        int y = 104;
+        int y = 106;
         if (confirm)
         {
-            var lbl2 = new Label { Text = "再输一次", Left = 20, Top = 108, AutoSize = true };
+            var lbl2 = new Label { Text = "再输一次", Left = 20, Top = 115, AutoSize = true, ForeColor = Theme.Text, BackColor = Color.Transparent };
             _pwd2.Left = 84;
-            _pwd2.Top = 105;
+            _pwd2.Top = 108;
             _pwd2.Width = 316;
+            _pwd2.Height = 34;
             _pwd2.UseSystemPasswordChar = true;
             _pwd2.MaxLength = 128;
-            _pwd2.Font = new Font("Consolas", 10F);
+            _pwd2.Font = Theme.Mono(10F);
             Controls.Add(lbl2);
             Controls.Add(_pwd2);
-            y = 138;
+            y = 148;
         }
 
         _showPwd.Text = "显示密码";
@@ -89,7 +91,8 @@ internal sealed class PasswordForm : Form
         _showPwd.Top = y;
         _showPwd.Width = 120;
         _showPwd.Height = 24;
-        _showPwd.ForeColor = Color.FromArgb(80, 80, 80);
+        _showPwd.ForeColor = Theme.TextSecondary;
+        _showPwd.BackColor = Color.Transparent;
         _showPwd.CheckedChanged += (_, _) =>
         {
             bool hidden = !_showPwd.Checked;
@@ -106,7 +109,7 @@ internal sealed class PasswordForm : Form
             _strengthBar.Top = y;
             _strengthBar.Width = 316;
             _strengthBar.Height = 6;
-            _strengthBar.BackColor = Color.FromArgb(232, 232, 232);
+            _strengthBar.BackColor = Theme.Border;
             _strengthBar.Paint += (_, e) => PaintStrength(e.Graphics);
             Controls.Add(_strengthBar);
 
@@ -114,7 +117,8 @@ internal sealed class PasswordForm : Form
             _strength.Top = y + 10;
             _strength.Width = 316;
             _strength.Height = 20;
-            _strength.ForeColor = Color.FromArgb(120, 120, 120);
+            _strength.ForeColor = Theme.TextMuted;
+            _strength.BackColor = Color.Transparent;
             _strength.Text = $"至少 {PasswordPolicy.MinLength} 位；建议混合大小写、数字和符号。";
             Controls.Add(_strength);
 
@@ -127,26 +131,17 @@ internal sealed class PasswordForm : Form
         _err.Top = y;
         _err.Width = 316;
         _err.Height = 44;
-        _err.ForeColor = Color.Firebrick;
+        _err.ForeColor = Theme.Danger;
+        _err.BackColor = Color.Transparent;
         _err.Text = error ?? "";
         Controls.Add(_err);
 
-        var ok = new Button
-        {
-            Text = "确定",
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(80, 30),
-            DialogResult = DialogResult.None
-        };
-        var cancel = new Button
-        {
-            Text = "取消",
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(80, 30),
-            DialogResult = DialogResult.Cancel
-        };
+        var ok = Theme.Button("确定", UiButtonKind.Primary);
+        ok.MinimumSize = new Size(84, 34);
+        ok.DialogResult = DialogResult.None;
+        var cancel = Theme.Button("取消", UiButtonKind.Secondary);
+        cancel.MinimumSize = new Size(84, 34);
+        cancel.DialogResult = DialogResult.Cancel;
 
         var recoveryButtons = new List<Button>();
         if (!confirm && allowRecovery)
@@ -216,16 +211,10 @@ internal sealed class PasswordForm : Form
         }
     }
 
-    private static Button MakeRecoveryButton(string text, DialogResult result)
+    private static UiButton MakeRecoveryButton(string text, DialogResult result)
     {
-        var button = new Button
-        {
-            Text = text,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(160, 30),
-            FlatStyle = FlatStyle.System
-        };
+        var button = Theme.Button(text, UiButtonKind.Secondary);
+        button.MinimumSize = new Size(160, 34);
         button.Click += (_, _) =>
         {
             button.FindForm()!.DialogResult = result;
@@ -239,7 +228,7 @@ internal sealed class PasswordForm : Form
     private void ShowError(string text)
     {
         _capsHint = false;
-        _err.ForeColor = Color.Firebrick;
+        _err.ForeColor = Theme.Danger;
         _err.Text = text;
     }
 
@@ -254,13 +243,13 @@ internal sealed class PasswordForm : Form
         {
             if (_err.Text.Length != 0 && !_capsHint) return; // 已有真正的错误提示，不覆盖
             _capsHint = true;
-            _err.ForeColor = Color.FromArgb(150, 95, 0);
+            _err.ForeColor = Theme.Warning;
             _err.Text = "提示：大写锁定（Caps Lock）已开启，密码区分大小写。";
         }
         else if (_capsHint)
         {
             _capsHint = false;
-            _err.ForeColor = Color.Firebrick;
+            _err.ForeColor = Theme.Danger;
             _err.Text = "";
         }
     }
@@ -271,16 +260,16 @@ internal sealed class PasswordForm : Form
 
     internal static (int Score, string Label, Color Color) EvaluateStrength(string p)
     {
-        if (string.IsNullOrEmpty(p)) return (0, "尚未输入", Color.FromArgb(180, 180, 180));
+        if (string.IsNullOrEmpty(p)) return (0, "尚未输入", Theme.TextDisabled);
 
         int score = PasswordPolicy.Score(p);
         return score switch
         {
-            0 => (0, "太短：至少 " + PasswordPolicy.MinLength + " 位", Color.FromArgb(190, 60, 60)),
-            1 => (1, "弱：容易被猜到，建议加长并混合字符", Color.FromArgb(200, 110, 40)),
-            2 => (2, "一般：够用，但再长一些更安全", Color.FromArgb(190, 150, 40)),
-            3 => (3, "较强", Color.FromArgb(70, 150, 90)),
-            _ => (4, "很强", Color.FromArgb(40, 130, 80))
+            0 => (0, "太短：至少 " + PasswordPolicy.MinLength + " 位", Theme.Danger),
+            1 => (1, "弱：容易被猜到，建议加长并混合字符", Color.FromArgb(180, 83, 9)),
+            2 => (2, "一般：够用，但再长一些更安全", Color.FromArgb(161, 126, 0)),
+            3 => (3, "较强", Theme.Success),
+            _ => (4, "很强", Color.FromArgb(22, 107, 66))
         };
     }
 
@@ -290,7 +279,7 @@ internal sealed class PasswordForm : Form
         _strength.Text = score == 0
             ? $"至少 {PasswordPolicy.MinLength} 位；建议混合大小写、数字和符号。"
             : "强度：" + label;
-        _strength.ForeColor = score == 0 ? Color.FromArgb(120, 120, 120) : color;
+        _strength.ForeColor = score == 0 ? Theme.TextMuted : color;
         _strengthBar.Invalidate();
         if (_pwd2.Text.Length > 0)
         {
@@ -304,8 +293,11 @@ internal sealed class PasswordForm : Form
         var (score, _, color) = EvaluateStrength(_pwd.Text);
         if (score <= 0) return;
         int w = _strengthBar.Width * score / 4;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        var bounds = new Rectangle(0, 0, Math.Max(2, w), Math.Max(2, _strengthBar.Height));
+        using var path = Theme.RoundRect(bounds, bounds.Height / 2f);
         using var brush = new SolidBrush(color);
-        g.FillRectangle(brush, 0, 0, w, _strengthBar.Height);
+        g.FillPath(brush, path);
     }
 
     private static bool IsWeak(string p) => PasswordPolicy.IsWeak(p);

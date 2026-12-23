@@ -292,9 +292,9 @@ internal sealed partial class VaultService
         {
             items = Store.LoadIndex(curEnc, curMac, out fromBackup);
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException)
         {
-            // 权限/占用类故障不等于索引损坏：稍后重试一次，仍失败则暂停写入而不是误重建
+            // 权限/占用类故障（含 index.wal 暂时不可读）不等于内容损坏：稍后重试一次，仍失败则暂停写入
             try
             {
                 Thread.Sleep(150);
@@ -323,7 +323,8 @@ internal sealed partial class VaultService
             _forceIndexRewrite = damaged,
             ConfigId = cfg.ConfigId,
             LedgerDamaged = !ledgerOk,
-            LedgerMigrated = ledgerMigrated
+            LedgerMigrated = ledgerMigrated,
+            _sessionVaultRoot = cfg.VaultRoot ?? ""
         };
 
         // Q-19：加载防误删锁台账，并把命令行进程留下的变更并入
@@ -385,9 +386,9 @@ internal sealed partial class VaultService
             else
             {
                 svc.RecoverAllCore();
-                if (HasJournalFiles())
+                if (HasJournalFiles() || MoveJournal.Exists)
                     throw new InvalidDataException(
-                        "检测到未完成的主密码轮换，且有无法自动处理的恢复日志。请先保留现场并联系维护者，勿删除任何 .fv 容器。");
+                        "检测到未完成的主密码轮换，且有无法自动处理的恢复日志或搬迁计划（move.plan）。请先保留现场并完成/处理它们，勿删除任何 .fv 容器。");
 
                 byte[] newDataKey;
                 try
@@ -426,17 +427,20 @@ internal sealed partial class VaultService
                         catch (Exception) { }
                     }
 
-                    svc.RotateAllContainers(curEnc, curMac, newEnc, newMac, null);
-                    Store.WithIndexLock(() => Store.SaveIndex(svc.Items, newEnc, newMac));
+                    svc.RotateAllContainers(rotation, curEnc, curMac, newEnc, newMac, null, CancellationToken.None);
+                    ApplyRotatedLockLedger(rotation, newEnc, newMac, CancellationToken.None);
+                    Store.WithIndexLock(() => Store.SaveIndexSnapshot(svc.Items, newEnc, newMac));
 
-                    // 配置切到新密钥：svc 先换密钥，才能用新数据密钥加密台账
+                    // 配置切到新密钥：svc 先换密钥，才能用新数据密钥加密配置台账
                     svc.AdoptKeys(newDataKey);
                     svc.ConfigId = rotation.NewConfigId;
                     svc._forceIndexRewrite = false;
                     svc.IndexRestoredFromBackup = false;
                     cfg = rotation.ToConfig(cfg);
-                    // Q-03：台账必须用新密钥重新加密后再写配置
                     svc.SaveConfigSealed(cfg);
+                    AppPaths.SetCustomRoot(cfg.VaultRoot, cfg.VaultRoots);
+                    svc._sessionVaultRoot = cfg.VaultRoot ?? "";
+                    svc.RefreshLockLedger();
 
                     if (!RotationManifest.Finish())
                     {
@@ -547,6 +551,7 @@ internal sealed partial class VaultService
                     RkCreatedAt = cfg.RkCreatedAt,
                     CreatedAt = cfg.CreatedAt
                 };
+                Store.CopyLocationFields(cfg, upgraded);
                 SaveConfigSealed(upgraded);
                 Audit.Log("kdf", "upgraded=" + Crypto.DefaultIterations);
             }
@@ -784,6 +789,13 @@ internal sealed partial class VaultService
         if (cfg == null) throw new InvalidOperationException("配置文件已丢失，无法继续操作。");
         if (!string.Equals(cfg.ConfigId, ConfigId, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("主密码已在另一个 FolderVault 实例中修改，请重新启动并解锁。");
+        if (!string.Equals(_sessionVaultRoot, cfg.VaultRoot ?? "", StringComparison.OrdinalIgnoreCase))
+        {
+            AppPaths.SetCustomRoot(cfg.VaultRoot, cfg.VaultRoots);
+            try { ReplaceItems(Store.LoadIndex(EncKey, MacKey)); }
+            catch (Exception) { }
+            _sessionVaultRoot = cfg.VaultRoot ?? "";
+        }
     }
 
     /// <summary>索引文件整体缺失时，必须先重建，否则任何写入都会把旧记录变成孤儿容器。</summary>

@@ -24,9 +24,9 @@ internal sealed class GuideForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        Font = new Font("Microsoft YaHei UI", 10F);
+        Theme.ApplyForm(this);
+        Font = Theme.Ui(10F);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
         Rectangle work = Screen.PrimaryScreen?.WorkingArea
                          ?? new Rectangle(Point.Empty, SystemInformation.PrimaryMonitorSize);
@@ -38,8 +38,8 @@ internal sealed class GuideForm : Form
         {
             Dock = DockStyle.Fill,
             AutoScroll = true,
-            BackColor = Color.White,
-            Padding = new Padding(26, 18, 22, 10)
+            BackColor = Theme.Bg,
+            Padding = new Padding(28, 20, 24, 12)
         };
 
         var stack = new TableLayoutPanel
@@ -48,7 +48,7 @@ internal sealed class GuideForm : Form
             ColumnCount = 1,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.White
+            BackColor = Theme.Bg
         };
         stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
 
@@ -57,13 +57,14 @@ internal sealed class GuideForm : Form
         {
             Text = "隐藏的文件在哪？怎么找回？",
             AutoSize = true,
-            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(32, 32, 32),
-            Margin = new Padding(0, 0, 0, 6)
+            Font = Theme.Ui(16F, FontStyle.Bold),
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 0, 0, 8)
         });
         AddRow(stack, ref row, WrapLabel(
             "先看这一页，大部分疑问这里都有答案。下面的按钮名称和主窗口里的一致。", 9.5F,
-            Color.FromArgb(120, 120, 120), new Padding(0, 0, 0, 4)));
+            Theme.TextMuted, new Padding(0, 0, 0, 4)));
 
         AddSection(stack, ref row, "一、隐藏的文件在哪里？",
             "· 就在 FolderVault 主界面的列表里：解锁后看到的每一行，就是一个被藏起来的文件或文件夹。\n" +
@@ -107,8 +108,13 @@ internal sealed class GuideForm : Form
             AutoSize = true,
             ColumnCount = 2,
             RowCount = 1,
-            Padding = new Padding(26, 8, 22, 14),
-            BackColor = Color.White
+            Padding = new Padding(28, 12, 24, 16),
+            BackColor = Theme.Surface
+        };
+        bar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawLine(pen, 0, 0, bar.Width, 0);
         };
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -117,7 +123,8 @@ internal sealed class GuideForm : Form
         {
             Text = "提示：本页随时可以在「帮助」菜单重新打开。",
             AutoSize = true,
-            ForeColor = Color.FromArgb(150, 150, 150),
+            ForeColor = Theme.TextMuted,
+            BackColor = Color.Transparent,
             Anchor = AnchorStyles.Left,
             Margin = new Padding(0, 11, 0, 0)
         };
@@ -131,13 +138,9 @@ internal sealed class GuideForm : Form
         };
         if (_addNow != null)
         {
-            var tryNow = new Button
-            {
-                Text = "现在选文件试试…",
-                AutoSize = true,
-                MinimumSize = new Size(130, 32),
-                Margin = new Padding(0, 0, 8, 0)
-            };
+            var tryNow = Theme.Button("现在选文件试试…", UiButtonKind.Primary);
+            tryNow.MinimumSize = new Size(140, 34);
+            tryNow.Margin = new Padding(0, 0, 8, 0);
             tryNow.Click += (_, _) =>
             {
                 _launchAdd = true;
@@ -147,14 +150,10 @@ internal sealed class GuideForm : Form
             actions.Controls.Add(tryNow);
         }
 
-        var ok = new Button
-        {
-            Text = "知道了",
-            AutoSize = true,
-            MinimumSize = new Size(96, 32),
-            DialogResult = DialogResult.OK,
-            Margin = new Padding(0)
-        };
+        var ok = Theme.Button("知道了", _addNow == null ? UiButtonKind.Primary : UiButtonKind.Secondary);
+        ok.MinimumSize = new Size(96, 34);
+        ok.DialogResult = DialogResult.OK;
+        ok.Margin = new Padding(0);
         actions.Controls.Add(ok);
 
         bar.Controls.Add(note, 0, 0);
@@ -196,11 +195,12 @@ internal sealed class GuideForm : Form
         {
             Text = title,
             AutoSize = true,
-            Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold),
-            ForeColor = Color.FromArgb(40, 40, 40),
-            Margin = new Padding(0, 16, 0, 6)
+            Font = Theme.Ui(11F, FontStyle.Bold),
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 18, 0, 6)
         });
-        AddRow(stack, ref row, WrapLabel(text, 9.5F, Color.FromArgb(70, 70, 70), new Padding(0, 0, 0, 2)));
+        AddRow(stack, ref row, WrapLabel(text, 9.5F, Theme.TextSecondary, new Padding(0, 0, 0, 2)));
     }
 
     private Label WrapLabel(string text, float size, Color color, Padding margin)
@@ -209,8 +209,9 @@ internal sealed class GuideForm : Form
         {
             Text = text,
             AutoSize = true,
-            Font = new Font("Microsoft YaHei UI", size),
+            Font = Theme.Ui(size),
             ForeColor = color,
+            BackColor = Color.Transparent,
             Margin = margin
         };
         _wrap.Add(label);

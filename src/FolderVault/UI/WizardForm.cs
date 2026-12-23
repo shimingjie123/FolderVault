@@ -25,9 +25,9 @@ internal sealed class WizardForm : Form
     private readonly Panel _content = new();
     private readonly Panel _bar = new();
     private readonly Label _indicator = new();
-    private readonly Button _back = new();
-    private readonly Button _next = new();
-    private readonly Button _skip = new();
+    private readonly UiButton _back = new();
+    private readonly UiButton _next = new();
+    private readonly UiButton _skip = new();
     private readonly CheckBox _chkDesktop = new();
     private readonly CheckBox _chkStart = new();
     private readonly CheckBox _chkShell = new();
@@ -78,9 +78,11 @@ internal sealed class WizardForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Microsoft YaHei UI", 10F);
+        Theme.InstallRenderer();
+        BackColor = Theme.Bg;
+        ForeColor = Theme.Text;
+        Font = Theme.Ui(10F);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
         _pad = UiScale.Px(28);
         _gap = UiScale.Px(12);
@@ -94,14 +96,17 @@ internal sealed class WizardForm : Form
         MinimumSize = new Size(Math.Min(UiScale.Px(600), w), Math.Min(UiScale.Px(460), h));
 
         _indicator.Dock = DockStyle.Top;
-        _indicator.Height = UiScale.Px(40);
-        _indicator.Padding = new Padding(_pad, UiScale.Px(10), 0, 0);
+        _indicator.Height = UiScale.Px(44);
+        _indicator.Padding = new Padding(_pad, UiScale.Px(12), 0, 0);
         _indicator.TextAlign = ContentAlignment.MiddleLeft;
-        _indicator.ForeColor = Color.FromArgb(120, 120, 120);
+        _indicator.Font = Theme.Ui(9F);
+        _indicator.ForeColor = Theme.TextMuted;
+        _indicator.BackColor = Theme.SurfaceAlt;
 
         _content.Dock = DockStyle.Fill;
         _content.AutoScroll = true;
-        _content.Padding = new Padding(_pad, UiScale.Px(4), _pad, UiScale.Px(12));
+        _content.BackColor = Theme.Bg;
+        _content.Padding = new Padding(_pad, UiScale.Px(8), _pad, UiScale.Px(12));
         _content.Resize += (_, _) => UpdateWrapWidth();
 
         _steps = new[]
@@ -115,7 +120,7 @@ internal sealed class WizardForm : Form
                 "开始方式：主界面左上角「+ 添加到保险箱」，或者直接把文件拖进窗口。"),
             BuildStep("主密码是唯一的钥匙",
                 "• 忘记主密码就打不开数据，程序也帮不了你（除非设置了密保问题）\n" +
-                "• 建议 12 位以上，混用大小写、数字和符号；别用生日、手机号、姓名拼音\n" +
+                "• 至少 6 位（可用纯数字，但不能是连续或重复数字）；建议 12 位以上并混用大小写、数字和符号；别用生日、手机号、姓名拼音\n" +
                 "• 区分大小写；首尾空格会被拒绝，中间的空格可以正常用\n" +
                 "• 不要和重要账号共用同一个密码\n" +
                 "• 密码只在本机使用：程序不会上传，但也绝不会替你保存明文\n\n" +
@@ -145,23 +150,28 @@ internal sealed class WizardForm : Form
             chk.AutoSize = true;
             chk.Checked = true;
             chk.Margin = new Padding(0, UiScale.Px(4), 0, UiScale.Px(10));
+            chk.ForeColor = Theme.Text;
+            chk.BackColor = Color.Transparent;
             _flows[3].Controls.Add(chk);
         }
         _flows[3].Controls.Add(NewWrappingLabel(
             "右键菜单和快捷方式都会跟着程序走：以后把程序挪了位置，会自动修正指向。\n" +
             "想改随时可以在「工具 → 入口与集成」里调整。",
-            Color.FromArgb(90, 90, 90)));
+            Theme.TextSecondary));
 
         // 第 5 步的结果区
-        _doneBody = NewWrappingLabel("", Color.FromArgb(60, 60, 60));
+        _doneBody = NewWrappingLabel("", Theme.TextSecondary);
         _flows[4].Controls.Add(_doneBody);
 
         // 底部按钮条：左「上一步」，右「跳过 / 下一步」，位置由 LayoutButtons 跟随宽度重算
+        _back.Kind = UiButtonKind.Secondary;
+        _next.Kind = UiButtonKind.Primary;
+        _skip.Kind = UiButtonKind.Subtle;
         foreach (var b in new[] { _back, _next, _skip })
         {
             b.AutoSize = true;
             b.MinimumSize = new Size(UiScale.Px(108), UiScale.Px(36));
-            b.Padding = new Padding(UiScale.Px(10), 0, UiScale.Px(10), 0);
+            b.Padding = new Padding(UiScale.Px(14), 0, UiScale.Px(14), 0);
         }
         _back.Text = "上一步";
         _back.Click += (_, _) => Back();
@@ -171,7 +181,12 @@ internal sealed class WizardForm : Form
         _skip.Click += (_, _) => Close();
 
         _bar.Dock = DockStyle.Bottom;
-        _bar.BackColor = Color.White;
+        _bar.BackColor = Theme.Surface;
+        _bar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawLine(pen, 0, 0, _bar.Width, 0);
+        };
         _bar.Controls.AddRange(new Control[] { _back, _next, _skip });
         _bar.Resize += (_, _) => LayoutButtons();
 
@@ -181,7 +196,7 @@ internal sealed class WizardForm : Form
         Controls.Add(_bar);
         foreach (var p in _steps) _content.Controls.Add(p);
 
-        _bar.Height = Math.Max(UiScale.Px(58), _next.PreferredSize.Height + UiScale.Px(22));
+        _bar.Height = Math.Max(UiScale.Px(64), _next.PreferredSize.Height + UiScale.Px(24));
         LayoutButtons();
         UpdateWrapWidth();
         ShowStep(0);
@@ -208,13 +223,13 @@ internal sealed class WizardForm : Form
         };
         panel.Controls.Add(flow);
 
-        var lblTitle = NewWrappingLabel(title, Color.FromArgb(30, 30, 30),
-            new Font("Microsoft YaHei UI", 15F, FontStyle.Bold));
+        var lblTitle = NewWrappingLabel(title, Theme.Text,
+            Theme.Ui(16F, FontStyle.Bold));
         lblTitle.Margin = new Padding(0, UiScale.Px(10), 0, UiScale.Px(16));
         flow.Controls.Add(lblTitle);
 
         if (body.Length > 0)
-            flow.Controls.Add(NewWrappingLabel(body, Color.FromArgb(60, 60, 60)));
+            flow.Controls.Add(NewWrappingLabel(body, Theme.TextSecondary));
 
         return panel;
     }
@@ -227,6 +242,7 @@ internal sealed class WizardForm : Form
             Text = text,
             AutoSize = true,
             ForeColor = color,
+            BackColor = Color.Transparent,
             Margin = new Padding(0, 0, 0, UiScale.Px(12))
         };
         if (font != null) lbl.Font = font;

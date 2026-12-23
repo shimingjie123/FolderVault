@@ -9,66 +9,84 @@ namespace FolderVault;
 internal sealed class LockManagerForm : Form
 {
     private readonly IVaultService _svc;
-    private readonly ListView _list = new();
+    private readonly UiListView _list = new();
     private readonly Label _summary = new();
+    private readonly Label _emptyState = new();
 
     private LockManagerForm(IVaultService svc)
     {
         _svc = svc;
         Text = "防误删锁管理";
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(760, 440);
-        MinimumSize = new Size(620, 360);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        ClientSize = new Size(760, 460);
+        MinimumSize = new Size(620, 380);
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
-        _summary.Left = 14;
-        _summary.Top = 12;
-        _summary.Width = 730;
-        _summary.Height = 38;
-        _summary.ForeColor = Color.FromArgb(80, 80, 80);
+        _summary.Left = 16;
+        _summary.Top = 14;
+        _summary.Width = 728;
+        _summary.Height = 40;
+        _summary.Font = Theme.Body;
+        _summary.ForeColor = Theme.TextSecondary;
+        _summary.BackColor = Color.Transparent;
+        _summary.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         Controls.Add(_summary);
 
-        _list.Left = 14;
-        _list.Top = 54;
-        _list.Width = 732;
-        _list.Height = 320;
+        _list.Left = 16;
+        _list.Top = 62;
+        _list.Width = 728;
+        _list.Height = 336;
         _list.View = View.Details;
         _list.FullRowSelect = true;
         _list.MultiSelect = true;
         _list.HideSelection = false;
+        Theme.StyleList(_list, 28);
         _list.Columns.Add("项目", 260);
         _list.Columns.Add("类型", 80);
         _list.Columns.Add("锁定时", 150);
         _list.Columns.Add("完整路径", 420);
         _list.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
         _list.DoubleClick += (_, _) => Reveal();
+        _list.Resize += (_, _) => FitColumns();
         Controls.Add(_list);
 
+        _emptyState.Text = "暂无防误删锁";
+        _emptyState.Font = Theme.Body;
+        _emptyState.ForeColor = Theme.TextMuted;
+        _emptyState.BackColor = Theme.Surface;
+        _emptyState.TextAlign = ContentAlignment.MiddleCenter;
+        _emptyState.Bounds = _list.Bounds;
+        _emptyState.Anchor = _list.Anchor;
+        _emptyState.Visible = false;
+        Controls.Add(_emptyState);
+        _emptyState.BringToFront();
+
+        int bottomTop = 460 - 16 - 34;
         var buttons = new FlowLayoutPanel
         {
-            Left = 14,
-            Top = 384,
-            Width = 732,
-            Height = 40,
+            Left = 16,
+            Top = bottomTop,
+            Width = 600,
+            Height = 34,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
+            BackColor = Color.Transparent,
             Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom
         };
         buttons.Controls.Add(MakeButton("定位", Reveal));
         buttons.Controls.Add(MakeButton("解除所选", UnlockSelected));
-        buttons.Controls.Add(MakeButton("全部解除…", UnlockAll));
-
-        var close = new Button
-        {
-            Text = "关闭",
-            Width = 88,
-            Height = 30,
-            DialogResult = DialogResult.OK
-        };
-        buttons.Controls.Add(close);
+        buttons.Controls.Add(MakeButton("全部解除…", UnlockAll, UiButtonKind.Danger));
         Controls.Add(buttons);
+
+        var close = Theme.Button("关闭", UiButtonKind.Secondary, autoSize: false);
+        close.Size = new Size(88, 34);
+        close.Left = 760 - 16 - 88;
+        close.Top = bottomTop;
+        close.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
+        close.DialogResult = DialogResult.OK;
+        Controls.Add(close);
+        close.BringToFront();
         AcceptButton = close;
         CancelButton = close;
 
@@ -76,9 +94,24 @@ internal sealed class LockManagerForm : Form
         UiScale.Apply(this);
     }
 
-    private static Button MakeButton(string text, Action action)
+    private void FitColumns()
     {
-        var b = new Button { Text = text, Width = 92, Height = 30, Margin = new Padding(0, 0, 8, 0) };
+        int w = _list.ClientSize.Width;
+        if (w < 200 || _list.Columns.Count < 4) return;
+        int c1 = UiScale.Px(72);
+        int c2 = UiScale.Px(136);
+        int c0 = Math.Max(UiScale.Px(180), (int)(w * 0.32));
+        _list.Columns[0].Width = c0;
+        _list.Columns[1].Width = c1;
+        _list.Columns[2].Width = c2;
+        _list.Columns[3].Width = Math.Max(UiScale.Px(160), w - c0 - c1 - c2 - 4);
+    }
+
+    private static UiButton MakeButton(string text, Action action, UiButtonKind kind = UiButtonKind.Secondary)
+    {
+        var b = Theme.Button(text, kind, autoSize: false);
+        b.Size = new Size(96, 34);
+        b.Margin = new Padding(0, 0, 8, 0);
         b.Click += (_, _) => action();
         return b;
     }
@@ -96,12 +129,16 @@ internal sealed class LockManagerForm : Form
             row.SubItems.Add(e.Path);
             if (!File.Exists(e.Path) && !Directory.Exists(e.Path))
             {
-                row.ForeColor = Color.Firebrick;
-                row.SubItems[3].Text = e.Path + "   [已不存在]";
+                row.ForeColor = Theme.RowMissing;
+                row.SubItems[3].Text = e.Path + (VaultService.IsLockTargetOffline(e.Path) ? "   [磁盘暂不可用]" : "   [已不存在]");
             }
             _list.Items.Add(row);
         }
         _list.EndUpdate();
+        FitColumns();
+        _list.Visible = entries.Count > 0;
+        _emptyState.Visible = entries.Count == 0;
+        if (_emptyState.Visible) _emptyState.BringToFront();
 
         _summary.Text = entries.Count == 0
             ? "当前没有登记任何防误删锁。\n在「+ 添加到保险箱 → 仅锁定防误删」或右键菜单锁定后会出现在这里。"
@@ -162,7 +199,8 @@ internal sealed class LockManagerForm : Form
         }
 
         Reload();
-        MessageBox.Show(this, $"已解除 {ok} 个" + (failed > 0 ? $"，{failed} 个失败（可能权限不足或被占用）" : "") + "。",
+        string extra = _svc is VaultService vs && vs.LastLockOperationMessage.Length > 0 ? "\n" + vs.LastLockOperationMessage : "";
+        MessageBox.Show(this, $"已解除/处理 {ok} 个" + (failed > 0 ? $"，{failed} 个未完成（磁盘离线、权限不足或占用，台账已保留）" : "") + "。" + extra,
             "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
@@ -178,7 +216,15 @@ internal sealed class LockManagerForm : Form
         Cursor = Cursors.WaitCursor;
         try
         {
-            ok = _svc.UnlockAllLocked(out failed);
+            ok = _svc.UnlockAllLocked(out failed,
+                new Progress<string>(s => { /* 状态提示由结果汇总统一呈现 */ }));
+        }
+        catch (Exception ex)
+        {
+            Reload();
+            MessageBox.Show(this, "批量解除未完成（台账未按不完整结果覆盖）：" + ex.Message,
+                "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
         }
         finally
         {

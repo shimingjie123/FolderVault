@@ -9,7 +9,7 @@ internal sealed class BusyForm : Form
 {
     private readonly Label _text;
     private readonly Label? _detail;
-    private readonly ProgressBar? _bar;
+    private readonly UiProgressBar? _bar;
     private readonly Button? _cancel;
     private readonly CancellationTokenSource _cts = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
@@ -28,32 +28,32 @@ internal sealed class BusyForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         ControlBox = false;
         ShowInTaskbar = false;
-        ClientSize = new Size(440, allowCancel ? (showProgress ? 156 : 124) : (showProgress ? 132 : 96));
-        Font = new Font("Microsoft YaHei UI", 9F);
+        ClientSize = new Size(460, allowCancel ? (showProgress ? 178 : 138) : (showProgress ? 132 : 100));
+        Theme.ApplyForm(this);
         Icon = AppIcon.Get();
-        BackColor = Color.White;
 
         _text = new Label
         {
             Text = text,
-            Left = 16,
+            Left = 20,
             Top = 18,
-            Width = 408,
+            Width = 420,
             Height = 40,
-            ForeColor = Color.FromArgb(60, 60, 60),
+            Font = Theme.Ui(10F, FontStyle.Bold),
+            ForeColor = Theme.Text,
+            BackColor = Color.Transparent,
             AutoEllipsis = true,
             UseMnemonic = false
         };
         Controls.Add(_text);
 
-        _bar = new ProgressBar
+        _bar = new UiProgressBar
         {
-            Left = 16,
+            Left = 20,
             Top = 64,
-            Width = 408,
-            Height = 18,
-            Style = showProgress ? ProgressBarStyle.Continuous : ProgressBarStyle.Marquee,
-            MarqueeAnimationSpeed = 30,
+            Width = 420,
+            Height = 10,
+            Indeterminate = !showProgress,
             Maximum = 1000
         };
         Controls.Add(_bar);
@@ -63,11 +63,12 @@ internal sealed class BusyForm : Form
             _detail = new Label
             {
                 Text = "准备中…",
-                Left = 16,
-                Top = 88,
-                Width = 408,
-                Height = 20,
-                ForeColor = Color.FromArgb(90, 90, 90),
+                Left = 20,
+                Top = 84,
+                Width = 420,
+                Height = 22,
+                ForeColor = Theme.TextSecondary,
+                BackColor = Color.Transparent,
                 AutoEllipsis = true
             };
             Controls.Add(_detail);
@@ -75,16 +76,11 @@ internal sealed class BusyForm : Form
 
         if (allowCancel)
         {
-            int top = showProgress ? 122 : 90;
-            _cancel = new Button
-            {
-                Text = "取消",
-                Left = 344,
-                Top = top,
-                Width = 80,
-                Height = 26,
-                FlatStyle = FlatStyle.System
-            };
+            _cancel = Theme.Button("取消", UiButtonKind.Secondary, autoSize: false);
+            _cancel.Left = 344;
+            _cancel.Top = ClientSize.Height - 16 - 34;
+            _cancel.Width = 96;
+            _cancel.Height = 34;
             _cancel.Click += (_, _) =>
             {
                 _cancel.Enabled = false;

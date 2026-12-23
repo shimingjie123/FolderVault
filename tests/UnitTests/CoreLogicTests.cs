@@ -102,11 +102,12 @@ public class CryptoAndPolicyTests
         Assert.Equal(plainHash, hash2);
     }
 
-    [Fact(DisplayName = "口令策略：11 位被拒，12 位通过")]
+    [Fact(DisplayName = "口令策略：5 位被拒，6 位通过")]
     public void PasswordPolicy_EnforcesMinLength()
     {
-        Assert.False(PasswordPolicy.Validate("Ab3!Ab3!Ab3", null, out _));      // 11 位
-        Assert.True(PasswordPolicy.Validate("Ab3!Ab3!Ab3!", null, out _));      // 12 位
+        Assert.False(PasswordPolicy.Validate("Ab3!A", null, out _));            // 5 位
+        Assert.True(PasswordPolicy.Validate("Ab3!Ab", null, out _));            // 6 位
+        Assert.True(PasswordPolicy.Validate("482917", null, out _));            // 6 位纯数字
     }
 
     [Fact(DisplayName = "口令策略：常见弱口令与键盘序列被拒")]
@@ -116,6 +117,12 @@ public class CryptoAndPolicyTests
         Assert.True(PasswordPolicy.IsWeak("qwertyuiop12"));
         Assert.True(PasswordPolicy.IsWeak("aaaaaaaaaaaa"));
         Assert.True(PasswordPolicy.IsWeak("folder123456"));      // 词表里的 folder
+        Assert.True(PasswordPolicy.IsWeak("123456"));
+        Assert.True(PasswordPolicy.IsWeak("4321"));
+        Assert.True(PasswordPolicy.IsWeak("121212"));
+        Assert.True(PasswordPolicy.IsWeak("abcabc"));
+        Assert.True(PasswordPolicy.IsWeak("asdfgh"));
+        Assert.False(PasswordPolicy.IsWeak("482917"));
         Assert.False(PasswordPolicy.IsWeak("Tr0ub4dor&3xy"));
     }
 
@@ -475,13 +482,23 @@ public class UpdateCheckTests
     [Fact(DisplayName = "缺少验签公钥时明确说明未配置，不联网")]
     public void IsConfigured_ExplainsMissingKey()
     {
-        // 测试环境的数据目录由 FOLDERVAULT_DATA 重定向，只有未放置 update-feed.txt / update.pub 时才成立。
-        if (File.Exists(AppPaths.UpdateFeedFile) || File.Exists(AppPaths.UpdateKeyFile)) return;
-
-        // 地址有内置默认值；但单元测试工程不嵌入 update.pub，属于"地址在、公钥缺"的未配置状态。
-        Assert.False(UpdateCheck.IsConfigured(out string feed, out string pem, out string reason));
-        Assert.Equal(UpdateCheck.DefaultFeedUrl, feed);
-        Assert.Equal("", pem);
-        Assert.Contains("公钥", reason);
+        // D03：使用独立临时数据目录隔离，无论运行机器本地是否已有 update-feed.txt/update.pub 都必须实际执行断言。
+        string oldData = Environment.GetEnvironmentVariable("FOLDERVAULT_DATA") ?? "";
+        string isolated = Path.Combine(Path.GetTempPath(), "fv-updtest-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(isolated);
+        Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", isolated);
+        try
+        {
+            Assert.False(File.Exists(AppPaths.UpdateFeedFile) || File.Exists(AppPaths.UpdateKeyFile));
+            Assert.False(UpdateCheck.IsConfigured(out string feed, out string pem, out string reason));
+            Assert.Equal(UpdateCheck.DefaultFeedUrl, feed);
+            Assert.Equal("", pem);
+            Assert.Contains("公钥", reason);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", oldData);
+            try { Directory.Delete(isolated, true); } catch { }
+        }
     }
 }

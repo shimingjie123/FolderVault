@@ -236,16 +236,20 @@ internal sealed partial class VaultService
     }
 
     /// <summary>Q-16：独立校验一个容器的 HMAC 与元数据绑定，不写出明文。</summary>
-    public (bool Ok, string Error) VerifyItemIntegrity(VaultItem item)
+    public (bool Ok, string Error) VerifyItemIntegrity(VaultItem item) =>
+        VerifyItemIntegrity(item, CancellationToken.None);
+
+    public (bool Ok, string Error) VerifyItemIntegrity(VaultItem item, CancellationToken ct)
     {
         try
         {
             byte[] hash = string.IsNullOrEmpty(item.Sha256)
                 ? Array.Empty<byte>()
                 : Convert.FromBase64String(item.Sha256);
-            VerifyContainer(item.ContainerPath, hash, item.Id, item.OriginalPath, item.IsDirectory);
+            VerifyContainer(item.ContainerPath, hash, item.Id, item.OriginalPath, item.IsDirectory, null, ct);
             return (true, "");
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             return (false, ex.Message);
