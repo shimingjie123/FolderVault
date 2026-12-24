@@ -882,6 +882,7 @@ internal static class TestProgram
         TestVaultRootMigration(svc, work, password);
         ReviewRegressionTests.RunP0(work, Check);
         ReviewRegressionTests.RunStage23(work, Check);
+        Round2RegressionTests.Run(work, Check);
     }
 
     /// <summary>A-01：v3 容器——头部可独立认证、内容分块 AEAD、v2 仍可读。</summary>

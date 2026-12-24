@@ -80,17 +80,20 @@ internal static class MoveJournal
 
     internal sealed class MoveEventRecord
     {
+        /// <summary>Q17：事件所属迁移批次；空值只可能是 2.16.1 之前的旧事件。</summary>
+        public string BatchId { get; set; } = "";
         public int Index { get; set; }
         public string State { get; set; } = "";
         public string CipherSha256 { get; set; } = "";
     }
 
     /// <summary>追加一条小型加密事件（写透 + Flush(true)），绝不重写整份计划表。</summary>
-    public static void AppendEvent(int index, string state, string cipherSha256, byte[] encKey, byte[] macKey)
+    public static void AppendEvent(int index, string state, string cipherSha256, byte[] encKey, byte[] macKey,
+        string batchId = "")
     {
         AppPaths.EnsureRoot();
         Directory.CreateDirectory(AppPaths.JournalDir);
-        var ev = new MoveEventRecord { Index = index, State = state, CipherSha256 = cipherSha256 };
+        var ev = new MoveEventRecord { BatchId = batchId ?? "", Index = index, State = state, CipherSha256 = cipherSha256 };
         byte[] payload = Crypto.EncryptBytes(JsonSerializer.SerializeToUtf8Bytes(ev, Opts), encKey, macKey);
         byte[] frame = new byte[EventHeaderSize + payload.Length];
         EventMagic.CopyTo(frame, 0);
@@ -119,7 +122,10 @@ internal static class MoveJournal
 
         byte[] all = Store.ReadAllBytesWithRetry(EventsPath); // 读取异常直接抛出给调用方保留现场
         int pos = 0;
-        int applied = 0;
+        int applied = 0, foreign = 0;
+        // Q17：2.16.1 之前的旧事件没有批次字段，且同一个 move.events 可能因旧批清理失败而残留。
+        // 新版计划只接受 BatchId 完全一致的事件；旧格式计划（Version=1 且无 BatchId）只接受无批次事件。
+        bool requireBatch = plan.Version >= 2 && plan.BatchId.Length > 0;
         while (pos < all.Length)
         {
             int remaining = all.Length - pos;
@@ -137,7 +143,23 @@ internal static class MoveJournal
                 ev = JsonSerializer.Deserialize<MoveEventRecord>(plain, Opts);
             }
             catch (Exception) { break; } // 该帧未写完整/认证失败，停止回放
-            if (ev == null || ev.Index < 0 || ev.Index >= plan.Items.Count) break;
+            if (ev == null) break;
+            if (requireBatch)
+            {
+                if (!string.Equals(ev.BatchId ?? "", plan.BatchId, StringComparison.Ordinal))
+                {
+                    foreign++;
+                    pos += EventHeaderSize + length;
+                    continue; // 其他批次（含旧版无批次）事件：跳过，绝不赋给本批条目
+                }
+            }
+            else if (!string.IsNullOrEmpty(ev.BatchId))
+            {
+                foreign++;
+                pos += EventHeaderSize + length;
+                continue; // 旧格式计划不能套用新格式批次事件
+            }
+            if (ev.Index < 0 || ev.Index >= plan.Items.Count) break;
 
             var entry = plan.Items[ev.Index];
             if (ev.State == "intent")
@@ -156,6 +178,7 @@ internal static class MoveJournal
             applied++;
         }
         if (pos < all.Length) Audit.Log("move", "event-tail-skipped-at=" + pos);
+        if (foreign > 0) Audit.Log("move", "event-foreign-batch-skipped=" + foreign);
         return plan;
     }
 

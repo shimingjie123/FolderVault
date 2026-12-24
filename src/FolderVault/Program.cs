@@ -75,10 +75,9 @@ internal static class Program
                 default:
                     if (!AcquireUiInstance()) return 0;
                     // 单实例确认后再清理，避免第二个实例误删第一实例正在使用的明文副本。
-                    // Q-11：清理失败不再单独弹窗，并入启动报告一起呈现。
-                    int cleanupFailed = VaultService.CleanupLeftovers();
+                    // P-E：启动清理移到主窗口后台执行并显示进度，不再在首屏前同步读取整批临时文件。
                     HardenVaults();
-                    return UiCommand(cleanupFailed);
+                    return UiCommand();
             }
         }
         catch (Exception ex)
@@ -368,7 +367,13 @@ internal static class Program
             "FolderVault", MessageBoxButtons.YesNo, MessageBoxIcon.Information,
             MessageBoxDefaultButton.Button2);
         if (keep == DialogResult.Yes)
-            VaultService.KeepOpenDirs(new[] { work });
+        {
+            var kept = VaultService.KeepOpenDirsDetailed(new[] { work });
+            if (!kept.AllKept)
+                MessageBox.Show("未能写入保留标记，这份临时副本仍可能在下次启动时被清理。\n\n" +
+                                "请先把修改另存到其它位置，或修复目录权限后重试。\n位置：" + work + "\n" + opened,
+                    "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
         return 0;
     }
 
@@ -684,7 +689,7 @@ internal static class Program
         report.Show("FolderVault · 启动报告");
     }
 
-    private static int UiCommand(int cleanupFailed = 0)
+    private static int UiCommand()
     {
         // Q-24：首次启动先讲清楚怎么用、密码要注意什么、怎么留后路（只弹一次）
         WizardForm.TryShowOnce();
@@ -692,7 +697,7 @@ internal static class Program
         var svc = EnsureUnlocked();
         if (svc == null) return 3;
 
-        RunRecovery(svc, cleanupFailed);
+        RunRecovery(svc); // 启动临时副本清理改由 MainForm 在后台执行并显示进度（P-E）
 
         // 程序被移动过或注册项缺失/指向错误时，按真实命令行解析结果纠正
         try

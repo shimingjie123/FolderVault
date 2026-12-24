@@ -608,35 +608,7 @@ internal sealed partial class VaultService
     {
         var containers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // 配置里记录过"用过保险箱"的卷：离线时其上可能有未入索引的容器，轮换会漏掉并永久锁死
         var cfg = LoadConfigWithLedger();
-        if (cfg?.KnownVolumes != null)
-        {
-            foreach (var root in cfg.KnownVolumes)
-            {
-                if (string.IsNullOrEmpty(root)) continue;
-                bool ready;
-                try { ready = new DriveInfo(root).IsReady; }
-                catch (Exception) { ready = false; }
-                if (!ready)
-                    throw new IOException("磁盘 " + root + " 曾存放过保险箱容器，但当前不可用。" +
-                                          "请接回该磁盘后再修改主密码，以免未入索引的旧密钥容器被永久锁死。");
-            }
-        }
-
-        // A-11：自定义根（当前 + 历史）所在磁盘不可用时，其上可能还有未入索引的容器
-        foreach (var root in new[] { AppPaths.CustomRoot }.Concat(AppPaths.RootHistory))
-        {
-            if (string.IsNullOrEmpty(root)) continue;
-            bool exists;
-            try { exists = Directory.Exists(root); }
-            catch (Exception) { exists = false; }
-            if (exists) continue;
-            if (IsVolumeReady(root)) continue; // 目录被删但磁盘在：容器确实不在了，不阻断
-            throw new IOException("保险箱数据目录 " + root + " 所在磁盘不可用。" +
-                                  "请接回该磁盘后再修改主密码，以免未入索引的旧密钥容器被永久锁死。");
-        }
-
         // 索引 + .fvlock 台账都是"必须存在且必须轮换"的容器。
         // 任何缺失都中止，不能跳过——否则旧密钥销毁后它们永久打不开。
         var expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -670,9 +642,27 @@ internal sealed partial class VaultService
                                   "改密会销毁旧数据密钥；请先找回容器，或明确放弃这条登记后再试。");
         }
 
-        foreach (var scope in EnumerateVaultDirScopes(true))
+        // A-11 + Q16：对全部已知位置（当前/历史自定义根、配置记录过的卷、就绪的本地卷）做三态探测：
+        // 存在→必须完整枚举；确认不存在→允许为空；暂不可判定（卷离线、权限/IO 错误）→阻断改密。
+        var scopes = new List<VaultDirScope>();
+        var seenScopes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in CollectKnownVaultRoots(cfg))
         {
-            if (!Directory.Exists(scope.Path)) continue; // 目录确实不存在（卷在线已核实）才为空
+            foreach (var scope in ScopesUnderRoot(root))
+            {
+                var presence = ProbeVaultDirectory(scope.Path, out string reason);
+                if (presence == VaultDirPresence.Indeterminate)
+                    throw new IOException("保险箱位置 " + scope.Path + " 当前无法确认（" + reason + "）。" +
+                                          "请接回该磁盘或恢复目录访问后再修改主密码，以免未入索引的旧密钥容器被永久锁死。");
+                if (presence == VaultDirPresence.Present && seenScopes.Add(scope.Path)) scopes.Add(scope);
+            }
+        }
+        foreach (var scope in EnumerateVaultDirScopes(true))
+            if (seenScopes.Add(scope.Path)) scopes.Add(scope);
+
+        foreach (var scope in scopes)
+        {
+            if (!Directory.Exists(scope.Path)) continue; // 探测确认的“存在”目录若此刻消失，按空处理由后续枚举发现
             try
             {
 #if FOLDERVAULT_TESTHOOK
@@ -709,6 +699,62 @@ internal sealed partial class VaultService
     /// 按清单中持久化的固定集合逐项轮换（续做也是同一集合，不重新扫描猜测完成）。
     /// 已完成（已可用新密钥打开）的容器幂等跳过；任何未放弃容器缺失或轮换失败立即中止，绝不切换配置。
     /// </summary>
+    /// <summary>
+    /// Q13：改密中断后续做前的一致性核对。持久化清单是改密开始时固定下来的全部容器；
+    /// 续做时当前可见目录与已登记记录必须完全被该清单覆盖，缺少的应处理容器也必须仍在原位。
+    /// 不一致说明中断期间有晚到数据或异常缺失，必须保留 rotate.json 与现场并阻止错误提交。
+    /// </summary>
+    private static void ValidateRotationResumeCoverage(VaultService svc, RotationManifest manifest,
+        byte[] newEnc, byte[] newMac)
+    {
+        var set = manifest.GetProgress(newEnc, newMac);
+        if (set.Required.Count == 0) return; // 极早期没有固定集合的清单，沿用原来的重新收集逻辑
+
+        static string Full(string p)
+        {
+            try { return Path.GetFullPath(p); } catch (Exception) { return p; }
+        }
+        var required = new HashSet<string>(set.Required.Where(p => !string.IsNullOrWhiteSpace(p)).Select(Full),
+            StringComparer.OrdinalIgnoreCase);
+        var abandoned = new HashSet<string>(set.Abandoned.Select(Full), StringComparer.OrdinalIgnoreCase);
+
+        var warnings = new List<string>();
+        List<string> current;
+        try { current = svc.CollectRotationContainers(warnings); }
+        catch (Exception ex)
+        {
+            throw new InvalidDataException(
+                "续做改密前无法完整复核当前容器集合，已保留 rotate.json 与全部现场：" + ex.Message, ex);
+        }
+
+        var extras = current.Select(Full).Where(p => !required.Contains(p)).ToList();
+        var registeredExtras = svc.Items
+            .Where(i => !string.IsNullOrWhiteSpace(i.ContainerPath))
+            .Select(i => Full(i.ContainerPath))
+            .Where(p => !required.Contains(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var allExtras = extras.Concat(registeredExtras)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (allExtras.Count > 0)
+        {
+            string sample = string.Join("、", allExtras.Take(5).Select(p => Path.GetFileName(p.TrimEnd('\\'))));
+            throw new InvalidDataException(
+                "检测到改密中断期间新增或未纳入轮换清单的数据（" + allExtras.Count + " 项：" + sample + "）。" +
+                "这些内容尚未用新密钥处理，不能直接完成改密。已阻止错误提交并保留 rotate.json、配置与全部容器：" +
+                "请将新增数据移回原位置或恢复到改密前的备份，确认无晚到数据后再用原主密码启动续做。");
+        }
+
+        var missing = required.Where(p => !abandoned.Contains(p) && !File.Exists(p)).ToList();
+        if (missing.Count > 0)
+        {
+            throw new InvalidDataException(
+                "轮换清单中有 " + missing.Count + " 个应处理容器当前找不到（" +
+                string.Join("、", missing.Take(5).Select(Path.GetFileName)) +
+                "）。已阻止提交并保留现场：请接回对应磁盘或找回容器后再用原主密码启动续做，切勿删除 rotate.json。");
+        }
+    }
+
     private List<string> RotateAllContainers(RotationManifest manifest,
         byte[] oldEnc, byte[] oldMac, byte[] newEnc, byte[] newMac,
         IProgress<string>? progress, CancellationToken ct)

@@ -163,6 +163,16 @@ internal sealed class RebuildResult{
     public int PathCorrected { get; set; }
     /// <summary>同 ID 存在多个候选位置、未擅自修正而交人工选择的记录数。</summary>
     public int AmbiguousPaths { get; set; }
+    /// <summary>Q05：扫描时因占用/权限等暂时读不到的容器数（不是确认损坏），&gt;0 时扫描不完整。</summary>
+    public int TemporarilyUnavailable { get; set; }
+    /// <summary>Q05：已知但当前找不到的文件数（离线或缺失），&gt;0 时不能宣告完整重建。</summary>
+    public int OfflineKnownItems { get; set; }
+    /// <summary>Q05：扫描结果不完整（仅预览，未落盘、未清除缺失标记）。</summary>
+    public bool Incomplete { get; set; }
+    /// <summary>Q06：同 ID 多处副本内容完全一致，已按确定优先级选址并报告的数量。</summary>
+    public int ConfirmedDuplicates { get; set; }
+    /// <summary>Q06：同 ID 多处副本内容不一致，保留全部文件待人工选择。</summary>
+    public List<string> AmbiguousIds { get; set; } = new();
 }
 
 internal sealed partial class VaultService : IVaultService

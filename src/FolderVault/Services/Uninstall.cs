@@ -10,12 +10,26 @@ internal sealed class UninstallState
 {
     public List<RecoveryRecord> Journals { get; } = new();
     public List<string> CorruptJournals { get; } = new();
+    /// <summary>Q20：统一未收尾/未核实清单，任何一项存在都不允许进入数据清除阶段。</summary>
+    public List<string> BlockingIssues { get; } = new();
+    public bool InspectionFailed { get; set; }
+    public bool HasBlockingIssues => BlockingIssues.Count > 0 || InspectionFailed;
     public int Locks { get; set; }
     public bool MenuRegistered { get; set; }
     public bool DesktopShortcut { get; set; }
     public bool StartShortcut { get; set; }
     public int TempOpenDirs { get; set; }
     public long DataBytes { get; set; }
+}
+
+internal sealed class PendingOpsInfo
+{
+    public bool MovePending { get; set; }
+    public string MovePhase { get; set; } = "";
+    public int MoveItems { get; set; }
+    public bool RotationPending { get; set; }
+    public bool CheckFailed { get; set; }
+    public List<string> Issues { get; } = new();
 }
 
 internal sealed class UninstallRemovalPlan
@@ -40,8 +54,33 @@ internal static class Uninstall
             var (all, corrupt) = svc.InspectJournals();
             state.Journals.AddRange(all);
             state.CorruptJournals.AddRange(corrupt);
+            if (all.Count > 0)
+                state.BlockingIssues.Add("未完成的恢复操作 " + all.Count + " 条（请先在主界面或本向导第 1 步收尾）");
+            if (corrupt.Count > 0)
+                state.BlockingIssues.Add("损坏/无法解析的恢复日志 " + corrupt.Count + " 个：" +
+                                         string.Join("、", corrupt.Take(3).Select(Path.GetFileName)));
         }
-        catch (Exception ex) { Audit.Log("uninstall", "journal-scan-fail|" + ex.GetType().Name); }
+        catch (Exception ex)
+        {
+            state.InspectionFailed = true;
+            state.BlockingIssues.Add("恢复日志检查失败（状态未核实）：" + ex.Message);
+            Audit.Log("uninstall", "journal-scan-fail|" + ex.GetType().Name);
+        }
+
+        try
+        {
+            var ops = svc.InspectPendingOperations();
+            state.BlockingIssues.AddRange(ops.Issues);
+            if (ops.CheckFailed) state.InspectionFailed = true;
+        }
+        catch (Exception ex)
+        {
+            state.InspectionFailed = true;
+            state.BlockingIssues.Add("未收尾操作检查失败（状态未核实）：" + ex.Message);
+        }
+        if (svc.IndexUnreadable || svc.IndexMissing || svc.IndexDamaged)
+            state.BlockingIssues.Add(svc.IndexUnreadable ? "索引当前无法读取（状态未核实）" :
+                svc.IndexMissing ? "索引缺失，记录状态未核实（请先重建索引或确认）" : "索引损坏且无可用备份（状态未核实）");
 
         state.Locks = svc.LockedPaths.Count;
         state.MenuRegistered = ShellMenu.IsRegistered();

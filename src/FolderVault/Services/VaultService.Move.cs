@@ -373,9 +373,17 @@ internal sealed partial class VaultService
                 if (File.Exists(e.To)) throw new IOException("目标文件在处理前被创建，已停止（不会覆盖）：" + e.To);
 
                 bool cross = string.Equals(e.Operation, "copy", StringComparison.Ordinal);
-                e.CipherSha256 = ComputeFileSha256(e.From, ct);
+                // P-A：先声明阶段再读取/校验源文件，大文件核对期间可见进度并可取消
+                progress?.Report(new ProgressInfo(doneBytes, totalBytes, "核对源文件", Path.GetFileName(e.From), i + 1, total));
+                e.CipherSha256 = ComputeFileSha256(e.From, ct, (read, len) =>
+                {
+                    if (progress == null) return;
+                    progress.Report(new ProgressInfo(Math.Min(doneBytes + read, totalBytes), totalBytes,
+                        "核对源文件", Path.GetFileName(e.From), i + 1, total));
+                });
+                ct.ThrowIfCancellationRequested();
                 e.State = "intent";
-                MoveJournal.AppendEvent(i, "intent", e.CipherSha256, EncKey, MacKey); // 只追加小帧，先持久化意图
+                MoveJournal.AppendEvent(i, "intent", e.CipherSha256, EncKey, MacKey, journal.BatchId); // 只追加小帧，先持久化意图
 
                 InvokeMoveFault("after-intent", e);
                 string name = Path.GetFileName(e.From);
@@ -393,6 +401,7 @@ internal sealed partial class VaultService
                 }
                 else
                 {
+                    progress?.Report(new ProgressInfo(doneBytes, totalBytes, "复制", name, i + 1, total));
                     CopyWithProgress(e.From, e.Staging, totalBytes, ref doneBytes, progress, i + 1, total, ct);
 #if FOLDERVAULT_TESTHOOK
                     if (MoveCorruptNextCopy)
@@ -408,7 +417,7 @@ internal sealed partial class VaultService
 #endif
                     progress?.Report(new ProgressInfo(Math.Min(doneBytes, totalBytes), totalBytes, "校验",
                         name, i + 1, total));
-                    VerifyCrossVolumeCopy(e, e.Staging, serviceItemById);
+                    VerifyCrossVolumeCopy(e, e.Staging, serviceItemById, ct);
                     ct.ThrowIfCancellationRequested();
                     // 独占暂存原子发布为 To：File.Move 不覆盖已存在目标
                     File.Move(e.Staging, e.To);
@@ -416,7 +425,7 @@ internal sealed partial class VaultService
                     e.Renamed = false;
                     e.State = "ready";
                 }
-                MoveJournal.AppendEvent(i, "ready", e.CipherSha256, EncKey, MacKey);
+                MoveJournal.AppendEvent(i, "ready", e.CipherSha256, EncKey, MacKey, journal.BatchId);
                 InvokeMoveFault("after-item-save", e);
             }
 
@@ -452,30 +461,37 @@ internal sealed partial class VaultService
             SaveMoveCheckpoint(journal);
             InvokeMoveFault("after-config-save", null);
 
+            // P-A：提交段开始后不可再响应取消，进度文案明确告知用户原因
+            progress?.Report(new ProgressInfo(totalBytes, totalBytes, "提交索引与配置", "正在写入，此阶段不可取消", total, total));
             // ---------- 阶段 3：清理旧文件（向前收尾，不可取消） ----------
-            var (deleteFailed, _) = CleanupCommittedMoveSources(journal, progress);
-            if (deleteFailed > 0)
+            progress?.Report(new ProgressInfo(totalBytes, totalBytes, "清理旧文件", "正在核对并清理旧副本，此阶段不可取消", total, total));
+            var cleanup = CleanupCommittedMoveSources(journal, progress);
+            if (cleanup.PendingRetry > 0 || cleanup.Conflict > 0)
             {
-                journal.Phase = MoveJournal.PhaseDeletePending;
+                journal.Phase = cleanup.Conflict > 0 ? MoveJournal.PhaseConflict : MoveJournal.PhaseDeletePending;
                 TrySaveMoveCheckpoint(journal, warnings);
-                warnings.Add("有 " + deleteFailed + " 个旧容器暂时删不掉，新位置副本已校验，下次启动会继续清理。");
+                if (cleanup.PendingRetry > 0)
+                    warnings.Add("有 " + cleanup.PendingRetry + " 个旧容器暂时删不掉（可能被占用或目标待核验），新位置副本已校验，下次启动会继续重试清理。");
             }
+            warnings.AddRange(cleanup.Warnings);
 
             bool removedAny = RemoveEmptyVaultDirs(journal.Items.Select(e => Path.GetDirectoryName(e.From) ?? "")
                 .Where(d => d.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList());
-            bool cleared = deleteFailed == 0 && MoveJournal.Clear();
-            if (!cleared && deleteFailed == 0)
+            bool cleared = cleanup.Failed == 0 && MoveJournal.Clear();
+            if (!cleared && cleanup.Failed == 0)
                 warnings.Add("迁移已完成，但迁移日志暂时删不掉；下次启动会确认已完成后自动清除，请勿手工删改容器。");
 
             if (CountKeptOldDirs(journal) > 0)
                 warnings.Add("有 " + CountKeptOldDirs(journal) + " 个旧目录里还有其它内容，已保留未删除。");
 
-            Audit.Log("move", "ok|" + journal.Items.Count + "|" + (planInfo.ToDefault ? "default" : planInfo.NewRoot));
+            Audit.Log("move", "ok|" + journal.Items.Count + "|" + (planInfo.ToDefault ? "default" : planInfo.NewRoot) +
+                              (cleanup.Conflict > 0 ? "|conflict=" + cleanup.Conflict : ""));
             var success = new MoveResult
             {
                 Ok = true,
                 Committed = true,
-                Message = "已完成数据位置切换：" + (planInfo.ToDefault ? "默认位置（每个磁盘各一个）" : planInfo.NewRoot),
+                Message = (cleanup.Conflict > 0 ? "数据位置已切换，但清理旧位置时发现归属不明的文件，已保留现场：" :
+                        "已完成数据位置切换：") + (planInfo.ToDefault ? "默认位置（每个磁盘各一个）" : planInfo.NewRoot),
                 Moved = reindexed,
                 Orphans = journal.Items.Count(e => e.Orphan),
                 Bytes = journal.Items.Sum(e => e.Size),
@@ -512,13 +528,14 @@ internal sealed partial class VaultService
         {
             journal.Phase = MoveJournal.PhaseConflict;
             TrySaveMoveCheckpoint(journal, warnings);
-            return new MoveResult
+            var mixed = new MoveResult
             {
                 Ok = false,
                 Cancelled = canceled,
-                Message = "迁移提交状态不一致：部分索引或配置可能已指向新位置。已保留全部新旧文件与迁移日志，请使用「健康检查」核对，不要删除任何容器。",
-                Warnings = { }
+                Message = "迁移提交状态不一致：部分索引或配置可能已指向新位置。已保留全部新旧文件与迁移日志，请使用「健康检查」核对，不要删除任何容器。"
             };
+            mixed.Warnings.AddRange(warnings.Distinct());
+            return mixed;
         }
 
         if (state == MoveCommitState.Committed)
@@ -546,12 +563,16 @@ internal sealed partial class VaultService
         journal.Phase = MoveJournal.PhaseConflict;
         TrySaveMoveCheckpoint(journal, warnings);
         Audit.Log("move", "conflict-preserved");
-        return new MoveResult
+        var conflict = new MoveResult
         {
             Ok = false,
             Cancelled = canceled,
-            Message = "操作未完成，且部分现场无法自动确认归属。已保留全部文件、暂存与迁移日志（journal/move.plan），请勿手工删除新旧目录中的容器，请在「健康检查」或重启报告中查看冲突明细。"
+            Message = rolledBack
+                ? "操作未完成，源容器已回到原位，但迁移日志暂时删不掉；已保留待办记录，下次启动会继续收尾。"
+                : "操作未完成，且部分现场无法自动确认归属。已保留全部文件、暂存与迁移日志（journal/move.plan），请勿手工删除新旧目录中的容器，请在「健康检查」或重启报告中查看冲突明细。"
         };
+        conflict.Warnings.AddRange(warnings.Distinct());
+        return conflict;
     }
 
     private MoveResult FinishCommittedMove(MovePlan journal, List<string> warnings, string message)
@@ -566,15 +587,19 @@ internal sealed partial class VaultService
         var fresh = Store.LoadIndex(EncKey, MacKey);
         ApplyItemsInPlace(fresh);
 
-        var (failed, _) = CleanupCommittedMoveSources(journal, null);
+        var cleanup = CleanupCommittedMoveSources(journal, null);
+        warnings.AddRange(cleanup.Warnings);
         bool removedAny = RemoveEmptyVaultDirs(journal.Items.Select(e => Path.GetDirectoryName(e.From) ?? "")
             .Where(d => d.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList());
         bool ok = true;
-        if (failed > 0)
+        if (cleanup.PendingRetry > 0 || cleanup.Conflict > 0)
         {
-            journal.Phase = MoveJournal.PhaseDeletePending;
+            journal.Phase = cleanup.Conflict > 0 ? MoveJournal.PhaseConflict : MoveJournal.PhaseDeletePending;
             TrySaveMoveCheckpoint(journal, warnings);
-            warnings.Add("有 " + failed + " 个旧容器暂时无法删除，两份都在；下次启动会继续清理。");
+            if (cleanup.PendingRetry > 0)
+                warnings.Add("有 " + cleanup.PendingRetry + " 个旧副本暂时无法删除（可能被占用），新位置副本已校验，下次启动会继续清理。");
+            if (cleanup.Conflict > 0)
+                warnings.Add("有 " + cleanup.Conflict + " 个旧路径文件无法确认属于本次搬迁，已保留未删除，请人工核对后再处理。");
         }
         else
         {
@@ -582,40 +607,99 @@ internal sealed partial class VaultService
             if (!ok) warnings.Add("数据位置与索引已更新完成，但迁移日志暂未删除，下次启动会自动清理。");
         }
 
-        return new MoveResult
+        var result = new MoveResult
         {
             Ok = true,
             Committed = true,
-            Message = message,
+            Message = cleanup.Conflict > 0 ? "数据位置与索引已更新，但旧位置存在归属不明的文件，已保留现场并报告冲突。" : message,
             Moved = journal.Items.Count(e => !e.Orphan),
             Orphans = journal.Items.Count(e => e.Orphan),
             Bytes = journal.Items.Sum(e => e.Size),
             OldDirectoriesRemoved = removedAny
         };
+        // Q04：收尾告警必须随返回值交给界面，不能只写进调用方传入的列表后丢弃
+        result.Warnings.AddRange(warnings.Distinct());
+        return result;
     }
 
-    private (int Failed, bool AllRemoved) CleanupCommittedMoveSources(MovePlan journal,
-        IProgress<ProgressInfo>? progress)
+    private sealed class MoveCleanupResult
     {
-        int deleted = 0, failed = 0;
+        public int Deleted;
+        /// <summary>暂时删不掉（被占用等），可下次重试。</summary>
+        public int PendingRetry;
+        /// <summary>归属/身份冲突：不得再次自动尝试删除，必须人工核对。</summary>
+        public int Conflict;
+        public int Failed => PendingRetry + Conflict;
+        public List<string> Warnings { get; } = new();
+    }
+
+    /// <summary>
+    /// Q02：只有本批明确做过跨卷复制、且源与目标双方都与计划记录的密文 SHA-256 完全一致的旧路径文件才允许清理。
+    /// 同卷改名后旧名再次出现，无论内容是否相同，都不是本批留下的副本（可能是用户从备份还原），只保留并报告冲突。
+    /// </summary>
+    private MoveCleanupResult CleanupCommittedMoveSources(MovePlan journal, IProgress<ProgressInfo>? progress)
+    {
+        var res = new MoveCleanupResult();
         int total = journal.Items.Count;
         for (int i = 0; i < total; i++)
         {
             var e = journal.Items[i];
             if (!File.Exists(e.From)) continue;
-            // 只有确认新位置那份完整存在且身份一致，才允许删旧
-            if (!File.Exists(e.To) || !IsOwnedCopy(e, e.To))
+            progress?.Report(new ProgressInfo(1, 1, "清理旧文件", Path.GetFileName(e.From), i + 1, total));
+
+            bool isCopy = journal.Version >= 2 && e.TargetAbsentAtPlan &&
+                          string.Equals(e.Operation, "copy", StringComparison.Ordinal);
+            if (!isCopy)
             {
-                failed++;
+                // 同卷改名后旧名重新出现（或旧版无操作类型记录）：无法证明是本批冗余副本，绝不删除
+                res.Conflict++;
+                res.Warnings.Add("旧位置重新出现同名文件，无法确认是本次搬迁的副本（本次为同卷改名），已保留未删除：" + e.From);
                 continue;
             }
-            progress?.Report(new ProgressInfo(1, 1, "清理旧文件", Path.GetFileName(e.From), i + 1, total));
-            if (TryDeleteFile(e.From)) deleted++;
-            else failed++;
+
+            bool srcOwned, dstOwned;
+            try { srcOwned = IsOwnedCopy(e, e.From); }
+            catch (Exception ex)
+            {
+                res.Conflict++;
+                res.Warnings.Add("核对旧副本失败，已保留未删除：" + e.From + "（" + ex.Message + "）");
+                continue;
+            }
+            try { dstOwned = File.Exists(e.To) && IsOwnedCopy(e, e.To); }
+            catch (Exception)
+            {
+                dstOwned = false;
+            }
+
+            if (!srcOwned)
+            {
+                // 旧路径内容与本批复制版本不同：可能是中断期间用户放入/还原的另一版本，保留现场
+                res.Conflict++;
+                res.Warnings.Add("旧位置文件内容与本次复制的版本不一致，已保留未删除：" + e.From);
+                continue;
+            }
+            if (!dstOwned)
+            {
+                // 目标缺失或待核验：源很可能是最后一份有效数据，绝不删除
+                res.PendingRetry++;
+                res.Warnings.Add("新位置副本尚未通过核验，旧位置源文件已保留：" + e.To);
+                continue;
+            }
+            if (TryDeleteFile(e.From)) res.Deleted++;
+            else
+            {
+                res.PendingRetry++;
+                res.Warnings.Add("旧副本暂时删不掉（可能被占用），下次启动会继续清理：" + e.From);
+            }
         }
-        return (failed, failed == 0);
+        return res;
     }
 
+    /// <summary>
+    /// Q03：逐项回退并核对最终文件状态。只有每一项都确认"源容器在原位完好、本批产生的暂存/目标副本已不存在"
+    /// 才返回 true；任何删除失败、身份不明或读取异常都保留现场、写入警告并返回 false，计划不得清除。
+    /// 本方法不响应取消（属于必要回退），重复执行幂等。
+    /// </summary>
     private bool TryRollbackMove(MovePlan plan, List<string> warnings)
     {
         bool allSafe = true;
@@ -637,12 +721,22 @@ internal sealed partial class VaultService
                         fromOk = File.Exists(e.From) && IsOriginalSourceIntact(e, e.From);
                     }
                 }
-
-                // 独占暂存文件一定由本批创建（Version=2 才写 Staging）
-                if (e.Staging.Length > 0 && File.Exists(e.Staging) &&
-                    (plan.Version >= 2 || e.TargetAbsentAtPlan) && fromOk)
+                if (!fromOk)
                 {
-                    TryDeleteFile(e.Staging);
+                    warnings.Add("源容器未能确认在原位置完好：" + e.From);
+                    allSafe = false;
+                    continue;
+                }
+
+                // 独占暂存文件一定由本批创建（Version=2 才写 Staging）：删除失败必须保留待办
+                if (e.Staging.Length > 0 && File.Exists(e.Staging) &&
+                    (plan.Version >= 2 || e.TargetAbsentAtPlan))
+                {
+                    if (!TryDeleteFile(e.Staging))
+                    {
+                        warnings.Add("本次搬迁的临时暂存文件暂时删不掉，已保留待下次处理：" + e.Staging);
+                        allSafe = false;
+                    }
                 }
 
                 if (File.Exists(e.To))
@@ -650,7 +744,14 @@ internal sealed partial class VaultService
                     if (plan.Version >= 2 && e.TargetAbsentAtPlan)
                     {
                         // 新版：计划落盘时 To 不存在，且内容身份匹配原容器 → 属本批创建
-                        if (IsOwnedCopy(e, e.To) && fromOk) TryDeleteFile(e.To);
+                        if (IsOwnedCopy(e, e.To))
+                        {
+                            if (!TryDeleteFile(e.To))
+                            {
+                                warnings.Add("本次搬迁产生的目标副本暂时删不掉（可能被占用），已保留待下次重试：" + e.To);
+                                allSafe = false;
+                            }
+                        }
                         else
                         {
                             // 归属不明或内容异常：保留现场，不自动删
@@ -662,7 +763,7 @@ internal sealed partial class VaultService
                     {
                         // 旧版计划无“目标预先不存在”证明：只有 From 完好且 To 与 From 逐字节相同时，
                         // 才可视为冗余副本清理；否则可能是原有目标，一律保留。
-                        if (fromOk && string.Equals(ComputeFileSha256(e.From, CancellationToken.None),
+                        if (string.Equals(ComputeFileSha256(e.From, CancellationToken.None),
                                 ComputeFileSha256(e.To, CancellationToken.None), StringComparison.OrdinalIgnoreCase))
                         {
                             if (!TryDeleteFile(e.To))
@@ -679,10 +780,10 @@ internal sealed partial class VaultService
                     }
                 }
 
-                if (!fromOk || File.Exists(e.To))
-                {
-                    if (!File.Exists(e.From) || !IsOriginalSourceIntact(e, e.From)) allSafe = false;
-                }
+                // 终态复核：源仍在原位完好，且本批的暂存与目标都已清理（或本就不属于本批/不存在）
+                bool stagingLeft = e.Staging.Length > 0 && File.Exists(e.Staging) && plan.Version >= 2;
+                if (!File.Exists(e.From) || !IsOriginalSourceIntact(e, e.From) || File.Exists(e.To) || stagingLeft)
+                    allSafe = false;
             }
             catch (Exception ex)
             {
@@ -887,9 +988,13 @@ internal sealed partial class VaultService
 
     // ---------- 复制、校验与工具 ----------
 
-    private static string ComputeFileSha256(string path, CancellationToken ct)
+    private static string ComputeFileSha256(string path, CancellationToken ct, Action<long, long>? progress = null)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+        long len = fs.Length;
+        long readTotal = 0;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        double lastMs = -1000;
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(1 << 20);
         try
@@ -899,6 +1004,12 @@ internal sealed partial class VaultService
             {
                 ct.ThrowIfCancellationRequested();
                 sha.AppendData(buffer, 0, n);
+                readTotal += n;
+                if (progress != null && clock.Elapsed.TotalMilliseconds - lastMs >= 150)
+                {
+                    lastMs = clock.Elapsed.TotalMilliseconds;
+                    progress(readTotal, len);
+                }
             }
             return Convert.ToHexString(sha.GetHashAndReset());
         }
@@ -961,10 +1072,10 @@ internal sealed partial class VaultService
     }
 
     private void VerifyCrossVolumeCopy(MoveEntry entry, string stagedPath,
-        Dictionary<string, VaultItem> serviceItemById)
+        Dictionary<string, VaultItem> serviceItemById, CancellationToken ct)
     {
         // 密文 SHA-256 与源文件逐字节一致；再完整解密验收（孤儿容器也不能只读头部，M08）
-        string stagedHash = ComputeFileSha256(stagedPath, CancellationToken.None);
+        string stagedHash = ComputeFileSha256(stagedPath, ct);
         if (!string.Equals(stagedHash, entry.CipherSha256, StringComparison.OrdinalIgnoreCase))
             throw new CryptographicException("复制后的密文哈希与源容器不一致，已保留原容器。");
 
@@ -972,7 +1083,7 @@ internal sealed partial class VaultService
         {
             if (!serviceItemById.TryGetValue(entry.Id, out var item))
                 throw new InvalidOperationException("索引里找不到这条记录，已中止迁移。");
-            VerifyContainer(stagedPath, ExpectedHash(item), item.Id, item.OriginalPath, item.IsDirectory);
+            VerifyContainer(stagedPath, ExpectedHash(item), item.Id, item.OriginalPath, item.IsDirectory, ct: ct);
         }
         else
         {
@@ -981,15 +1092,15 @@ internal sealed partial class VaultService
             // 且前面已核对 staged 密文 SHA-256 与源逐字节一致；这里再核验元数据完整且 Id 对应源文件名。
             using var input = new FileStream(stagedPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920);
             using var sink = new FrameStripStream(Stream.Null);
-            Crypto.DecryptStream(input, sink, EncKey, MacKey, out _, CancellationToken.None);
+            Crypto.DecryptStream(input, sink, EncKey, MacKey, out _, ct);
             string expectedFileId = Path.GetFileNameWithoutExtension(entry.From);
             if (sink.Meta == null || !string.IsNullOrEmpty(expectedFileId) &&
                 !string.Equals(sink.Meta.Id, expectedFileId, StringComparison.OrdinalIgnoreCase))
                 throw new CryptographicException("复制后的未入索引容器完整校验失败（元数据与原容器不一致）。");
         }
 
-        // 再次核对源文件在复制期间未被外部替换
-        if (!string.Equals(ComputeFileSha256(entry.From, CancellationToken.None), entry.CipherSha256,
+        // 再次核对源文件在复制期间未被外部替换（可取消）
+        if (!string.Equals(ComputeFileSha256(entry.From, ct), entry.CipherSha256,
                 StringComparison.OrdinalIgnoreCase))
             throw new CryptographicException("复制期间源容器发生变化，已中止且保留原文件。");
     }

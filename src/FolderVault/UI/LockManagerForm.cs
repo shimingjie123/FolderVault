@@ -174,7 +174,7 @@ internal sealed class LockManagerForm : Form
         }
     }
 
-    private void UnlockSelected()
+    private async void UnlockSelected()
     {
         var targets = SelectedEntries();
         if (targets.Count == 0)
@@ -187,24 +187,53 @@ internal sealed class LockManagerForm : Form
                 "解除防误删锁", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
             return;
 
+        // P-C：逐项解除需要拿全局锁并读写台账，放到后台可取消任务，界面保持响应。
+        var svc = _svc;
         int ok = 0, failed = 0;
-        foreach (var e in targets)
+        var problems = new List<string>();
+        bool completed = await BusyForm.RunCancellableAsync(this, "正在解除防误删锁…", (ct, progress) =>
         {
-            try
+            int done = 0;
+            foreach (var e in targets)
             {
-                if (_svc.UnlockEntry(e)) ok++;
-                else failed++;
+                ct.ThrowIfCancellationRequested();
+                progress.Report($"正在解除防误删锁 {++done}/{targets.Count}：{Path.GetFileName(e.Path.TrimEnd('\\'))}");
+                try
+                {
+                    if (svc is VaultService vs)
+                    {
+                        var outcome = vs.UnlockEntryDetailed(e);
+                        if (outcome.Success && outcome.LedgerSynced) ok++;
+                        else
+                        {
+                            failed++;
+                            problems.Add(Path.GetFileName(e.Path.TrimEnd('\\')) + " —— " +
+                                         (outcome.Message.Length > 0 ? outcome.Message : "解除未完成"));
+                        }
+                    }
+                    else if (svc.UnlockEntry(e)) ok++;
+                    else failed++;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    problems.Add(Path.GetFileName(e.Path.TrimEnd('\\')) + " —— " + ex.Message);
+                }
             }
-            catch (Exception) { failed++; }
-        }
+        });
 
         Reload();
-        string extra = _svc is VaultService vs && vs.LastLockOperationMessage.Length > 0 ? "\n" + vs.LastLockOperationMessage : "";
-        MessageBox.Show(this, $"已解除/处理 {ok} 个" + (failed > 0 ? $"，{failed} 个未完成（磁盘离线、权限不足或占用，台账已保留）" : "") + "。" + extra,
-            "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        string extra = _svc is VaultService vsCur && vsCur.LastLockOperationMessage.Length > 0 ? "\n" + vsCur.LastLockOperationMessage : "";
+        string detail = problems.Count > 0 ? "\n" + string.Join("\n", problems.Distinct().Take(5)) : "";
+        MessageBox.Show(this,
+            (!completed ? $"已取消：已解除 {ok} 个，其余 {Math.Max(0, targets.Count - ok)} 个保持原锁定。" :
+                $"已解除/处理 {ok} 个" + (failed > 0 ? $"，{failed} 个未完成（磁盘离线、权限不足或占用，台账已保留）" : "") + "。") +
+            extra + detail,
+            "FolderVault", MessageBoxButtons.OK,
+            !completed || failed > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
     }
 
-    private void UnlockAll()
+    private async void UnlockAll()
     {
         if (_svc.LockedPaths.Count == 0) return;
         if (MessageBox.Show(this,
@@ -213,11 +242,13 @@ internal sealed class LockManagerForm : Form
             return;
 
         int ok = 0, failed = 0;
-        Cursor = Cursors.WaitCursor;
+        bool completed = false;
         try
         {
-            ok = _svc.UnlockAllLocked(out failed,
-                new Progress<string>(s => { /* 状态提示由结果汇总统一呈现 */ }));
+            completed = await BusyForm.RunCancellableAsync(this, "正在解除全部防误删锁…", (ct, progress) =>
+            {
+                ok = _svc.UnlockAllLocked(out failed, progress, ct);
+            });
         }
         catch (Exception ex)
         {
@@ -226,13 +257,13 @@ internal sealed class LockManagerForm : Form
                 "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        finally
-        {
-            Cursor = Cursors.Default;
-        }
+        string bulkExtra = _svc is VaultService vsBulk && vsBulk.LastLockOperationMessage.Length > 0 ? "\n" + vsBulk.LastLockOperationMessage : "";
+        bool needReview = _svc is VaultService vsReview && vsReview.LastUnlockOutcomes.Any(o => o.NeedsReview);
         Reload();
-        MessageBox.Show(this, $"已解除 {ok} 个" + (failed > 0 ? $"，{failed} 个失败" : "") + "。",
-            "FolderVault", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show(this,
+            (!completed ? "批量解除已取消：" : "") + $"已解除 {ok} 个" +
+            (failed > 0 ? $"，{failed} 个未完成/未处理" : "") + "。" + bulkExtra,
+            "FolderVault", MessageBoxButtons.OK, !completed || failed > 0 || needReview ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
     }
 
     public static void Show(IWin32Window? owner, IVaultService svc)

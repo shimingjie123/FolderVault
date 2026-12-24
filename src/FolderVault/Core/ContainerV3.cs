@@ -199,7 +199,10 @@ internal static class ContainerV3
         out ContainerReadResult result, CancellationToken ct = default)
     {
         result = new ContainerReadResult();
-        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920);
+        // P-D：头部快读按“头部/页脚/元数据帧”分段直读，禁用额外 80KB 顺序缓冲；
+        // 既避免每容器固定分配 81920 字节，也避免大缓冲在多次 Seek 下的回填开销。
+        // bufferSize=1 表示 FileStream 不做内部缓冲，ReadExactly 直接写入各小数组。
+        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
         byte[] head = new byte[Magic.Length];
         try
         {

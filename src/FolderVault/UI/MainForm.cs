@@ -83,10 +83,17 @@ internal sealed class MainForm : Form
     private string _renderedSortKey = "";
     private bool _renderedSortAsc;
     private bool _manualRefreshRunning;
+    /// <summary>Q11：刷新请求序号，只有最新请求可应用快照。</summary>
+    private int _refreshRequestSeq;
     private bool _noteSaving;
+    /// <summary>P-B：批量恢复选中/切换模式期间屏蔽逐项 SelectedIndexChanged，避免 O(n²) 统计与重绘。</summary>
+    private bool _suppressSelectionEvents;
+    internal static int SelectionChangedEventsForTest;
+    internal static int SelectionStatusUpdatesForTest;
     /// <summary>处于“已锁定、等待重新输入主密码”的遮罩阶段：期间任何后台回调都不得重绘列表。</summary>
     private bool _lockedOut;
     private CancellationTokenSource? _presenceCts;
+    private CancellationTokenSource? _cleanupCts;
     /// <summary>超过阈值后启用 VirtualMode：只按可视窗口创建行对象，5000 行切换从 ~1.3s 降到 ~20-40ms。</summary>
     private const int VirtualRowThreshold = 200;
     private List<MainRow> _virtualItems = new();
@@ -131,7 +138,7 @@ internal sealed class MainForm : Form
         KeyDown += (_, _) => Touch();
         _list.MouseMove += (_, _) => Touch();
         _list.KeyDown += (_, _) => Touch();
-        _list.SelectedIndexChanged += (_, _) => { Touch(); UpdateSelectionStatus(); };
+        _list.SelectedIndexChanged += (_, _) => OnListSelectionChanged();
 
         FormClosing += OnFormClosing;
 
@@ -158,6 +165,7 @@ internal sealed class MainForm : Form
         {
             FitToWorkingArea();
             SizeColumns();
+            _ = RunStartupCleanupAsync(); // P-E：启动临时副本清理后台执行 + 状态栏进度
         };
         RefreshList(false); // 首屏先用解锁时已有的内存索引渲染，不在 UI 线程再读一次磁盘
         _ = RefreshFromDiskAsync(false); // 后台核对其它实例新增项、锁台账与恢复密钥标志
@@ -854,19 +862,33 @@ internal sealed class MainForm : Form
             return;
 
         // 逻辑联动：已处于防误删锁定的项目，隐藏 / 原地加密前必须先解除（与资源管理器右键菜单的限制一致）。
+        // P-C：路径字典匹配与磁盘/锁状态查询放到后台，批量项目时不再在 UI 线程逐项探测与线性查找。
         var lockedTargets = new List<(string Path, LockEntry? Entry)>();
-        foreach (var p in targets)
+        var unlockedTargets = new List<string>();
+        if (mode != AddMode.LockOnly && targets.Count > 0)
         {
-            bool exists;
-            try { exists = File.Exists(p) || Directory.Exists(p); } catch (Exception) { exists = false; }
-            if (!exists) continue;
-            LockEntry? entry = _svc.LockedPaths.FirstOrDefault(e => SamePath(e.Path, p));
-            if (entry != null || FileLock.IsLocked(p)) lockedTargets.Add((p, entry));
+            var lockSnapshot = _svc.LockedPaths.ToList();
+            await RunBusyAsync("正在核对防误删锁定状态…", () =>
+            {
+                var byPath = new Dictionary<string, LockEntry>(StringComparer.OrdinalIgnoreCase);
+                foreach (var e in lockSnapshot)
+                {
+                    if (string.IsNullOrEmpty(e.Path)) continue;
+                    byPath[e.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)] = e;
+                }
+                foreach (var p in targets)
+                {
+                    bool exists;
+                    try { exists = File.Exists(p) || Directory.Exists(p); } catch (Exception) { exists = false; }
+                    if (!exists) continue;
+                    string key = p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    byPath.TryGetValue(key, out LockEntry? entry);
+                    if (entry != null || FileLock.IsLocked(p)) lockedTargets.Add((p, entry));
+                }
+            });
         }
 
-        // 本次为转换而解除锁定的项目；转换结束后仍留在原处的必须恢复锁定
-        var unlockedTargets = new List<string>();
-        if (mode != AddMode.LockOnly && lockedTargets.Count > 0)
+        if (lockedTargets.Count > 0)
         {
             if (!unlockLockedWithoutPrompt)
             {
@@ -879,13 +901,17 @@ internal sealed class MainForm : Form
                     return;
             }
 
-            Cursor = Cursors.WaitCursor;
+            // P-C + Q08：逐项解除放到后台并显示进度/响应取消；只有文件状态与台账状态都确认一致才允许进入转换。
+            var svcForUnlock = _svc;
             var unlockedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var unlockProblems = new List<string>();
-            try
+            bool unlockCompleted = await RunBusyCancellableAsync("正在解除防误删锁定…", (ct, progress) =>
             {
+                int done = 0;
                 foreach (var (path, entry) in lockedTargets)
                 {
+                    ct.ThrowIfCancellationRequested();
+                    progress.Report($"正在解除防误删锁定 {++done}/{lockedTargets.Count}：{LeafNameOf(path)}");
                     string label = LeafNameOf(path);
                     bool unlocked;
                     string why = "";
@@ -893,8 +919,17 @@ internal sealed class MainForm : Form
                     {
                         if (entry != null)
                         {
-                            unlocked = _svc.UnlockEntry(entry);
-                            if (!unlocked) why = (_svc as VaultService)?.LastLockOperationMessage ?? "解除未完成";
+                            if (svcForUnlock is VaultService vs)
+                            {
+                                var outcome = vs.UnlockEntryDetailed(entry);
+                                unlocked = outcome.Success && outcome.LedgerSynced;
+                                why = outcome.Message;
+                            }
+                            else
+                            {
+                                unlocked = svcForUnlock.UnlockEntry(entry);
+                                if (!unlocked) why = (svcForUnlock as VaultService)?.LastLockOperationMessage ?? "解除未完成";
+                            }
                         }
                         else
                         {
@@ -908,12 +943,24 @@ internal sealed class MainForm : Form
                         unlocked = false;
                         why = ex.Message;
                     }
-                    if (unlocked) unlockedPaths.Add(path);
-                    else unlockProblems.Add(label + " —— " + why);
+                    lock (unlockedPaths)
+                    {
+                        if (unlocked) unlockedPaths.Add(path);
+                        else unlockProblems.Add(label + " —— " + why);
+                    }
                 }
-            }
-            finally { Cursor = Cursors.Default; }
+            });
             unlockedTargets.AddRange(unlockedPaths);
+
+            if (!unlockCompleted)
+            {
+                // 用户在解除锁定阶段取消：未开始的项不再处理，已解除的项必须恢复原锁定，避免保护被悄悄拿掉
+                if (unlockedTargets.Count > 0)
+                    await RelockTargetsInBackgroundAsync(unlockedTargets, new List<string>());
+                RefreshAfterDataChange();
+                _statusLabel.Text = "已取消：未开始转换，已解除的防误删锁定已恢复。";
+                return;
+            }
 
             if (unlockProblems.Count > 0)
             {
@@ -922,13 +969,22 @@ internal sealed class MainForm : Form
                     string.Join("\n", unlockProblems.Distinct().Take(6)) +
                     "\n\n可稍后重试，或在「工具 → 防误删锁管理」中查看。",
                     "先解除防误删锁定", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                var lockedByPath = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (path, _) in lockedTargets)
+                    lockedByPath[path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)] =
+                        unlockedPaths.Contains(path);
                 targets = targets.Where(p =>
                 {
-                    var match = lockedTargets.FirstOrDefault(x => SamePath(x.Path, p));
-                    return match.Path == null || unlockedPaths.Contains(p);
+                    string key = p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    return !lockedByPath.TryGetValue(key, out bool ok) || ok;
                 }).ToList();
                 RefreshAfterDataChange();
-                if (targets.Count == 0) return;
+                if (targets.Count == 0)
+                {
+                    if (unlockedTargets.Count > 0)
+                        await RelockTargetsInBackgroundAsync(unlockedTargets, new List<string>());
+                    return;
+                }
             }
         }
 
@@ -945,7 +1001,7 @@ internal sealed class MainForm : Form
         // 不能让一次取消/失败就把保护永久拿掉。
         if (unlockedTargets.Count > 0)
         {
-            var relocked = RelockUnfinishedTargets(unlockedTargets, warnings);
+            var relocked = await RelockTargetsInBackgroundAsync(unlockedTargets, warnings);
             if (relocked.Count > 0)
             {
                 if (relockOnFailure != null && relocked.Any(p => SamePath(p, relockOnFailure)))
@@ -979,9 +1035,23 @@ internal sealed class MainForm : Form
             MessageBoxButtons.OK, fail.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
     }
 
+    /// <summary>P-C：把补偿性重新锁定放到后台执行，返回实际恢复锁定的路径，警告合并回调用方列表。</summary>
+    private async Task<List<string>> RelockTargetsInBackgroundAsync(IEnumerable<string> unlockedPaths, List<string> warnings)
+    {
+        var paths = unlockedPaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var localWarnings = new List<string>();
+        List<string> relocked = new List<string>();
+        await RunBusyAsync("正在恢复未完成项目的防误删锁定…", () =>
+        {
+            relocked = RelockUnfinishedTargets(paths, localWarnings);
+        });
+        if (warnings != null) warnings.AddRange(localWarnings);
+        return relocked;
+    }
+
     /// <summary>
     /// 转换流程中为解除防误删锁定而临时解锁的项目：转换结束后如果仍留在原处，就恢复原来的锁定并重新登记台账。
-    /// 返回已恢复锁定的路径；恢复失败的写入 warnings，绝不静默吞掉。
+    /// 返回已恢复锁定的路径；恢复失败的写入 warnings，绝不静默吞掉。只在后台任务中调用，不访问界面控件。
     /// </summary>
     private List<string> RelockUnfinishedTargets(IEnumerable<string> unlockedPaths, List<string> warnings)
     {
@@ -1221,7 +1291,11 @@ private void BuildStatus()
         AddDropItem(tools.DropDownItems, "入口与集成(&I)…", ShowIntegration);
         AddDropItem(tools.DropDownItems, "处理恢复日志冲突(&C)…", QuarantineJournals);
         AddDropItem(tools.DropDownItems, "防误删锁管理(&K)…", ShowLockManager);
-        AddDropItem(tools.DropDownItems, "健康检查(&H)…", () => HealthForm.Show(this, _svc));
+        AddDropItem(tools.DropDownItems, "健康检查(&H)…", () =>
+            {
+                if (HealthForm.Show(this, _svc))
+                    OnHealthRepairApplied();
+            });
         AddDropItem(tools.DropDownItems, "环境体检(&N)…", () => EnvironmentForm.ShowFor(this));
         AddDropSeparator(tools.DropDownItems);
         AddDropItem(tools.DropDownItems, "导出配置恢复副本(&E)…", ExportConfigBackup);
@@ -1280,11 +1354,25 @@ private void BuildStatus()
             _searchTimer.Dispose();
             try { _presenceCts?.Cancel(); } catch { }
             _presenceCts?.Dispose();
+            try { _cleanupCts?.Cancel(); } catch { }
+            _cleanupCts?.Dispose();
             // 右键菜单是独立创建的（不在窗体组件容器里），不会随 Control.Dispose 自动释放
             _list.ContextMenuStrip = null;
             _rowMenu.Dispose();
         }
         base.Dispose(disposing);
+    }
+
+    /// <summary>退出前让用户决定是否保留仍打开的临时明文副本，避免吞掉未保存的编辑。</summary>
+    private static void ShowTempWorkspaceFailure(string headline, List<string> failed, List<string> pending, string advice)
+    {
+        var lines = new List<string>();
+        lines.AddRange(failed.Take(5));
+        lines.AddRange(pending.Take(Math.Max(0, 5 - lines.Count)));
+        if (failed.Count + pending.Count > lines.Count) lines.Add("…");
+        MessageBox.Show(headline + "\n\n" + string.Join("\n", lines) + "\n\n" + advice +
+                        "\n\n已取消退出，不会清理任何未确认的副本。",
+            "FolderVault · 临时副本", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     /// <summary>退出前让用户决定是否保留仍打开的临时明文副本，避免吞掉未保存的编辑。</summary>
@@ -1315,16 +1403,66 @@ private void BuildStatus()
             }
             if (choice == DialogResult.Yes)
             {
-                VaultService.KeepOpenDirs(open);
+                // Q18：逐目录核对保留结果；有任何一个未能确认持久保留就中止退出，让用户先另存/重试
+                var kept = VaultService.KeepOpenDirsDetailed(open);
+                if (!kept.AllKept)
+                {
+                    e.Cancel = true;
+                    ShowTempWorkspaceFailure("未能确认保留以下临时副本（保留标记可能不可写）：", kept.KeepFailed,
+                        kept.Pending, "这些副本仍保留在原处。请先把需要的内容另存到其它位置，或修复目录权限后重试退出。");
+                    return;
+                }
                 return;
             }
             // 用户明确选择“删除副本并退出”：只删这批 open 目录，与自动清扫的保守保留语义分开
-            VaultService.DeleteOpenDirsExplicitly(open);
+            var deleted = VaultService.DeleteOpenDirsExplicitlyDetailed(open);
+            if (!deleted.AllDeleted)
+            {
+                e.Cancel = true;
+                ShowTempWorkspaceFailure("有临时副本未能删除（可能正被其它程序占用）：", deleted.DeleteFailed,
+                    deleted.Pending, "已保留未删除的副本，未修改任何编辑器里的内容。请关闭占用程序后重试，或选择“保留”退出。");
+                return;
+            }
         }
 
         // 确认真的要退出后才停探测：上面选了「取消」时后台状态探测必须继续可用
         try { _presenceCts?.Cancel(); } catch { }
-        VaultService.CleanupLeftovers();
+        // P-E：退出收尾不阻塞界面关闭；明确提示正在处理副本，未完成的清理由下次启动继续
+        if (!IsDisposed && !Disposing && !_lockedOut) _statusLabel.Text = "正在处理副本…";
+        var exitProgress = new Progress<string>(msg =>
+        {
+            if (!IsDisposed && !Disposing && !_lockedOut) _statusLabel.Text = msg;
+        });
+        _ = Task.Run(() => VaultService.CleanupLeftovers(exitProgress));
+    }
+
+    /// <summary>P-E：启动清理在后台运行，状态栏实时显示进度；失败时保留现场并提示。</summary>
+    private async Task RunStartupCleanupAsync()
+    {
+        try
+        {
+            try { _cleanupCts?.Cancel(); } catch { }
+            _cleanupCts?.Dispose();
+            _cleanupCts = new CancellationTokenSource();
+            var token = _cleanupCts.Token;
+            var progress = new Progress<string>(msg =>
+            {
+                if (!IsDisposed && !Disposing && !_lockedOut) _statusLabel.Text = msg;
+            });
+            int failed = await Task.Run(() => VaultService.CleanupLeftovers(progress, token), token);
+            if (IsDisposed || Disposing || token.IsCancellationRequested) return;
+            if (failed > 0)
+            {
+                _statusLabel.Text = "临时副本清理完成：有 " + failed + " 项保守保留待处理";
+                if (Visible) Error("有 " + failed + " 个临时明文目录未能自动清理（可能被占用，或打开后被编辑过）。\n\n" +
+                                   "已保留现场并写入审计日志。确认不再需要后可手动删除 " +
+                                   Path.Combine(Path.GetTempPath(), "FolderVault") + " 下对应目录。");
+            }
+        }
+        catch (Exception ex)
+        {
+            Audit.Log("cleanup", "startup-bg-fail|" + ex.GetType().Name);
+        }
     }
 
     private async Task RunBusyAsync(string text, Action work)
@@ -1523,12 +1661,14 @@ private void BuildStatus()
     private void RefreshList(bool reloadFromDisk)
     {
         long startMs = _searchClock.ElapsedMilliseconds;
+        string? lockRefreshNotice = null;
         if (reloadFromDisk)
         {
+            bool indexLoaded = false;
             try
             {
                 _svc.RefreshFromDisk();
-                try { _svc.RefreshLockLedger(); } catch (Exception) { }
+                indexLoaded = true;
                 _hasRecoveryKey = VaultService.TryGetRecoveryKeyConfigured();
                 _itemsRevision++;
                 _rowsCacheRevision = -1;
@@ -1537,6 +1677,16 @@ private void BuildStatus()
             {
                 _statusLabel.Text = "刷新未完成：" + ex.Message;
                 if (Visible) Error("刷新未完成，已保留当前列表：" + ex.Message);
+            }
+            if (indexLoaded)
+            {
+                // Q09：索引刷新与锁台账刷新分别核对；锁台账失败保留上次成功结果，并明确显示“锁登记未刷新”
+                try { _svc.RefreshLockLedger(); }
+                catch (Exception ex)
+                {
+                    lockRefreshNotice = "锁登记未刷新（显示上次成功结果）：" + ex.Message;
+                    Audit.Log("lock", "refresh-failed");
+                }
             }
         }
 
@@ -1554,10 +1704,11 @@ private void BuildStatus()
         var allRows = GetOrBuildRows();
 
         // U02：以稳定 Key 记锚点（保险箱记录用 Id，锁定项目用规范化路径），而不是只看旧行号
+        // P-B：直接按行模型收集选中项，避免为统计而构造/渲染每个虚拟 ListViewItem（旧路径 1000 选会分配大量 UI 行）。
         var selectedKeys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (ListViewItem row in GetSelectedRows())
+        foreach (var row in SelectedMainRows())
         {
-            string key = KeyOf(row);
+            string key = row.Key;
             if (key.Length > 0) selectedKeys.Add(key);
         }
         string? focusedKey = _list.FocusedItem != null ? NullIfEmpty(KeyOf(_list.FocusedItem)) : null;
@@ -1575,13 +1726,30 @@ private void BuildStatus()
 
         var visible = MainRowQuery.Apply(allRows, search, _kindFilter, _sortKey, _sortAsc);
         _list.BeginUpdate();
+        _suppressSelectionEvents = true;
         try
         {
             // 大数据集的子筛选（含 0 命中）保持 VirtualMode，避免在筛选过程中来回切换句柄模式
             bool wantVirtual = _list.VirtualMode
                 ? allRows.Count > VirtualRowThreshold
                 : visible.Count > VirtualRowThreshold;
-            if (_list.VirtualMode != wantVirtual) _list.VirtualMode = wantVirtual; // 切换模式会重建句柄并清空原生项
+            if (_list.VirtualMode != wantVirtual)
+            {
+                // Q12：WinForms 禁止在 "VirtualMode=false 且原生 Items 非空" 时直接切到 VirtualMode，
+                // 反向切换前也要先清虚拟大小。必须先清原生项/虚拟大小，再切换模式。
+                if (wantVirtual)
+                {
+                    _list.VirtualListSize = 0;
+                    _list.Items.Clear();       // 普通模式先清空原生项
+                    _list.VirtualMode = true;  // 再启用虚拟模式
+                }
+                else
+                {
+                    _list.VirtualListSize = 0; // 先清虚拟大小
+                    _list.VirtualMode = false; // 再关闭虚拟模式
+                    _list.Items.Clear();
+                }
+            }
 
             var indexByKey = new Dictionary<string, int>(StringComparer.Ordinal);
             for (int i = 0; i < visible.Count; i++) indexByKey[visible[i].Key] = i;
@@ -1602,7 +1770,7 @@ private void BuildStatus()
                 foreach (var r in visible) _list.Items.Add(BuildRow(r));
             }
 
-            // 恢复选中集合（VirtualMode 下通过 SelectedIndices/Items[i] 访问，不碰会抛异常的 SelectedItems）
+            // 恢复选中集合（批量关闭事件：只在 finally 后统一刷新一次工具栏与状态栏）
             var restoredSelectedIndices = new List<int>();
             if (selectedKeys.Count > 0)
             {
@@ -1631,12 +1799,18 @@ private void BuildStatus()
             _renderedSortKey = _sortKey;
             _renderedSortAsc = _sortAsc;
         }
-        finally { _list.EndUpdate(); }
+        finally
+        {
+            _suppressSelectionEvents = false;
+            _list.EndUpdate();
+        }
 
         UpdateOverview(allRows);
         UpdateListHeadSummary(allRows);
         string filter = visible.Count == allRows.Count ? "" : $"（已筛选，共 {allRows.Count} 项）";
-        _statusLabel.Text = $"显示 {visible.Count} 项{filter} · 已解锁";
+        _statusLabel.Text = $"显示 {visible.Count} 项{filter} · 已解锁" +
+                            (lockRefreshNotice != null ? " · 锁登记未刷新（显示上次结果）" : "");
+        if (lockRefreshNotice != null && Visible) Error(lockRefreshNotice);
 
         _qaLink.Visible = !_svc.SecurityQuestionsConfigured;
         _rkLink.Visible = !_hasRecoveryKey; // 用缓存标志，不在搜索时读 config.json
@@ -1764,42 +1938,65 @@ private void BuildStatus()
         _emptyResetButton.Visible = true;
     }
 
-    /// <summary>F05：后台读独立快照 + 同步锁台账（其它实例/资源管理器右键加锁）；只在请求仍最新时回 UI 线程应用一次。</summary>
+    private void ApplyLockRefreshNotice(string detail, bool notifyOnError)
+{
+        _statusLabel.Text = _statusLabel.Text + " · 锁登记未刷新（显示上次结果）";
+        if (notifyOnError && Visible) Error("刷新部分未完成：锁登记未刷新，已保留上次成功的锁清单。\n" + detail);
+    }
+
+    /// <summary>
+    /// Q11：后台只读捕获完整快照（配置代际/根/索引/锁清单），不修改任何共享状态；
+    /// UI 线程核对会话代际、刷新请求序号与本地更新序号后一次应用。读失败保留当前列表与本地变更。
+    /// </summary>
     private async Task RefreshFromDiskAsync(bool notifyOnError)
     {
         if (_manualRefreshRunning) return;
         _manualRefreshRunning = true;
         var svc = _svc;
+        int requestId = ++_refreshRequestSeq;
         int localVersionAtStart = _itemsRevision;
-        int requestRevision = localVersionAtStart;
         if (notifyOnError) _statusLabel.Text = "正在后台从磁盘刷新…";
         try
         {
-            var snapshot = await Task.Run(() =>
-            {
-                try { svc.RefreshLockLedger(); } catch (Exception) { }
-                return svc.ReadIndexSnapshotFromDisk();
-            });
+            var snapshot = await Task.Run(() => svc.CaptureRefreshSnapshot());
             bool hasRk = await Task.Run(VaultService.TryGetRecoveryKeyConfigured);
-            if (IsDisposed || Disposing || !ReferenceEquals(_svc, svc)) return;
-            // 若等待期间用户做了本地数据变更或切换了服务，直接丢弃过期快照；
-            // 但后台已并入内存的锁台账要反映到界面（仅内存重绘，不读盘；锁屏期间由 RefreshAfterDataChange 自行忽略）
-            if (_itemsRevision != localVersionAtStart)
+            if (IsDisposed || Disposing || !ReferenceEquals(_svc, svc) || requestId != _refreshRequestSeq) return;
+
+            if (!snapshot.Ok)
             {
-                RefreshAfterDataChange();
+                // 读失败：不前移根、不清本地变更，保留当前列表；若是旧请求已被本地更新覆盖则静默
+                if (_itemsRevision != localVersionAtStart) RefreshAfterDataChange();
+                _statusLabel.Text = "刷新未完成：" + snapshot.Error;
+                if (notifyOnError && Visible) Error("刷新未完成（已保留当前列表）：" + snapshot.Error);
                 return;
             }
-            svc.ApplyIndexSnapshot(snapshot);
+
+            if (_itemsRevision != localVersionAtStart)
+            {
+                // 等待期间本地发生了变更：丢弃过期快照避免覆盖，界面走本地变更刷新
+                RefreshAfterDataChange();
+                if (snapshot.LockFailed) ApplyLockRefreshNotice(snapshot.LockError, notifyOnError);
+                return;
+            }
+
+            if (!svc.ApplyRefreshSnapshot(snapshot))
+            {
+                const string msg = "解锁会话已过期（配置代际已变化），请重新启动并解锁。已保留当前列表。";
+                _statusLabel.Text = "刷新未完成：" + msg;
+                if (notifyOnError && Visible) Error("刷新未完成：" + msg);
+                return;
+            }
             _hasRecoveryKey = hasRk;
             _itemsRevision++;
             _rowsCacheRevision = -1;
             _renderedRevision = -1;
             RefreshList(false);
+            if (snapshot.LockFailed) ApplyLockRefreshNotice(snapshot.LockError, notifyOnError);
             ScheduleContainerPresenceProbe();
         }
         catch (Exception ex)
         {
-            if (!IsDisposed && !Disposing && _itemsRevision == requestRevision)
+            if (!IsDisposed && !Disposing && requestId == _refreshRequestSeq && _itemsRevision == localVersionAtStart)
             {
                 _statusLabel.Text = "刷新未完成：" + ex.Message;
                 if (notifyOnError && Visible) Error("刷新未完成（已保留当前列表）：" + ex.Message);
@@ -2031,19 +2228,30 @@ private void BuildStatus()
         e.Item = row;
     }
 
+    private void OnListSelectionChanged()
+    {
+        SelectionChangedEventsForTest++;
+        if (_suppressSelectionEvents) return;
+        Touch();
+        UpdateSelectionStatus();
+    }
+
     /// <summary>状态栏显示多选数量（单选或未选时不占地方），并同步工具栏按钮的可用状态与文案。</summary>
     private void UpdateSelectionStatus()
     {
-        int count = GetSelectedRows().Count;
+        SelectionStatusUpdatesForTest++;
+        var rows = SelectedRows();
+        int count = rows.Count;
         _selLabel.Text = count > 1 ? $"已选 {count} 项" : "";
         _selLabel.Visible = count > 1;
-        UpdateActionState();
+        UpdateActionState(rows);
     }
 
+    private void UpdateActionState() => UpdateActionState(SelectedRows());
+
     /// <summary>选中项决定工具栏：隐藏→恢复原位、密码→取消加密、锁定→解除防误删锁定、混合→解除所选保护。</summary>
-    private void UpdateActionState()
+    private void UpdateActionState(List<MainRow> rows)
     {
-        var rows = SelectedRows();
         int n = rows.Count;
         int vault = rows.Count(r => r.Item != null);
         int locked = rows.Count(r => r.Lock != null);
@@ -2074,29 +2282,62 @@ private void BuildStatus()
                                _containerPresence.TryGetValue(one.ContainerPath, out bool present) && !present;
     }
 
+    /// <summary>Q10：健康页成功修复后失效行缓存、重查路径状态并刷新统计，无需用户 F5。</summary>
+    private void OnHealthRepairApplied()
+    {
+        _itemsRevision++;
+        _rowsCacheRevision = -1;
+        _renderedRevision = -1;
+        _containerPresence.Clear();
+        _lockedPresence.Clear();
+        _lockedSizes.Clear();
+        RefreshList(true); // 重读索引/台账并探测容器与锁定路径状态
+        ScheduleContainerPresenceProbe(); // 清空字典后必须重新后台探测，否则缺失/修正状态不会刷新
+    }
+
+    internal void RefreshAfterHealthRepairForTest() => OnHealthRepairApplied();
+
     private MainRow? SelectedRow()
     {
-        var rows = GetSelectedRows();
-        return rows.Count == 0 ? null : MainRow.FromTag(rows[0].Tag);
+        var rows = SelectedMainRows();
+        return rows.Count == 0 ? null : rows[0];
     }
 
     private VaultItem? Selected() => SelectedRow()?.Item;
 
+    /// <summary>P-B：虚拟模式下直接按 SelectedIndices 取 _virtualItems，不触发 RetrieveVirtualItem / 界面行构造。</summary>
+    private List<MainRow> SelectedMainRows()
+    {
+        var rows = new List<MainRow>();
+        if (_list.VirtualMode)
+        {
+            int n = _virtualItems.Count;
+            foreach (int idx in _list.SelectedIndices)
+                if (idx >= 0 && idx < n) rows.Add(_virtualItems[idx]);
+        }
+        else
+        {
+            foreach (ListViewItem item in _list.SelectedItems)
+            {
+                var row = MainRow.FromTag(item.Tag);
+                if (row != null) rows.Add(row);
+            }
+        }
+        return rows;
+    }
+
     /// <summary>当前选中的全部统一行（含隐藏 / 密码保护 / 防误删锁定），按列表顺序。</summary>
-    private List<MainRow> SelectedRows() =>
-        GetSelectedRows()
-            .Select(i => MainRow.FromTag(i.Tag))
-            .Where(r => r != null)
-            .Select(r => r!)
-            .ToList();
+    private List<MainRow> SelectedRows() => SelectedMainRows();
 
     /// <summary>Q-07：当前选中的保险箱条目（按列表顺序，忽略防误删锁定行）。</summary>
-    private List<VaultItem> SelectedItems() =>
-        GetSelectedRows()
-            .Select(i => i.Tag as VaultItem)
-            .Where(i => i != null)
-            .Select(i => i!)
-            .ToList();
+    private List<VaultItem> SelectedItems()
+    {
+        var rows = SelectedMainRows();
+        var items = new List<VaultItem>(rows.Count);
+        foreach (var r in rows)
+            if (r.Item is { } item) items.Add(item);
+        return items;
+    }
 
     private static string FormatSize(long bytes)
     {
@@ -2222,7 +2463,7 @@ private void BuildStatus()
         if (lockedCount > 0)
         {
             var entries = rows.Where(r => r.Lock != null).Select(r => r.Lock!).ToList();
-            AddRowMenu($"解除所选防误删锁定（{lockedCount} 项）", () => UnlockEntries(entries, askConfirm: true));
+            AddRowMenu($"解除所选防误删锁定（{lockedCount} 项）", () => _ = UnlockEntries(entries, askConfirm: true));
         }
         AddRowMenu($"复制所选路径（{rows.Count} 项）", CopyPath);
         if (vaultCount > 0)
@@ -2331,7 +2572,7 @@ private void BuildStatus()
         var vault = rows.Where(r => r.Item != null).Select(r => r.Item!).ToList();
         var locks = rows.Where(r => r.Lock != null).Select(r => r.Lock!).ToList();
 
-        if (vault.Count == 0) { UnlockEntries(locks, askConfirm: true); return; }
+        if (vault.Count == 0) { await UnlockEntries(locks, askConfirm: true); return; }
         if (locks.Count == 0) { await RestoreItems(vault, askConfirm: true); return; }
 
         if (MessageBox.Show(
@@ -2343,7 +2584,7 @@ private void BuildStatus()
             return;
 
         await RestoreItems(vault, askConfirm: false);
-        UnlockEntries(locks, askConfirm: false);
+        await UnlockEntries(locks, askConfirm: false);
     }
 
     /// <summary>恢复 / 取消加密统一入口：单项走进度框，多选走批量结果页。</summary>
@@ -2392,8 +2633,8 @@ private void BuildStatus()
         }
     }
 
-    /// <summary>解除一项或多项防误删锁定；与「防误删锁管理」对话框、资源管理器右键「解除防误删锁定」共用同一服务逻辑。</summary>
-    private void UnlockEntries(List<LockEntry> entries, bool askConfirm)
+    /// <summary>P-C：解除一项或多项防误删锁定放到后台可取消任务，逐项返回文件/台账状态。</summary>
+    private async Task UnlockEntries(List<LockEntry> entries, bool askConfirm)
     {
         entries = entries.Where(e => e != null).Distinct().ToList();
         if (entries.Count == 0) return;
@@ -2407,35 +2648,52 @@ private void BuildStatus()
                 return;
         }
 
+        var svc = _svc;
         int ok = 0;
         var problems = new List<string>();
-        foreach (var entry in entries)
-        {
-            string label = LeafNameOf(entry.Path);
-            try
+        bool completed = await RunBusyCancellableAsync(entries.Count == 1 ? "正在解除防误删锁定…" : $"正在解除 {entries.Count} 个防误删锁定…",
+            (ct, progress) =>
             {
-                if (_svc.UnlockEntry(entry))
+                int done = 0;
+                foreach (var entry in entries)
                 {
-                    ok++;
+                    ct.ThrowIfCancellationRequested();
+                    progress.Report($"正在解除防误删锁定 {++done}/{entries.Count}：{LeafNameOf(entry.Path)}");
+                    string label = LeafNameOf(entry.Path);
+                    try
+                    {
+                        if (svc is VaultService vs)
+                        {
+                            var outcome = vs.UnlockEntryDetailed(entry);
+                            if (outcome.Success && outcome.LedgerSynced) ok++;
+                            else problems.Add(label + " —— " + (outcome.Message.Length > 0 ? outcome.Message : "解除未完成"));
+                        }
+                        else if (svc.UnlockEntry(entry))
+                        {
+                            ok++;
+                        }
+                        else
+                        {
+                            string msg = (svc as VaultService)?.LastLockOperationMessage ?? "";
+                            problems.Add(label + " —— " + (msg.Length > 0 ? msg : "解除未完成"));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        problems.Add(label + " —— " + ex.Message);
+                    }
                 }
-                else
-                {
-                    string msg = (_svc as VaultService)?.LastLockOperationMessage ?? "";
-                    problems.Add(label + " —— " + (msg.Length > 0 ? msg : "解除未完成"));
-                }
-            }
-            catch (Exception ex)
-            {
-                problems.Add(label + " —— " + ex.Message);
-            }
-        }
+            });
 
         RefreshAfterDataChange();
-        _statusLabel.Text = problems.Count == 0
-            ? $"防误删锁定：已解除 {ok} 项"
-            : $"防误删锁定：已解除 {ok} 项，未完成 {problems.Count} 项";
+        _statusLabel.Text = !completed
+            ? $"已取消：防误删锁定已解除 {ok} 项，其余未处理"
+            : problems.Count == 0
+                ? $"防误删锁定：已解除 {ok} 项"
+                : $"防误删锁定：已解除 {ok} 项，未完成 {problems.Count} 项";
 
         var lines = new List<string>();
+        if (!completed) lines.Add($"操作已取消：已解除 {ok} 项，其余 {Math.Max(0, entries.Count - ok)} 项未处理，仍保持原锁定。");
         if (ok > 0) lines.Add($"已解除 {ok} 项防误删锁定，文件仍在原位置，现在可以正常修改或删除。");
         if (problems.Count > 0)
         {
@@ -2444,7 +2702,7 @@ private void BuildStatus()
         }
         if (lines.Count > 0)
             MessageBox.Show(string.Join("\n\n", lines), "解除防误删锁定", MessageBoxButtons.OK,
-                problems.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                !completed || problems.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
     }
 
     /// <summary>把防误删锁定项目转为隐藏 / 原地加密：先解除锁定，失败时自动恢复原来的锁定。</summary>
@@ -2882,7 +3140,16 @@ private void BuildStatus()
             }
 
             string msg = $"扫描 {result!.Scanned} 个容器，恢复 {result.Added} 条记录。";
-            if (result.Skipped > 0) msg += $"\n已在索引中的容器：{result.Skipped} 个。";
+            if (result.PathCorrected > 0) msg += $"\n已修正位置的记录：{result.PathCorrected} 条。";
+            if (result.Skipped > 0) msg += $"\n跳过的容器：{result.Skipped} 个" +
+                (result.ConfirmedDuplicates > 0 ? $"（其中内容完全一致并按确定优先级选址的重复副本：{result.ConfirmedDuplicates} 个）" : "") + "。";
+            if (result.ConfirmedDuplicates > 0) msg += $"\n已确认内容一致的重复副本：{result.ConfirmedDuplicates} 个（保留全部文件，仅选址一条）。";
+            if (result.AmbiguousPaths > 0)
+                msg += $"\n需要人工选择的冲突：{result.AmbiguousPaths} 组（同 ID 副本内容不一致或旧记录对应多处，全部文件已保留）。";
+            if (result.TemporarilyUnavailable > 0) msg += $"\n暂时被占用/无权限读取（不等于损坏）：{result.TemporarilyUnavailable} 个。";
+            if (result.OfflineKnownItems > 0) msg += $"\n当前找不到的已登记容器：{result.OfflineKnownItems} 个。";
+            if (result.Incomplete) msg = "扫描不完整（仅预览，未写入索引、未清除缺失标记）：\n" + msg;
+            if (result.UnreadableDirectories > 0) msg += $"\n无法读取的目录：{result.UnreadableDirectories} 个。";
             if (result.Corrupt > 0) msg += $"\n损坏或元数据非法、已跳过：{result.Corrupt} 个。";
             if (result.MissingProtected > 0)
                 msg += $"\n台账中有 {result.MissingProtected} 个 .fvlock 当前找不到，未加入列表。";
@@ -3357,10 +3624,29 @@ private void BuildStatus()
             }
             if (choice == DialogResult.Yes)
             {
-                VaultService.KeepOpenDirs(open);
+                // Q18：卸载流程中“未确认持久保留”的副本绝不能算作受保护，失败即中止退出与删数据计划
+                var kept = VaultService.KeepOpenDirsDetailed(open);
+                if (!kept.AllKept)
+                {
+                    _statusLabel.Text = "已取消卸载：部分临时副本未能确认保留，数据未删除。";
+                    ShowTempWorkspaceFailure("未能确认保留以下临时副本（保留标记可能不可写）：", kept.KeepFailed,
+                        kept.Pending, "已取消卸载与删除数据。请先另存需要的内容或修复目录权限后重试。");
+                    return;
+                }
                 protectedDirs.AddRange(open);
             }
-            else approved.AddRange(open);
+            else
+            {
+                var deleted = VaultService.DeleteOpenDirsExplicitlyDetailed(open);
+                if (!deleted.AllDeleted)
+                {
+                    _statusLabel.Text = "已取消卸载：部分临时副本未能删除，数据未删除。";
+                    ShowTempWorkspaceFailure("有临时副本未能删除（可能正被其它程序占用）：", deleted.DeleteFailed,
+                        deleted.Pending, "已取消卸载与删除数据。请关闭占用程序后重试，或选择保留副本。");
+                    return;
+                }
+                approved.AddRange(open);
+            }
         }
 
         try

@@ -8,6 +8,7 @@
     powershell -ExecutionPolicy Bypass -File .\build.ps1 -Dotnet D:\Develop\dotnet-sdk-10\dotnet.exe -Test
     powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test -Publish -AllowDirty
     powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Installer
+    powershell -ExecutionPolicy Bypass -File .\build.ps1 -EnsureInno
     powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Sign -Thumbprint <证书SHA1>
     powershell -ExecutionPolicy Bypass -File .\build.ps1 -Publish -Sign -Pfx .\codesign.pfx -PfxPassword <密码>
 
@@ -33,6 +34,13 @@
   dist\FolderVault-Setup-<version>.exe with ISCC.exe (Inno Setup 6.3+), and records the
   installer name plus its SHA256 in dist\build-info.txt. The installer is always
   unsigned; it installs per-user without administrator rights.
+
+  Inno Setup prerequisite (Q22): -EnsureInno locates ISCC.exe, verifies the compiler
+  engine is Inno Setup 6.3 or newer, and installs/upgrades it through Chocolatey only
+  when missing or too old. CI and Release call this same step before building so a
+  runner without Inno Setup fails (or self-heals) identically in both workflows.
+  -Installer performs the same locate + version check but never installs anything.
+  FOLDERVAULT_ISCC may point to an explicit ISCC.exe (no fallback to auto-install).
 #>
 param(
     [switch]$Test,
@@ -40,6 +48,7 @@ param(
     [switch]$Installer,
     [switch]$AllowDirty,
     [switch]$Sign,
+    [switch]$EnsureInno,
     [string]$Pfx = "",
     [string]$PfxPassword = "",
     [string]$Thumbprint = "",
@@ -74,8 +83,20 @@ function Find-SignTool {
     return $null
 }
 
-# A-07：定位 ISCC.exe（Inno Setup）。winget 装的是每用户版，所以先查 LOCALAPPDATA。
+$script:MinInnoVersion = [version]"6.3.0"
+$script:IsccVersionCache = @{}
+
+# A-07 + Q22：定位 ISCC.exe（Inno Setup）。FOLDERVAULT_ISCC 可显式指定；否则先查
+# PATH，再查 winget/choco 常用的每用户版与全机版目录。
 function Find-Iscc {
+    if (-not [string]::IsNullOrWhiteSpace($env:FOLDERVAULT_ISCC)) {
+        $explicit = $env:FOLDERVAULT_ISCC.Trim().Trim('"')
+        if (-not (Test-Path -LiteralPath $explicit -PathType Leaf)) {
+            throw "FOLDERVAULT_ISCC 指向的文件不存在：$explicit。请修正该环境变量或移除它后重试。"
+        }
+        return $explicit
+    }
+
     $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
 
@@ -90,6 +111,108 @@ function Find-Iscc {
         if (Test-Path -LiteralPath $candidate) { return $candidate }
     }
     return $null
+}
+
+# Q22：ISCC.exe 的文件版本资源是 0.0.0.0，无法用 FileVersion 判断；改为编译一个最小探针
+# 脚本，从编译器横幅 "Compiler engine version: Inno Setup x.y.z" 读取真实引擎版本。
+function Get-IsccVersion {
+    param([Parameter(Mandatory = $true)][string]$IsccPath)
+    if ($script:IsccVersionCache.ContainsKey($IsccPath)) {
+        return $script:IsccVersionCache[$IsccPath]
+    }
+
+    $probeRoot = Join-Path ([IO.Path]::GetTempPath()) ("fv-iscc-probe-" + [Guid]::NewGuid().ToString("N"))
+    $probeIss = Join-Path $probeRoot "probe.iss"
+    $probeOut = Join-Path $probeRoot "out"
+    try {
+        New-Item -ItemType Directory -Path $probeOut -Force | Out-Null
+        $probeText = @"
+[Setup]
+AppName=FolderVaultIsccProbe
+AppVersion=1.0
+DefaultDirName={tmp}\FolderVaultIsccProbe
+OutputDir="$probeOut"
+OutputBaseFilename=probe
+[Files]
+"@
+        Set-Content -LiteralPath $probeIss -Value $probeText -Encoding ASCII
+        $probeOutput = & $IsccPath $probeIss 2>&1 | Out-String
+        $probeExit = $LASTEXITCODE
+        $m = [regex]::Match($probeOutput, 'Compiler engine version:\s*Inno Setup\s+(\d+(?:\.\d+){1,3})', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($probeExit -eq 0 -and $m.Success) {
+            $parsed = [version]$m.Groups[1].Value
+            $script:IsccVersionCache[$IsccPath] = $parsed
+            return $parsed
+        }
+        $hint = ($probeOutput -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3) -join " | "
+        throw "无法确认 ISCC.exe 版本（退出码 $probeExit）：$IsccPath。输出：$hint"
+    } finally {
+        Remove-Item -LiteralPath $probeRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Q22：缺失或版本不符时给出可预测失败；-AllowInstall 仅由 -EnsureInno 使用，通过
+# Chocolatey 安装/升级后再校验一次。显式 FOLDERVAULT_ISCC 不做自动覆盖。
+function Resolve-Iscc {
+    param([switch]$AllowInstall)
+    $allowInstall = $AllowInstall.IsPresent
+    $explicitSet = -not [string]::IsNullOrWhiteSpace($env:FOLDERVAULT_ISCC)
+    $iscc = Find-Iscc
+    $failure = ""
+
+    if ($iscc) {
+        try {
+            $ver = Get-IsccVersion -IsccPath $iscc
+            if ($ver -ge $script:MinInnoVersion) {
+                Write-Host ("[installer] ISCC: " + $iscc + " (Inno Setup " + $ver + ")") -ForegroundColor Cyan
+                return $iscc
+            }
+            $failure = ("Inno Setup 版本过低：" + $ver + "（" + $iscc + "）。需要 " +
+                        $script:MinInnoVersion + " 或更新版本（安装包脚本使用 x64compatible、{userpf} 等 6.3 指令）；" +
+                        "请升级后重试（winget upgrade --id JRSoftware.InnoSetup -e）。")
+        } catch {
+            $failure = $_.Exception.Message
+        }
+    } else {
+        $failure = ("找不到 ISCC.exe。请安装 Inno Setup " + $script:MinInnoVersion + " 或更新版本" +
+                    "（winget install --id JRSoftware.InnoSetup -e），或把 ISCC.exe 所在目录加入 PATH，" +
+                    "或设置 FOLDERVAULT_ISCC 指向 ISCC.exe。")
+    }
+
+    if ($allowInstall -and -not $explicitSet) {
+        $choco = Get-Command choco.exe -ErrorAction SilentlyContinue
+        if (-not $choco) {
+            throw ($failure + " 当前环境也未找到 choco.exe，无法自动安装/升级 Inno Setup。")
+        }
+        if ($iscc) {
+            Write-Host ("[installer] Inno Setup 不符合要求，尝试 choco upgrade innosetup：$failure") -ForegroundColor Yellow
+            & $choco.Source upgrade innosetup -y --no-progress
+        } else {
+            Write-Host "[installer] 未找到 ISCC，尝试 choco install innosetup" -ForegroundColor Yellow
+            & $choco.Source install innosetup -y --no-progress
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw ("Chocolatey 安装/升级 Inno Setup 失败（退出码 " + $LASTEXITCODE + "）。" + $failure)
+        }
+        $iscc = Find-Iscc
+        if (-not $iscc) {
+            throw ("Chocolatey 执行成功，但仍找不到 ISCC.exe。" + $failure)
+        }
+        $ver = Get-IsccVersion -IsccPath $iscc
+        if ($ver -lt $script:MinInnoVersion) {
+            throw ("自动升级后 Inno Setup 仍为 " + $ver + "，需要 " + $script:MinInnoVersion + " 或更新版本：" + $iscc)
+        }
+        Write-Host ("[installer] ISCC: " + $iscc + " (Inno Setup " + $ver + ")") -ForegroundColor Cyan
+        return $iscc
+    }
+
+    throw $failure
+}
+
+if ($EnsureInno) {
+    $resolvedIscc = Resolve-Iscc -AllowInstall
+    Write-Host ("[installer] Inno Setup 前置检查通过：" + $resolvedIscc) -ForegroundColor Green
+    exit 0
 }
 
 if ($Dotnet -ne "") {
@@ -234,12 +357,8 @@ if ($Publish) {
         $iss = Join-Path $root "installer\FolderVault.iss"
         if (-not (Test-Path -LiteralPath $iss)) { throw "找不到安装器脚本：$iss" }
 
-        $iscc = Find-Iscc
-        if (-not $iscc) {
-            throw ("找不到 ISCC.exe。请安装 Inno Setup 6.3 或更新版本" +
-                   "（winget install --id JRSoftware.InnoSetup -e），" +
-                   "或把 ISCC.exe 所在目录加入 PATH 后再试。")
-        }
+        # Q22：安装器与 -EnsureInno 共用同一套“定位 + 版本校验”逻辑；-Installer 不自动安装。
+        $iscc = Resolve-Iscc
 
         $versionMatch = [regex]::Match((Get-Content -LiteralPath $project -Raw), '<Version>([^<]+)</Version>')
         if (-not $versionMatch.Success) { throw "无法从 FolderVault.csproj 读取 <Version>。" }
@@ -250,9 +369,8 @@ if ($Publish) {
         $isccExit = $LASTEXITCODE
         $isccOutput | ForEach-Object { Write-Host $_ }
         if ($isccExit -ne 0) {
-            # ISCC.exe 的 FileVersion 是 0.0.0.0，没法可靠判断版本，只能在失败时给出方向。
-            throw ("安装器编译失败（退出码 " + $isccExit + "）。" +
-                   "若报错提到未知指令或常量（x64compatible、{userpf}），说明 Inno Setup 低于 6.3，请升级后重试。")
+            throw ("安装器编译失败（退出码 " + $isccExit + "）。前置版本校验已通过（Inno Setup 6.3+），" +
+                   "请查看上方 ISCC 输出定位脚本或随包文件问题。")
         }
 
         $setup = Join-Path $outDir ("FolderVault-Setup-" + $appVersion + ".exe")

@@ -125,6 +125,7 @@ internal sealed partial class VaultService
                 {
                     Store.WithGlobalLock(() =>
                     {
+                        EnsureCurrentConfig(); // Q13：未完成改密/旧代际会话不得重写配置
                         var fresh = LoadConfigWithLedger(); // 修复点击后在锁内重读现状，绝不写检查时捕获的旧对象
                         SaveConfigSealed(fresh);
                     });
@@ -142,6 +143,7 @@ internal sealed partial class VaultService
                 {
                     Store.WithGlobalLock(() =>
                     {
+                        EnsureCurrentConfig(); // Q13：未完成改密/旧代际会话不得重写配置
                         var fresh = LoadConfigWithLedger();
                         SaveConfigSealed(fresh);
                     });
@@ -282,6 +284,7 @@ internal sealed partial class VaultService
                 {
                     Store.WithGlobalLock(() =>
                     {
+                        EnsureCurrentConfig(); // Q13：未完成改密/旧代际会话不得重写索引
                         EnsureIndexUsable();
                         MergeDiskIndexForRewrite();
                         Store.WithIndexLock(() => Store.SaveIndexSnapshot(Items, EncKey, MacKey));
@@ -388,6 +391,7 @@ internal sealed partial class VaultService
                     int removed = 0, protectedKeptOffline = 0;
                     Store.WithGlobalLock(() =>
                     {
+                        EnsureCurrentConfig(); // Q13：未完成改密/旧代际会话不得修改台账/索引
                         cancel.ThrowIfCancellationRequested();
                         MergeDiskIndexForRewrite(); // 重读最新索引与台账，不拿检查时的快照覆盖
                         var cfg = LoadConfigWithLedger();

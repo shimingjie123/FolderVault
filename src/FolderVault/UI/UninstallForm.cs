@@ -73,15 +73,24 @@ internal sealed class UninstallForm : Form
         _chkTemp.Checked = _state.TempOpenDirs > 0;
 
         AddStep(ref y, 0, _chkData, "删除 FolderVault 数据（配置、索引、日志、锁台账）",
-            $"数据目录：{AppPaths.Root}（约 {Uninstall.SizeText(_state.DataBytes)}）。");
+            _state.HasBlockingIssues
+                ? "当前有未收尾或未核实的操作，已禁止删除数据：\n" + string.Join("\n", _state.BlockingIssues.Take(4).Select(s => "· " + s))
+                : $"数据目录：{AppPaths.Root}（约 {Uninstall.SizeText(_state.DataBytes)}）。");
+        if (_state.HasBlockingIssues)
+        {
+            _chkData.Enabled = false;
+            _chkData.Checked = false;
+        }
         _dataNote.Left = 52;
         _dataNote.Top = y;
         _dataNote.Width = 644;
         _dataNote.Height = 64;
         _dataNote.ForeColor = Theme.Danger;
         _dataNote.BackColor = Color.Transparent;
-        _dataNote.Text = "删除后，保险箱里的 .fv 容器将永久无法解密；如需保留内容，请先在主界面全部恢复。\n" +
-                         "此操作需要再次输入主密码确认。程序会在退出后自动删除数据目录。";
+        _dataNote.Text = _state.HasBlockingIssues
+            ? "请先处理上面的未收尾/未核实项（可先执行第 1 步恢复、重启程序收尾搬迁或改密），再重新打开本向导。"
+            : "删除后，保险箱里的 .fv 容器将永久无法解密；如需保留内容，请先在主界面全部恢复。\n" +
+              "此操作需要再次输入主密码确认。程序会在退出后自动删除数据目录。";
         Controls.Add(_dataNote);
         y += 68;
 
@@ -167,86 +176,144 @@ internal sealed class UninstallForm : Form
         y += 66;
     }
 
-    private void RunPlan()
+    private async void RunPlan()
     {
         var report = new StringBuilder();
         int failed = 0;
+        bool cancelled = false;
+        var stepLines = new List<string>();
+        var stateLocks = _state.Locks;
+        var journalsCount = _state.Journals.Count;
+        // 控件状态必须在 UI 线程读取快照，后台任务只使用局部变量与服务接口。
+        bool doJournals = _chkJournals.Checked, doLocks = _chkLocks.Checked, doMenu = _chkMenu.Checked,
+             doShortcuts = _chkShortcuts.Checked, doTemp = _chkTemp.Checked;
+        var svc = _svc;
 
-        if (_chkJournals.Checked && _state.Journals.Count > 0)
+        // P-C：恢复收尾、批量解除锁、清理残留都需要拿全局锁并做磁盘读写，统一放到后台可取消任务。
+        try
         {
-            try
+            cancelled = !await BusyForm.RunCancellableAsync(this, "正在执行清理步骤…", (ct, progress) =>
             {
-                Cursor = Cursors.WaitCursor;
-                var r = _svc.RecoverAll();
-                string summary = "收尾 " + r.Recovered + " 项，冲突 " + r.Conflicts + " 项";
-                report.AppendLine("• 恢复记录：" + (r.AnyActivity ? summary : "没有需要收尾的操作") +
-                                  (r.Uncleaned.Count > 0 ? $"（{r.Uncleaned.Count} 个日志删不掉，稍后可重试）" : ""));
-            }
-            catch (Exception ex)
-            {
-                failed++;
-                report.AppendLine("• 恢复记录：失败 —— " + ex.Message);
-            }
-            finally { Cursor = Cursors.Default; }
+                if (doJournals && journalsCount > 0)
+                {
+                    progress.Report("正在收尾恢复记录…");
+                    try
+                    {
+                        var r = svc.RecoverAll();
+                        stepLines.Add("• 恢复记录：收尾 " + r.Recovered + " 项，冲突 " + r.Conflicts + " 项" +
+                                      (r.Uncleaned.Count > 0 ? $"（{r.Uncleaned.Count} 个日志删不掉，稍后可重试）" : ""));
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref failed);
+                        stepLines.Add("• 恢复记录：失败 —— " + ex.Message);
+                    }
+                }
+                if (ct.IsCancellationRequested) { stepLines.Add("• 后续清理步骤：已取消（未开始）。"); return; }
+
+                if (doLocks && stateLocks > 0)
+                {
+                    progress.Report("正在解除防误删锁…");
+                    try
+                    {
+                        int ok = svc.UnlockAllLocked(out int fail, progress, ct);
+                        Interlocked.Add(ref failed, fail);
+                        stepLines.Add($"• 防误删锁：已解除 {ok} 个" + (fail > 0 ? $"，{fail} 个失败/未处理" : "") + "。");
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref failed);
+                        stepLines.Add("• 防误删锁：失败 —— " + ex.Message);
+                    }
+                }
+                if (ct.IsCancellationRequested) { stepLines.Add("• 后续清理步骤：已取消（未开始）。"); return; }
+
+                if (doMenu)
+                {
+                    progress.Report("正在注销右键菜单…");
+                    try
+                    {
+                        ShellMenu.Unregister();
+                        stepLines.Add("• 右键菜单与 .fvlock 关联：已注销。");
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref failed);
+                        stepLines.Add("• 右键菜单：注销失败 —— " + ex.Message);
+                    }
+                }
+
+                if (doShortcuts)
+                {
+                    progress.Report("正在清理快捷方式…");
+                    int removed = 0, bad = 0;
+                    foreach (string link in new[] { Shortcuts.DesktopLink, Shortcuts.StartMenuLink })
+                    {
+                        if (!Shortcuts.Exists(link)) continue;
+                        if (Shortcuts.Remove(link, out _)) removed++;
+                        else bad++;
+                    }
+                    Interlocked.Add(ref failed, bad);
+                    stepLines.Add("• 快捷方式：已删除 " + removed + " 个" + (bad > 0 ? "，" + bad + " 个失败" : "") + "。");
+                }
+
+                if (ct.IsCancellationRequested) { stepLines.Add("• 临时残留：已取消（未开始）。"); return; }
+
+                if (doTemp)
+                {
+                    progress.Report("正在清理临时残留…");
+                    int left = VaultService.CleanupLeftovers(progress);
+                    stepLines.Add("• 临时残留：" + (left == 0 ? "已清理。" : "还有 " + left + " 个正在使用，稍后会自动清理。"));
+                }
+            });
         }
-
-        if (_chkLocks.Checked && _state.Locks > 0)
+        catch (Exception ex)
         {
-            int ok = _svc.UnlockAllLocked(out int fail);
-            failed += fail;
-            report.AppendLine($"• 防误删锁：已解除 {ok} 个" + (fail > 0 ? $"，{fail} 个失败" : "") + "。");
+            failed++;
+            stepLines.Add("• 清理步骤：失败 —— " + ex.Message);
         }
-
-        if (_chkMenu.Checked)
+        foreach (string line in stepLines) report.AppendLine(line);
+        if (cancelled)
         {
-            try
-            {
-                ShellMenu.Unregister();
-                report.AppendLine("• 右键菜单与 .fvlock 关联：已注销。");
-            }
-            catch (Exception ex)
-            {
-                failed++;
-                report.AppendLine("• 右键菜单：注销失败 —— " + ex.Message);
-            }
-        }
-
-        if (_chkShortcuts.Checked)
-        {
-            int removed = 0, bad = 0;
-            foreach (string link in new[] { Shortcuts.DesktopLink, Shortcuts.StartMenuLink })
-            {
-                if (!Shortcuts.Exists(link)) continue;
-                if (Shortcuts.Remove(link, out _)) removed++;
-                else bad++;
-            }
-            failed += bad;
-            report.AppendLine("• 快捷方式：已删除 " + removed + " 个" + (bad > 0 ? "，" + bad + " 个失败" : "") + "。");
-        }
-
-        if (_chkTemp.Checked)
-        {
-            int left = VaultService.CleanupLeftovers();
-            report.AppendLine("• 临时残留：" + (left == 0 ? "已清理。" : "还有 " + left + " 个正在使用，稍后会自动清理。"));
+            failed++;
+            report.AppendLine("• 清理步骤：已取消，未进入数据删除阶段。");
         }
 
         DataRemovalApproved = false;
         if (_chkData.Checked)
         {
-            string? pw = PasswordForm.AskPassword("确认删除数据",
-                "删除配置与索引后，现有的 .fv / .fvlock 文件将永久无法解密。\n请输入主密码确认：");
-            if (pw == null)
-            {
-                report.AppendLine("• 删除数据：已跳过（未输入密码）。");
-            }
-            else if (VaultService.TryUnlock(pw) == null)
+            // Q20：验密前先复核“所有未收尾项已清除且此前步骤无失败”，任何不满足都阻止删除数据并展示逐项报告
+            var after = Uninstall.Inspect(_svc);
+            var blockers = new List<string>(_state.BlockingIssues);
+            if (after.HasBlockingIssues) blockers.AddRange(after.BlockingIssues);
+            if (failed > 0) blockers.Add("前面有 " + failed + " 个清理步骤失败");
+            if (blockers.Count > 0)
             {
                 failed++;
-                report.AppendLine("• 删除数据：密码不正确，已跳过。");
+                report.AppendLine("• 删除数据：已阻止 —— 仍有未收尾/未核实项：\n  " + string.Join("\n  ", blockers.Distinct().Take(6)));
             }
             else
             {
-                DataRemovalApproved = true;
+                string? pw = PasswordForm.AskPassword("确认删除数据",
+                    "删除配置与索引后，现有的 .fv / .fvlock 文件将永久无法解密。\n请输入主密码确认：");
+                if (pw == null)
+                {
+                    report.AppendLine("• 删除数据：已跳过（未输入密码）。");
+                }
+                else if (VaultService.TryUnlock(pw) == null)
+                {
+                    failed++;
+                    report.AppendLine("• 删除数据：密码不正确，已跳过。");
+                }
+                else if (Uninstall.Inspect(_svc).HasBlockingIssues)
+                {
+                    failed++;
+                    report.AppendLine("• 删除数据：验密后复核发现未收尾状态，已阻止删除数据，请先处理未收尾项。");
+                }
+                else
+                {
+                    DataRemovalApproved = true;
+                }
             }
         }
 
@@ -265,6 +332,8 @@ internal sealed class UninstallForm : Form
             // D04：此处只返回“用户已验证密码并选择删除数据”，由主界面先完成退出前临时副本询问与确认；
             // 若用户取消退出，则根本不生成清理计划，更不会在后台先跑删除脚本。
             report.AppendLine("• 删除数据：已确认密码；将在主程序确认退出后再执行，若取消退出则数据保留。");
+            // Q20：先展示逐项结果再关闭，不静默跳过报告
+            MessageBox.Show(this, report + tail, "清理结果", MessageBoxButtons.OK, MessageBoxIcon.Information);
             ExitRequested = true;
             DialogResult = DialogResult.OK;
             Close();

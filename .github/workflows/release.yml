@@ -44,6 +44,12 @@ jobs:
           Write-Host "Release version: $ver"
           "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      # Q22：与 ci.yml 使用同一条 build.ps1 -EnsureInno 前置检查，避免 CI 可过但打标签
+      # 发布时因 runner 缺少/过旧 Inno Setup 才失败；版本要求与安装/升级逻辑只在脚本维护。
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: ./build.ps1 -EnsureInno
+
       - name: Build, test and package
         shell: pwsh
         run: ./build.ps1 -Test -Publish -Installer

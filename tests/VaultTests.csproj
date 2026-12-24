@@ -48,6 +48,7 @@
     <Compile Include="..\src\FolderVault\Services\ConfigImport.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="ReviewRegressionTests.cs" />
+    <Compile Include="Round2RegressionTests.cs" />
   </ItemGroup>
 
 </Project>

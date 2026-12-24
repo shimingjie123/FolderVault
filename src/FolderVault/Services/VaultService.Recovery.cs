@@ -11,6 +11,49 @@ internal sealed partial class VaultService
     /// A-06：把"读恢复日志"留在服务层。
     /// 卸载向导需要列出未完成的恢复记录，但 UI 没有理由接触数据密钥，所以只交出解析结果。
     /// </summary>
+    /// <summary>Q20：统一检查未完成搬迁、未收尾改密等“不能进入数据清除阶段”的状态。</summary>
+    public PendingOpsInfo InspectPendingOperations()
+    {
+        var info = new PendingOpsInfo();
+        try
+        {
+            var plan = MoveJournal.LoadEffective(EncKey, MacKey);
+            if (plan != null)
+            {
+                info.MovePending = true;
+                info.MovePhase = plan.Phase;
+                info.MoveItems = plan.Items.Count;
+                info.Issues.Add("未完成的数据位置搬迁（阶段：" + plan.Phase + "，条目：" + plan.Items.Count +
+                                "），请先重启程序让搬家收尾或按迁移日志人工核对");
+            }
+        }
+        catch (Exception ex)
+        {
+            info.CheckFailed = true;
+            info.Issues.Add("搬迁计划检查失败（状态未核实）：" + ex.Message);
+        }
+        try
+        {
+            var rotation = RotationManifest.Load();
+            if (rotation != null && !rotation.Completed)
+            {
+                info.RotationPending = true;
+                info.Issues.Add("未完成的主密码修改收尾（rotate.json 仍在），请先用原主密码重启完成收尾");
+            }
+            else if (rotation != null && rotation.Completed)
+            {
+                info.RotationPending = true;
+                info.Issues.Add("主密码修改已完成但轮换清单 rotate.json 尚未删除，请先手工确认并删除该文件再清理");
+            }
+        }
+        catch (Exception ex)
+        {
+            info.CheckFailed = true;
+            info.Issues.Add("改密事务状态文件检查失败（状态未核实）：" + ex.Message);
+        }
+        return info;
+    }
+
     public (List<RecoveryRecord> Records, List<string> Corrupt) InspectJournals() =>
         (Journal.LoadAll(EncKey, MacKey, out var corrupt), corrupt);
 

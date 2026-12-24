@@ -65,6 +65,7 @@ internal sealed partial class VaultService
         int removed = 0;
         Store.WithGlobalLock(() =>
         {
+            EnsureCurrentConfig(); // Q13：未完成改密/旧代际会话不得修改登记台账
             var cfg = LoadConfigWithLedger();
             EnsureLedger(cfg);
             removed = cfg.ProtectedContainers.RemoveAll(x =>
@@ -640,6 +641,74 @@ internal sealed partial class VaultService
         }
         _dirty.Clear();
         _removed.Clear();
+    }
+
+    /// <summary>
+    /// Q11：后台只读捕获一份完整、独立的刷新快照（配置代际、根位置、索引、锁台账），
+    /// 不修改任何会话/共享状态。读失败绝不改根位置、不清本地变更；由 UI 在核对版本后一次切换。
+    /// </summary>
+    internal sealed class VaultRefreshSnapshot
+    {
+        public bool Ok { get; set; }
+        public string Error { get; set; } = "";
+        public string ConfigId { get; set; } = "";
+        public string VaultRoot { get; set; } = "";
+        public List<string> VaultRoots { get; set; } = new();
+        public long IndexGeneration { get; set; }
+        public List<VaultItem> Items { get; set; } = new();
+        public List<LockEntry> Locks { get; set; } = new();
+        public bool LockFailed { get; set; }
+        public string LockError { get; set; } = "";
+    }
+
+    public VaultRefreshSnapshot CaptureRefreshSnapshot()
+    {
+        var snap = new VaultRefreshSnapshot();
+        try
+        {
+            var cfg = Store.LoadConfig(out _);
+            if (cfg == null) throw new InvalidOperationException("配置文件已丢失，无法刷新。");
+            snap.ConfigId = cfg.ConfigId ?? "";
+            snap.VaultRoot = cfg.VaultRoot ?? "";
+            snap.VaultRoots = new List<string>(cfg.VaultRoots ?? new List<string>());
+            if (!string.Equals(snap.ConfigId, ConfigId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("主密码已在另一个 FolderVault 实例中修改，请重新启动并解锁。");
+            Store.WithIndexLock(TimeSpan.FromSeconds(3), () =>
+            {
+                if (!File.Exists(AppPaths.IndexFile) && !File.Exists(AppPaths.IndexBackup))
+                    throw new InvalidOperationException("索引文件已被删除。请使用「工具 → 从容器重建索引」恢复列表。");
+                snap.Items = Store.LoadIndex(EncKey, MacKey); // 全新反序列化对象，后台持有安全
+                try { snap.IndexGeneration = Store.ReadIndexGeneration(AppPaths.IndexFile, EncKey, MacKey); }
+                catch (Exception) { snap.IndexGeneration = -1; }
+            });
+            try { snap.Locks = LockLedger.LoadStrict(EncKey, MacKey); }
+            catch (Exception ex)
+            {
+                snap.LockFailed = true;
+                snap.LockError = ex.Message; // 锁台账暂不可读：保留上次成功数据，单独提示
+            }
+            snap.Ok = true;
+        }
+        catch (Exception ex)
+        {
+            snap.Ok = false;
+            snap.Error = ex.Message;
+        }
+        return snap;
+    }
+
+    /// <summary>UI 线程核对会话代际与本地版本后一次应用快照；配置代际不符返回 false 且不改动任何状态。</summary>
+    public bool ApplyRefreshSnapshot(VaultRefreshSnapshot snap)
+    {
+        if (!snap.Ok) return false;
+        if (!string.Equals(snap.ConfigId, ConfigId, StringComparison.OrdinalIgnoreCase)) return false;
+        AppPaths.SetCustomRoot(snap.VaultRoot, snap.VaultRoots);
+        _sessionVaultRoot = snap.VaultRoot;
+        ApplyIndexSnapshot(snap.Items);
+        if (!snap.LockFailed) _locks = new List<LockEntry>(snap.Locks); // 读失败保留上次成功锁清单，不显示为全部最新
+        IndexMissing = false;
+        IndexDamaged = false;
+        return true;
     }
 
     /// <summary>刷新按钮：在索引锁内重新读盘，能看到其他进程刚提交的记录。</summary>

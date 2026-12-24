@@ -413,6 +413,10 @@ internal sealed partial class VaultService
 
                 try
                 {
+                    // Q13：续做前核对“当前可见/已登记集合”与“持久化操作清单”完全一致。
+                    // 发现中断期间新增的未覆盖容器或清单内缺失项，保留现场并阻止提交，绝不把未处理数据带入新配置。
+                    ValidateRotationResumeCoverage(svc, rotation, newEnc, newMac);
+
                     // 若崩溃发生在“索引已用新密钥保存、配置还是旧密码”之间，用新密钥把索引读回来
                     if (svc.IndexDamaged)
                     {
@@ -440,13 +444,16 @@ internal sealed partial class VaultService
                     svc.SaveConfigSealed(cfg);
                     AppPaths.SetCustomRoot(cfg.VaultRoot, cfg.VaultRoots);
                     svc._sessionVaultRoot = cfg.VaultRoot ?? "";
-                    svc.RefreshLockLedger();
 
+                    // 先结束改密事务再刷新锁台账：Q13 拒绝在 rotate.json 仍存在时写台账，
+                    // 续做完成后由这里一次性加载轮换后的 locks.bin 并合并待处理项。
                     if (!RotationManifest.Finish())
                     {
                         Audit.Log("rotate", "manifest-cleanup-fail");
                         svc.RotationManifestCleanupFailed = true;
                     }
+                    try { svc.RefreshLockLedger(); }
+                    catch (Exception ex) { Audit.Log("lock", "resume-ledger-init-fail|" + ex.GetType().Name); }
                     Audit.Log("rotate", "resumed|ok");
                 }
                 finally
@@ -789,6 +796,23 @@ internal sealed partial class VaultService
         if (cfg == null) throw new InvalidOperationException("配置文件已丢失，无法继续操作。");
         if (!string.Equals(cfg.ConfigId, ConfigId, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("主密码已在另一个 FolderVault 实例中修改，请重新启动并解锁。");
+        // Q13：未完成的改密事务是全局业务状态。其他实例中断后配置代际仍是旧值，
+        // 旧会话绝不能继续新增/修改/恢复/清理/改密，否则晚到数据不会进入轮换清单。
+        try
+        {
+            var pendingRotation = RotationManifest.Load();
+            if (pendingRotation != null && !pendingRotation.Completed)
+                throw new InvalidOperationException(
+                    "检测到未完成的主密码修改收尾（rotate.json 仍在）。为避免写入未纳入轮换清单的数据，" +
+                    "当前操作已拒绝。请关闭其他 FolderVault 窗口，用原主密码重新启动以自动完成收尾；" +
+                    "切勿删除 rotate.json 或任何 .fv 容器。");
+        }
+        catch (InvalidOperationException) { throw; }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                "主密码修改事务状态文件当前无法读取，为保护数据已拒绝本次写入：" + ex.Message);
+        }
         if (!string.Equals(_sessionVaultRoot, cfg.VaultRoot ?? "", StringComparison.OrdinalIgnoreCase))
         {
             AppPaths.SetCustomRoot(cfg.VaultRoot, cfg.VaultRoots);

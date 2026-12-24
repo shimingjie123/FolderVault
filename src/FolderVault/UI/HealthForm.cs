@@ -95,7 +95,10 @@ internal sealed class HealthForm : Form
         _fix.Top = bottomTop;
         _fix.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
         _fix.Enabled = false;
-        _fix.Click += (_, _) => RunFix();
+        _run.Click += (_, _) => RunCheck();
+        Controls.Add(_run);
+
+        _fix.Click += (_, _) => _ = RunFixAsync();
         Controls.Add(_fix);
 
         var copy = Theme.Button("复制报告", UiButtonKind.Secondary, autoSize: false);
@@ -152,16 +155,24 @@ internal sealed class HealthForm : Form
 
     private bool _busyOperation;
 
-    private async void RunCheck()
+    private async void RunCheck() => await RunCheckAsync();
+
+    /// <summary>Q10：可等待的检查流程；修复完成后必须等重新检查产出新报告再恢复“修复”按钮。</summary>
+    private bool _repairedThisSession;
+
+    /// <summary>Q10：本次打开健康窗口期间是否成功执行过修复（主窗口据此刷新行缓存与路径状态）。</summary>
+    internal bool RepairedThisSession => _repairedThisSession;
+
+    private async Task RunCheckAsync()
     {
         if (_busyOperation) return; // 检查与修复互斥，防重复点击
         bool full = _full.Checked;
         HealthReport? report = null;
         _busyOperation = true;
+        _fix.Enabled = false; // 旧报告的修复入口在检查完成前一律禁用
         try
         {
             _run.Enabled = false;
-            _fix.Enabled = false;
             _summary.Text = "正在检查…";
             bool completed = await BusyForm.RunProgressAsync(this, "健康检查", (ct, status, _) =>
             {
@@ -170,6 +181,7 @@ internal sealed class HealthForm : Form
             if (!completed)
             {
                 _summary.Text = "健康检查已取消，未修改任何数据。";
+                _fix.Enabled = false; // 取消后不保留可触发的旧修复
                 return;
             }
             _report = report;
@@ -178,12 +190,13 @@ internal sealed class HealthForm : Form
         catch (Exception ex)
         {
             _summary.Text = "检查未完成（数据未改动）：" + ex.Message;
+            _fix.Enabled = false;
         }
         finally
         {
             _busyOperation = false;
             _run.Enabled = true;
-            ShowSelectedDetail();
+            if (_fix.Enabled) ShowSelectedDetail(); else ShowSelectedDetail(allowFix: false);
         }
     }
 
@@ -225,12 +238,12 @@ internal sealed class HealthForm : Form
         ShowSelectedDetail();
     }
 
-    private void ShowSelectedDetail()
+    private void ShowSelectedDetail(bool allowFix = true)
     {
-        var item = Selected;
+        var item = allowFix ? Selected : null;
         if (item == null)
         {
-            _detail.Text = "";
+            _detail.Text = allowFix ? "" : "报告已过期，请等待重新检查完成后再操作。";
             _fix.Enabled = false;
             return;
         }
@@ -239,11 +252,15 @@ internal sealed class HealthForm : Form
         _fix.Enabled = item.FixLabel.Length > 0;
     }
 
-    private async void RunFix()
+    /// <summary>Q10：所有“修复”指针绑定到发起时的那份报告；修复结束即作废旧报告与旧回调，重新检查完成后再启用。</summary>
+    internal bool HasValidReportForTest => _report != null && _fix.Enabled;
+
+    private async Task RunFixAsync()
     {
         if (_busyOperation) return;
+        var reportAtStart = _report;
         var item = Selected;
-        if (item == null || item.FixLabel.Length == 0) return;
+        if (reportAtStart == null || item == null || item.FixLabel.Length == 0) return;
 
         if (item.FixKey == "security")
         {
@@ -261,6 +278,7 @@ internal sealed class HealthForm : Form
         }
         if (item.Fix == null && item.FixWithToken == null) return;
 
+        if (!ReferenceEquals(_report, reportAtStart)) return; // 报告已被复查替换：旧修复回调不可再触发
         _busyOperation = true;
         string message = "";
         bool completed = false;
@@ -283,19 +301,40 @@ internal sealed class HealthForm : Form
         finally
         {
             _busyOperation = false;
-            _run.Enabled = true;
-            ShowSelectedDetail();
+            if (completed)
+            {
+                // Q10：修复成功 → 旧报告立即失效（禁用旧修复项），在重新检查完成前不允许继续操作
+                _report = null;
+                _fix.Enabled = false;
+                _copyButton.Enabled = false;
+                _list.Enabled = false;
+                _run.Enabled = false;
+                _detail.Text = "修复完成，正在重新检查…";
+                _summary.Text = "正在复查修复结果…";
+            }
+            else
+            {
+                _run.Enabled = true;
+                _list.Enabled = true;
+                ShowSelectedDetail();
+            }
         }
 
         MessageBox.Show(this, message, completed ? "修复结果" : "修复未完成/已取消", MessageBoxButtons.OK,
             completed ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
-        if (completed) RunCheck(); // F06：只复查一次
+        if (completed)
+            {
+                _repairedThisSession = true;
+                _list.Enabled = true;
+                await RunCheckAsync(); // F06 + Q10：等待新报告落地后才统一恢复按钮
+            }
     }
 
-    public static void Show(IWin32Window? owner, IVaultService svc)
+    public static bool Show(IWin32Window? owner, IVaultService svc)
     {
         using var f = new HealthForm(svc);
         if (owner != null) f.ShowDialog(owner);
         else f.ShowDialog();
+        return f.RepairedThisSession;
     }
 }

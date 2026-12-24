@@ -86,7 +86,8 @@ internal sealed class ContainerMeta
     public static ContainerReadResult ReadWithHashes(string containerPath, byte[] encKey, byte[] macKey,
         CancellationToken ct = default)
     {
-        using var input = new FileStream(containerPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920);
+        // P-D：重建/核对逐容器调用，缓冲从 81920 降到 16384，避免数千小容器时固定缓冲区成为分配主体
+        using var input = new FileStream(containerPath, FileMode.Open, FileAccess.Read, FileShare.Read, 16384);
         using var sink = new PayloadHashSink();
         using var strip = new FrameStripStream(sink);
         Crypto.DecryptStream(input, strip, encKey, macKey, out byte[] fullHash, ct);

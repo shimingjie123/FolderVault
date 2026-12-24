@@ -101,6 +101,10 @@ internal interface IVaultService
 
     /// <summary>按磁盘现状刷新清单（容器丢失/恢复都会反映），返回是否有变化。</summary>
     bool RefreshFromDisk();
+    /// <summary>Q11：后台只读捕获完整刷新快照（不修改任何共享/会话状态）。</summary>
+    VaultService.VaultRefreshSnapshot CaptureRefreshSnapshot();
+    /// <summary>Q11：UI 线程核对代际与本地版本后一次应用快照；失败时不改动现有数据。</summary>
+    bool ApplyRefreshSnapshot(VaultService.VaultRefreshSnapshot snapshot);
     /// <summary>在后台线程读取一份独立的磁盘索引快照（不修改本服务 Items，避免 UI 枚举竞态）。</summary>
     List<VaultItem> ReadIndexSnapshotFromDisk();
     /// <summary>在 UI 线程一次性应用后台读回的快照（按 ID 原地复用对象引用）。</summary>
@@ -197,6 +201,8 @@ internal interface IVaultService
 
     /// <summary>重新读取锁台账并并入命令行产生的待处理锁。</summary>
     void RefreshLockLedger();
+    /// <summary>Q20：卸载向导统一未收尾操作检查（未完成搬迁、改密收尾等）。</summary>
+    PendingOpsInfo InspectPendingOperations();
 
     /// <summary>把 locks.pending 里的锁并入台账。</summary>
     void DrainPendingLocks();
@@ -211,5 +217,5 @@ internal interface IVaultService
     bool UnlockEntry(LockEntry entry);
 
     /// <summary>解除全部锁，返回成功数。</summary>
-    int UnlockAllLocked(out int failed, IProgress<string>? progress = null);
+    int UnlockAllLocked(out int failed, IProgress<string>? progress = null, CancellationToken ct = default);
 }

@@ -21,6 +21,8 @@ internal static class UiReviewRegressionTests
             TestListAnchorFocusAndFormats(svc, root, check);
             TestHideCancellationSignal(svc, root, check);
             TestRefreshNonBlockingWhileLocked(svc, check);
+            TestQ12ThresholdTransition(root, check);
+            TestQ10HealthRepairRefresh(root, check);
             TestSearchPerformance5000(root, check);
         }
         finally
@@ -332,6 +334,354 @@ internal static class UiReviewRegressionTests
         holder.Wait(2000);
     }
 
+    /// <summary>Q12：真实句柄下 199→200→201→200→0→201 行模式切换不抛异常，选中身份不串行。</summary>
+    private static void TestQ12ThresholdTransition(string root, Action<string, bool> check)
+    {
+        string oldData = Environment.GetEnvironmentVariable("FOLDERVAULT_DATA") ?? "";
+        string? oldVault = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
+        string data = Path.Combine(root, "q12-data");
+        string vault = Path.Combine(root, "q12-vault");
+        Directory.CreateDirectory(data);
+        Directory.CreateDirectory(vault);
+        Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", data);
+        Environment.SetEnvironmentVariable("FOLDERVAULT_VAULTROOT", vault);
+        AppPaths.SetCustomRoot("", null);
+
+        MainForm? form = null;
+        try
+        {
+            var svc = VaultService.Create("Q12-Threshold-Pass1");
+            var baseItems = new List<VaultItem>(201);
+            for (int i = 0; i < 201; i++)
+            {
+                baseItems.Add(new VaultItem
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    Name = "q12-" + i.ToString("D3") + ".bin",
+                    OriginalPath = Path.Combine(root, "q12-orig", "q12-" + i.ToString("D3") + ".bin"),
+                    ContainerPath = Path.Combine(vault, "q12-" + i.ToString("D3") + ".fv"),
+                    Size = 1024 + i,
+                    HiddenAt = DateTime.Now.AddMinutes(-i),
+                    Note = ""
+                });
+            }
+            Store.SaveIndexSnapshot(baseItems.Take(199).ToList(), svc.EncKey, svc.MacKey);
+            svc.ApplyIndexSnapshot(Store.LoadIndex(svc.EncKey, svc.MacKey));
+
+            form = new MainForm(svc);
+            form.CreateControl();
+            var list = GetField<ListView>(form, "_list");
+            var handle = list.Handle;
+            // 等构造时的后台刷新结束，避免其旧快照与测试的同步切换交错（生产路径由刷新请求序号保护）
+            var waitInit = Stopwatch.StartNew();
+            while (GetField<bool>(form, "_manualRefreshRunning") && waitInit.ElapsedMilliseconds < 5000)
+            {
+                Application.DoEvents();
+                Thread.Sleep(10);
+            }
+            var timer = GetField<System.Windows.Forms.Timer>(form, "_searchTimer");
+            timer.Stop();
+            var invokeRefresh = typeof(MainForm).GetMethod("RefreshList", BindingFlags.Instance | BindingFlags.NonPublic,
+                null, new[] { typeof(bool) }, null)!;
+            var getMainRows = typeof(MainForm).GetMethod("SelectedMainRows", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+            string currentKey = "";
+            bool allOk = true;
+            string failDetail = "";
+
+            void AssertState(int expectedCount, int expectedSelected, string stage)
+            {
+                bool virtualExpected = expectedCount > 200;
+                int actualCount = list.VirtualMode ? list.VirtualListSize : list.Items.Count;
+                var rows = ((System.Collections.IEnumerable)getMainRows.Invoke(form, null)!).Cast<MainRow>().ToList();
+                bool countOk = actualCount == expectedCount && list.VirtualMode == virtualExpected;
+                bool selOk = rows.Count == expectedSelected &&
+                    (expectedSelected == 0 || rows[0].Key == currentKey);
+                if (!countOk || !selOk)
+                {
+                    allOk = false;
+                    failDetail += $" [{stage}: count={actualCount}/{expectedCount} virtual={list.VirtualMode}/{virtualExpected} sel={rows.Count}/{expectedSelected}]";
+                }
+            }
+
+            void SetCount(int n, int selectIndex)
+            {
+                Store.SaveIndexSnapshot(baseItems.Take(n).ToList(), svc.EncKey, svc.MacKey);
+                // Q12 场景通过真实磁盘重载刷新，模拟用户增加/删除条目后返回主窗口
+                invokeRefresh.Invoke(form, new object[] { true });
+                Application.DoEvents();
+                if (selectIndex >= 0 && n > selectIndex)
+                {
+                    // 先清空旧选择再选中指定行
+                    foreach (int idx in list.SelectedIndices.Cast<int>().ToArray())
+                        if (idx >= 0 && idx < n) list.Items[idx].Selected = false;
+                    list.Items[selectIndex].Selected = true;
+                    currentKey = ((VaultItem)list.Items[selectIndex].Tag!).Id;
+                    currentKey = "v:" + currentKey;
+                }
+            }
+
+            try
+            {
+                invokeRefresh.Invoke(form, new object[] { true });
+                list.Items[50].Selected = true;
+                currentKey = ((VaultItem)list.Items[50].Tag!).Id;
+                currentKey = "v:" + currentKey;
+                AssertState(199, 1, "初始199");
+
+                SetCount(200, -1);
+                AssertState(200, 1, "199→200");
+                SetCount(201, -1);
+                AssertState(201, 1, "200→201");
+                // 201 行虚拟模式下再选中两项，切回 200 普通模式后原选中 Key 仍需保留在原条目上
+                list.Items[120].Selected = true;
+                SetCount(200, -1);
+                AssertState(200, 2, "201→200");
+                SetCount(0, -1);
+                AssertState(0, 0, "200→0");
+                SetCount(201, 60);
+                AssertState(201, 1, "0→201");
+            }
+            catch (Exception ex)
+            {
+                allOk = false;
+                failDetail += " 异常=" + ex.GetType().Name + ":" + ex.Message +
+                              (ex.InnerException != null ? " 内层=" + ex.InnerException.GetType().Name + ":" + ex.InnerException.Message : "");
+            }
+            check("Q12 真实句柄下 199→200→201→200→0→201 切换无异常且选中身份保持" + failDetail, allOk);
+        }
+        finally
+        {
+            form?.Close();
+            form?.Dispose();
+            Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", oldData);
+            Environment.SetEnvironmentVariable("FOLDERVAULT_VAULTROOT", oldVault);
+            AppPaths.ReloadCustomRoot();
+        }
+    }
+
+    /// <summary>Q10：模拟健康页补回缺失容器并修正一条路径后，主列表无需 F5 即刷新数量、路径与告警。</summary>
+    private static void TestQ10HealthRepairRefresh(string root, Action<string, bool> check)
+    {
+        string oldData = Environment.GetEnvironmentVariable("FOLDERVAULT_DATA") ?? "";
+        string? oldVault = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
+        string data = Path.Combine(root, "q10-data");
+        string vault = Path.Combine(root, "q10-vault");
+        Directory.CreateDirectory(data);
+        Directory.CreateDirectory(vault);
+        Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", data);
+        Environment.SetEnvironmentVariable("FOLDERVAULT_VAULTROOT", vault);
+        AppPaths.SetCustomRoot("", null);
+
+        MainForm? form = null;
+        try
+        {
+            var svc = VaultService.Create("Q10-Health-Pass1");
+            var srcA = Path.Combine(root, "q10-src-a.txt");
+            var srcB = Path.Combine(root, "q10-src-b.txt");
+            File.WriteAllText(srcA, "q10-alpha");
+            File.WriteAllText(srcB, "q10-beta");
+            var ha = svc.Hide(srcA);
+            var hb = svc.Hide(srcB);
+            check("Q10 前置：两条样本隐藏并进入索引",
+                ha.Ok && hb.Ok && svc.Items.Count == 2 &&
+                svc.Items.Any(i => i.Name == "q10-src-a.txt") && svc.Items.Any(i => i.Name == "q10-src-b.txt"));
+            var itemA = svc.Items.Single(i => i.Name == "q10-src-a.txt");
+            string contA = itemA.ContainerPath;
+            string contB = svc.Items.Single(i => i.Name == "q10-src-b.txt").ContainerPath;
+
+            form = new MainForm(svc);
+            form.CreateControl();
+            var formHandle = form.Handle; // 确保后台探测完成后可 BeginInvoke 回 UI 线程
+            var waitInit = Stopwatch.StartNew();
+            while (GetField<bool>(form, "_manualRefreshRunning") && waitInit.ElapsedMilliseconds < 5000)
+            {
+                Application.DoEvents();
+                Thread.Sleep(10);
+            }
+            var list = GetField<ListView>(form, "_list");
+            var handle = list.Handle;
+            var invokeRefresh = typeof(MainForm).GetMethod("RefreshList", BindingFlags.Instance | BindingFlags.NonPublic,
+                null, new[] { typeof(bool) }, null)!;
+            var scheduleProbe = typeof(MainForm).GetMethod("ScheduleContainerPresenceProbe",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var presence = GetField<Dictionary<string, bool>>(form, "_containerPresence");
+
+            void Pump(Func<bool> cond, int timeoutMs = 6000)
+            {
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < timeoutMs)
+                {
+                    Application.DoEvents();
+                    if (cond()) return;
+                    Thread.Sleep(10);
+                }
+                Application.DoEvents();
+            }
+
+            invokeRefresh.Invoke(form, new object[] { true });
+            scheduleProbe.Invoke(form, null);
+            Pump(() => presence.Count >= 2 && presence.Values.All(v => v));
+            bool initialOk = presence.TryGetValue(contA, out bool pa0) && pa0 &&
+                             presence.TryGetValue(contB, out bool pb0) && pb0 &&
+                             list.Items.Count == 2;
+            if (!initialOk)
+                Console.WriteLine($"  [Q10 diag] presenceCount={presence.Count} keys='{string.Join(",", presence.Keys)}' " +
+                                  $"contA exists={File.Exists(contA)} contB exists={File.Exists(contB)} listCount={list.Items.Count} " +
+                                  $"manualRefresh={GetField<bool>(form, "_manualRefreshRunning")}");
+            check("Q10 初始主列表两条路径均显示在位", initialOk);
+
+            // 1) 模拟容器缺失（移走 B），核对主界面出现缺失告警，健康报告给出 warn
+            string bBackup = contB + ".bak";
+            File.Move(contB, bBackup);
+            invokeRefresh.Invoke(form, new object[] { true });
+            scheduleProbe.Invoke(form, null);
+            Pump(() => presence.TryGetValue(contB, out bool pb) && !pb);
+            bool missingShown = presence.TryGetValue(contB, out bool pb1) && !pb1 &&
+                list.Items.Cast<ListViewItem>().Any(r => r.Tag is VaultItem it && it.Name == "q10-src-b.txt" &&
+                    r.SubItems.Cast<ListViewItem.ListViewSubItem>().Any(s => s.Text.Contains("[容器缺失]", StringComparison.Ordinal)));
+            var reportBefore = svc.RunHealthCheck(true, null, CancellationToken.None);
+            bool reportWarn = reportBefore.Items.Any(i => i.Key == "container" && i.Status == "warn" &&
+                                                           i.Detail.Contains("找不到容器", StringComparison.Ordinal));
+            check("Q10 缺失容器时主列表标出[容器缺失]且健康报告为提醒", missingShown && reportWarn);
+
+            // 2) 模拟健康页修复：B 放回原处；“修正一条”把索引里 A 的容器路径改成过期路径（实际容器仍在原位），
+//    由健康页等价重建按 ID 找回并修正路径
+            File.Move(bBackup, contB);
+            string staleA = Path.Combine(Path.GetDirectoryName(contA)!, "stale-missing", Path.GetFileName(contA));
+            // 刷新/健康检查后 svc.Items 中的对象可能已重建，重新取当前会话里的条目再改路径
+            var currentA = svc.Items.Single(i => i.Name == "q10-src-a.txt");
+            currentA.ContainerPath = staleA;
+            Store.SaveIndexSnapshot(svc.Items.ToList(), svc.EncKey, svc.MacKey);
+            svc.ApplyIndexSnapshot(Store.LoadIndex(svc.EncKey, svc.MacKey));
+            var rr = svc.RebuildFromContainers(null, CancellationToken.None);
+            bool rebuildOk = rr.Persisted && rr.PathCorrected == 1 && rr.Added == 0;
+            if (!rebuildOk)
+                Console.WriteLine($"  [Q10 diag] rebuild persisted={rr.Persisted} scanned={rr.Scanned} added={rr.Added} " +
+                                  $"pathCorrected={rr.PathCorrected} skipped={rr.Skipped} incomplete={rr.Incomplete} " +
+                                  $"ambiguous={rr.AmbiguousPaths} items={svc.Items.Count} contAExists={File.Exists(contA)} " +
+                                  $"offlineKnown={rr.OfflineKnownItems} tempUnavail={rr.TemporarilyUnavailable} " +
+                                  $"missingProt={rr.MissingProtected} unreadableDirs={rr.UnreadableDirectories} " +
+                                  $"foreign={rr.Foreign} corrupt={rr.Corrupt}");
+            check("Q10 前置：健康页等价重建补回路径修正 1 条", rebuildOk);
+
+            // 模拟关闭健康窗口返回 true：主窗体自行失效缓存并后台重查路径，无需 F5
+            form.RefreshAfterHealthRepairForTest();
+            Pump(() => presence.TryGetValue(contA, out bool paNew) && paNew &&
+                       presence.TryGetValue(contB, out bool pbNew) && pbNew && !presence.ContainsKey(staleA));
+            bool finalOk = presence.TryGetValue(contA, out bool paF) && paF &&
+                           presence.TryGetValue(contB, out bool pbF) && pbF && !presence.ContainsKey(staleA) &&
+                           svc.Items.Count == 2 && svc.Items.Any(i => i.ContainerPath == contA) &&
+                           list.Items.Count == 2 &&
+                           !list.Items.Cast<ListViewItem>().Any(r => r.SubItems.Cast<ListViewItem.ListViewSubItem>()
+                               .Any(s => s.Text.Contains("[容器缺失]", StringComparison.Ordinal))) &&
+                           GetField<Label>(form, "_listSummary").Text.Contains("共 2 项", StringComparison.Ordinal) &&
+                           GetField<ToolStripStatusLabel>(form, "_statusLabel").Text.Contains("显示 2 项", StringComparison.Ordinal);
+            check("Q10 健康检查修复后主列表数量/路径/告警无需 F5 即正确", finalOk);
+        }
+        finally
+        {
+            form?.Close();
+            form?.Dispose();
+            Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", oldData);
+            Environment.SetEnvironmentVariable("FOLDERVAULT_VAULTROOT", oldVault);
+            AppPaths.ReloadCustomRoot();
+        }
+    }
+
+    /// <summary>P-B：0/20/100/300/1000 选中项排序，核对稳定 Key、焦点、工具栏与一次批量统计。</summary>
+    private static void TestMultiSelectSortPerformance(MainForm form, ListView vlist,
+        MethodInfo invokeRefresh, Action<string, bool> check)
+    {
+        var getMainRows = typeof(MainForm).GetMethod("SelectedMainRows", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var keyOf = typeof(MainForm).GetMethod("KeyOf", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var selLabel = GetField<ToolStripStatusLabel>(form, "_selLabel");
+        var openBtn = GetField<Button>(form, "_openButton");
+        var deleteBtn = GetField<Button>(form, "_deleteButton");
+        var releaseBtn = GetField<Button>(form, "_releaseButton");
+
+        List<string> CurrentKeys()
+        {
+            var rows = (System.Collections.IEnumerable)getMainRows.Invoke(form, null)!;
+            var keys = new List<string>();
+            foreach (MainRow r in rows) keys.Add(r.Key);
+            keys.Sort(StringComparer.Ordinal);
+            return keys;
+        }
+
+        int[] levels = { 0, 20, 100, 300, 1000 };
+        bool allOk = true;
+        foreach (int want in levels)
+        {
+            // 清空现有选择（含上一个场景残留），不经过界面刷新
+            foreach (int idx in vlist.SelectedIndices.Cast<int>().ToArray())
+                if (idx >= 0 && idx < vlist.VirtualListSize) vlist.Items[idx].Selected = false;
+            Application.DoEvents();
+
+            if (want > 0)
+            {
+                int step = Math.Max(1, 5000 / want);
+                for (int i = 0; i < want; i++)
+                {
+                    int idx = Math.Min(4999, i * step);
+                    vlist.Items[idx].Selected = true;
+                    if (i == want / 2)
+                    {
+                        vlist.Items[idx].Focused = true;
+                    }
+                }
+            }
+            Application.DoEvents();
+            var before = CurrentKeys();
+            bool beforeCountOk = before.Count == want;
+            // 无论是否选中，都记录当前焦点 Key，排序后应仍锚定在同一行
+            string? focusKey = vlist.FocusedItem == null
+                ? null : (string?)keyOf.Invoke(null, new object?[] { vlist.FocusedItem });
+
+            // 交替按大小/名称排序并反转方向，测一次完整同步排序+选中恢复
+            SetField(form, "_sortKey", (levels.ToList().IndexOf(want) % 2 == 0) ? "size" : "name");
+            SetField(form, "_sortAsc", levels.ToList().IndexOf(want) % 2 == 1);
+            int eventsBefore = MainForm.SelectionChangedEventsForTest;
+            int updatesBefore = MainForm.SelectionStatusUpdatesForTest;
+            var sw = Stopwatch.StartNew();
+            invokeRefresh.Invoke(form, new object[] { false });
+            sw.Stop();
+            Application.DoEvents();
+            int events = MainForm.SelectionChangedEventsForTest - eventsBefore;
+            int updates = MainForm.SelectionStatusUpdatesForTest - updatesBefore;
+
+            var after = CurrentKeys();
+            bool keysSame = before.SequenceEqual(after, StringComparer.Ordinal);
+            string? afterFocus = vlist.FocusedItem == null ? null
+                : (string?)keyOf.Invoke(null, new object?[] { vlist.FocusedItem });
+            bool focusSame = focusKey == afterFocus;
+            // 测试窗体未 Show，ToolStripItem.Visible 始终为 false；以文案/按钮状态为准
+            bool uiOk = want == 0
+                ? selLabel.Text.Length == 0 && !openBtn.Enabled && !deleteBtn.Enabled
+                : (selLabel.Text == $"已选 {want} 项" && !openBtn.Enabled &&
+                   deleteBtn.Enabled && releaseBtn.Enabled && releaseBtn.Text == "恢复原位");
+            bool oneBatchUpdate = updates == 1;
+            // 事件计数包含原生控件在恢复期间触发的通知（已被屏蔽为只计数），记录并限制在每选中项一次以内
+            bool eventBoundOk = events <= want + 2;
+            bool ok = beforeCountOk && keysSame && focusSame && uiOk && oneBatchUpdate && eventBoundOk;
+            if (!ok) allOk = false;
+            Console.WriteLine($"  [PERF-SELECT-SORT] 选中={want,4} 排序={sw.Elapsed.TotalMilliseconds,7:F2}ms " +
+                              $"SelectedIndexChanged={events,4} 状态刷新={updates} Key一致={keysSame} 焦点一致={focusSame} 工具栏={uiOk}");
+            if (!ok)
+                Console.WriteLine($"    [P-B diag] want={want} beforeCountOk={beforeCountOk} keysSame={keysSame} focusSame={focusSame} " +
+                                  $"selVisible={selLabel.Visible} selText='{selLabel.Text}' open={openBtn.Enabled} del={deleteBtn.Enabled} " +
+                                  $"release={releaseBtn.Enabled}/'{releaseBtn.Text}' updates={updates} events={events} afterFocus={afterFocus}");
+            check($"P-B 选中 {want} 项排序后 Key/焦点/工具栏一致且状态只刷新一次",
+                beforeCountOk && keysSame && focusSame && uiOk && oneBatchUpdate);
+            // 复测报告只对 0/20/100/300 档设定 ≤100ms 目标；1,000 档记录实测值，避免用超长列表掩盖 O(n²)
+            if (want <= 300)
+                check($"P-B 选中 {want} 项排序 UI 阻塞 ≤ 100ms", sw.Elapsed.TotalMilliseconds <= 100);
+            else
+                Console.WriteLine($"  [PERF-SELECT-SORT] 1,000 档实测 {sw.Elapsed.TotalMilliseconds:F2}ms（报告要求仅为记录）");
+        }
+        Console.WriteLine($"  [PERF-SELECT-SORT] 全部档位={(allOk ? "通过" : "存在异常")}");
+    }
+
     private static void TestSearchPerformance5000(string root, Action<string, bool> check)
     {
         string oldData = Environment.GetEnvironmentVariable("FOLDERVAULT_DATA") ?? "";
@@ -414,45 +764,64 @@ internal static class UiReviewRegressionTests
             MeasureScenario("部分匹配", "sample-01"); // 约 1100 项
             MeasureScenario("零匹配", "zz-no-such-token");
 
-            // 从有结果切到零匹配的真实按键→防抖→界面更新完成全链路（不只做重复刷新）
+            // Q21：每轮先断言搜索确实完成、结果数与状态栏正确，超时/未完成单独判失败，再纳入时延统计
+            var vlist = GetField<ListView>(form, "_list");
+            var statusLabel = GetField<ToolStripStatusLabel>(form, "_statusLabel");
             var e2e = new List<double>();
-            string[] queries = { "sample-000", "sample-", "zz-no-such-token" };
-            foreach (string q in queries)
+            var queryExpected = new (string Query, int Expected)[]
+            {
+                ("sample-000", 100),
+                ("sample-", 5000),
+                ("zz-no-such-token", 0)
+            };
+            bool allQueriesCompleted = true;
+            var badQueries = new List<string>();
+            void RunSearchQuery(string q, int expected)
             {
                 var sw = Stopwatch.StartNew();
                 search.Text = q; // 触发 OnSearchChanged 重启 160ms 防抖
-                while (timer.Enabled || form.RenderedSearchForTest != q)
+                while (sw.ElapsedMilliseconds < 5000)
                 {
                     Application.DoEvents();
-                    if (sw.ElapsedMilliseconds > 5000) break;
+                    if (!timer.Enabled && form.RenderedSearchForTest == q) break;
+                    Thread.Sleep(2);
                 }
                 sw.Stop();
-                e2e.Add(sw.Elapsed.TotalMilliseconds);
-            }
-            // 额外多测几轮交替词拿 P95
-            for (int i = 0; i < 27; i++)
-            {
-                string q = queries[i % queries.Length];
-                var sw = Stopwatch.StartNew();
-                search.Text = q;
-                while (timer.Enabled || form.RenderedSearchForTest != q)
+                bool finalState = !timer.Enabled && form.RenderedSearchForTest == q;
+                int actual = vlist.VirtualMode ? vlist.VirtualListSize : vlist.Items.Count;
+                bool resultOk = finalState && actual == expected &&
+                                statusLabel.Text.Contains($"显示 {expected} 项", StringComparison.Ordinal);
+                if (resultOk) e2e.Add(sw.Elapsed.TotalMilliseconds);
+                else
                 {
-                    Application.DoEvents();
-                    if (sw.ElapsedMilliseconds > 5000) break;
+                    allQueriesCompleted = false;
+                    badQueries.Add($"{q}: done={finalState}, rows={actual}/{expected}, status='{statusLabel.Text}'");
                 }
-                e2e.Add(sw.Elapsed.TotalMilliseconds);
             }
-            e2e.Sort();
-            double e2eP50 = e2e[e2e.Count / 2];
-            double e2eP95 = e2e[(int)Math.Ceiling(e2e.Count * 0.95) - 1];
-            Console.WriteLine($"  [PERF-SEARCH-E2E] 交替全/部分/零匹配 30 次（含 160ms 防抖）：avg={e2e.Average():F2}ms P50={e2eP50:F2}ms P95={e2eP95:F2}ms max={e2e[^1]:F2}ms");
-            check("F04 搜索输入到界面更新完成（含防抖）P95 ≤ 300ms", e2eP95 <= 300);
+            for (int i = 0; i < 30; i++)
+            {
+                var (q, expected) = queryExpected[i % queryExpected.Length];
+                RunSearchQuery(q, expected);
+            }
+            check($"Q21 30 次交替搜索均在 5 秒内完成且结果数/最终状态正确 {(badQueries.Count == 0 ? "" : string.Join(" | ", badQueries))}",
+                allQueriesCompleted && e2e.Count == 30);
+            if (e2e.Count == 30)
+            {
+                e2e.Sort();
+                double e2eP50 = e2e[e2e.Count / 2];
+                double e2eP95 = e2e[(int)Math.Ceiling(e2e.Count * 0.95) - 1];
+                Console.WriteLine($"  [PERF-SEARCH-E2E] 交替全/部分/零匹配 30 次（含 160ms 防抖）：avg={e2e.Average():F2}ms P50={e2eP50:F2}ms P95={e2eP95:F2}ms max={e2e[^1]:F2}ms");
+                check("F04 搜索输入到界面更新完成（含防抖）P95 ≤ 300ms", e2eP95 <= 300);
+            }
+            else
+            {
+                check("F04 搜索输入到界面更新完成（含防抖）P95 ≤ 300ms", false);
+            }
 
             // 大列表 VirtualMode 下多选、焦点、TopItem 锚点在排序后仍保持，且全链路可选中方法不触碰 SelectedItems 异常
             search.Text = "";
             timer.Stop();
             invokeRefresh.Invoke(form, new object[] { false });
-            var vlist = GetField<ListView>(form, "_list");
             check("F04 5000 行启用 VirtualMode", vlist.VirtualMode && vlist.VirtualListSize == 5000);
             vlist.Items[10].Selected = true;
             vlist.Items[50].Selected = true;
@@ -473,6 +842,8 @@ internal static class UiReviewRegressionTests
                 string.Equals(((VaultItem)vlist.FocusedItem.Tag!).Id, vFocus, StringComparison.Ordinal) &&
                 vlist.TopItem != null && string.Equals(((VaultItem)vlist.TopItem.Tag!).Id, vTop, StringComparison.Ordinal) &&
                 swSort.ElapsedMilliseconds < 100);
+
+            TestMultiSelectSortPerformance(form, vlist, invokeRefresh, check);
         }
         finally
         {

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 
 namespace FolderVault;
 
@@ -8,10 +9,115 @@ internal sealed partial class VaultService
 #if FOLDERVAULT_TESTHOOK
     public static Action<string>? RebuildDirectoryHook = null;
     public static Action<int>? RebuildScannedHook = null;
+    /// <summary>Q16：模拟目录/卷状态探测（true=存在，false=确认不存在，null=暂不可判定）。</summary>
+    public static Func<string, VaultDirPresence?>? VaultDirProbeHook = null;
 #endif
+
+    /// <summary>Q16：已知保险箱目录的三态，用于区分"真的没有"与"暂时无法确认"。</summary>
+    internal enum VaultDirPresence { Present, ConfirmedAbsent, Indeterminate }
+
+    private static VaultDirPresence ProbeVaultDirectory(string path, out string reason)
+    {
+        reason = "";
+#if FOLDERVAULT_TESTHOOK
+        if (VaultDirProbeHook != null)
+        {
+            var simulated = VaultDirProbeHook(path);
+            if (simulated.HasValue)
+            {
+                if (simulated.Value == VaultDirPresence.Indeterminate) reason = "模拟目录状态暂不可判定";
+                return simulated.Value;
+            }
+        }
+#endif
+        try
+        {
+            if (VaultDirProbeRaw(path, out reason)) return VaultDirPresence.Present;
+            if (reason.Length > 0) return VaultDirPresence.Indeterminate;
+            return VaultDirPresence.ConfirmedAbsent;
+        }
+        catch (Exception ex)
+        {
+            reason = "检查目录失败：" + ex.Message;
+            return VaultDirPresence.Indeterminate;
+        }
+    }
+
+    /// <summary>返回 true=确认存在；false 时 reason 非空=不可判定，reason 空=确认不存在。</summary>
+    private static bool VaultDirProbeRaw(string path, out string reason)
+    {
+        reason = "";
+        if (Directory.Exists(path)) return true;
+        string root = Path.GetPathRoot(path) ?? "";
+        if (root.Length == 0) { reason = "无法识别所在卷"; return false; }
+        try
+        {
+            if (!new DriveInfo(root).IsReady)
+            {
+                reason = "所在磁盘当前不可用（" + root + "）";
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            reason = "无法查询卷状态（" + root + "）：" + ex.Message;
+            return false;
+        }
+        try
+        {
+            File.GetAttributes(path); // 不存在时抛 FileNotFound / DirectoryNotFound；权限等异常属于不可判定
+            return true;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        catch (Exception ex)
+        {
+            reason = "无法确认目录状态：" + ex.Message;
+            return false;
+        }
+    }
+
+    private static bool IsTransientReadFailure(Exception ex) =>
+        ex is UnauthorizedAccessException ||
+        (ex is IOException && ex is not FileNotFoundException && ex is not DirectoryNotFoundException);
+
+    /// <summary>已知的保险箱根位置：当前/历史自定义根、配置记录过的根与卷。</summary>
+    private static List<string> CollectKnownVaultRoots(VaultConfig? cfg)
+    {
+        var roots = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(string? r)
+        {
+            if (string.IsNullOrWhiteSpace(r)) return;
+            string full;
+            try { full = Path.GetFullPath(r); } catch { return; }
+            if (seen.Add(full)) roots.Add(full);
+        }
+        Add(AppPaths.CustomRoot);
+        foreach (var h in AppPaths.RootHistory) Add(h);
+        Add(cfg?.VaultRoot);
+        if (cfg?.VaultRoots != null) foreach (var h in cfg.VaultRoots) Add(h);
+        if (cfg?.KnownVolumes != null) foreach (var v in cfg.KnownVolumes) Add(v);
+        // 所有就绪的本地卷（与枚举范围一致）：未使用的空卷目录不存在属于“确认不存在”，不会误报
+        try
+        {
+            foreach (var d in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    if (!d.IsReady) continue;
+                    if (d.DriveType is DriveType.Network or DriveType.NoRootDirectory) continue;
+                    Add(d.RootDirectory.FullName);
+                }
+                catch (Exception) { }
+            }
+        }
+        catch (Exception) { }
+        return roots;
+    }
     // ---------- 重建 ----------
 
-    /// <summary>索引丢失时的兜底：扫描各固定磁盘的保险箱目录，从容器头重建记录。</summary>
+/// <summary>索引丢失时的兜底：扫描各固定磁盘的保险箱目录，从容器头重建记录。</summary>
     public RebuildResult RebuildFromContainers(IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
@@ -26,28 +132,79 @@ internal sealed partial class VaultService
             var cfg = LoadConfigWithLedger();
             bool cfgChanged = false;
 
+            // Q07：旧实例解锁时缓存的“缺失/损坏”标志可能已过期。全局锁内重新检查盘上索引：
+            // 若另一实例已完成重建/修复，直接采用最新磁盘状态作为基线，绝不用旧快照整份覆盖。
+            if (IndexMissing || IndexDamaged)
+            {
+                bool filesNow = File.Exists(AppPaths.IndexFile) || File.Exists(AppPaths.IndexBackup);
+                if (filesNow)
+                {
+                    try
+                    {
+                        var diskNow = Store.LoadIndex(EncKey, MacKey);
+                        ApplyItemsInPlace(diskNow);
+                        IndexMissing = false;
+                        IndexDamaged = false;
+                        _forceIndexRewrite = false;
+                        Audit.Log("rebuild", "adopt-disk-index");
+                    }
+                    catch (Exception) { /* 仍不可读：保持缺失/损坏状态，按完整重建处理 */ }
+                }
+            }
             if (!IndexMissing && !IndexDamaged) MergeDiskIndexForRewrite();
-            // O(1) 查重字典（F03）与按 ID 分组的扫描结果
-            var byId = new Dictionary<string, VaultItem>(StringComparer.OrdinalIgnoreCase);
-            foreach (var it in Items) byId[it.Id] = it;
-            var foundById = new Dictionary<string, List<(string Path, ContainerReadResult Read, bool Protected)>>(StringComparer.OrdinalIgnoreCase);
+
+            // Q07：记录提交前基线（磁盘冷读快照）。提交时再次核对，不一致说明其他实例已修改，必须中止而非覆盖。
+            string baselineSignature;
+            bool baselineReadable;
+            try
+            {
+                var diskBaseline = Store.LoadIndex(EncKey, MacKey);
+                baselineSignature = IndexSignature(diskBaseline);
+                baselineReadable = true;
+            }
+            catch (Exception)
+            {
+                baselineSignature = "";
+                baselineReadable = false;
+            }
+
+            // Q16：已知目录/卷先三态探测：无法判定就视为不完整，绝不当作“不存在”静默跳过
+            var indeterminate = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var root in CollectKnownVaultRoots(cfg))
+            {
+                foreach (var scope in ScopesUnderRoot(root))
+                {
+                    if (indeterminate.Contains(scope.Path)) continue;
+                    if (ProbeVaultDirectory(scope.Path, out string reason) == VaultDirPresence.Indeterminate)
+                    {
+                        indeterminate.Add(scope.Path);
+                        r.UnreadableDirectories++;
+                        Audit.Log("rebuild", "known-dir-indeterminate");
+                        progress?.Report("无法确认保险箱目录状态：" + scope.Path + "（" + reason + "）");
+                    }
+                }
+            }
+
+            // 按 ID 分组的扫描结果（F03；P-D：只保存候选所需字段，不再额外持有 byId 大字典）
+            var foundById = new Dictionary<string, List<RebuildCandidate>>(StringComparer.OrdinalIgnoreCase);
 
             void CollectFound(string path, ContainerReadResult read, bool protectedItem)
             {
                 string id = read.Meta!.Id;
                 if (!foundById.TryGetValue(id, out var list))
                 {
-                    list = new List<(string, ContainerReadResult, bool)>();
+                    list = new List<RebuildCandidate>();
                     foundById[id] = list;
                 }
                 // 同一路径去重，不同目录副本分别保留供唯一性判断
                 if (!list.Any(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase)))
-                    list.Add((path, read, protectedItem));
+                    list.Add(new RebuildCandidate(path, read, protectedItem));
             }
 
             foreach (var scope in EnumerateVaultDirScopes(true))
             {
                 ct.ThrowIfCancellationRequested();
+                if (indeterminate.Contains(scope.Path)) continue; // 上面已计入不完整
                 if (!Directory.Exists(scope.Path)) continue;
 
                 IEnumerator<string>? enumerator = null;
@@ -101,6 +258,15 @@ internal sealed partial class VaultService
                         ContainerReadResult read;
                         try { read = ContainerMeta.ReadBest(f, EncKey, MacKey, ct); }
                         catch (OperationCanceledException) { throw; } // I05：取消绝不能计为损坏
+                        catch (FileNotFoundException) { r.OfflineKnownItems++; Audit.Log("rebuild", "container-vanished"); continue; }
+                        catch (DirectoryNotFoundException) { r.OfflineKnownItems++; Audit.Log("rebuild", "container-vanished"); continue; }
+                        catch (Exception ex) when (IsTransientReadFailure(ex))
+                        {
+                            // Q05：占用/权限等暂时读不到 ≠ 确认损坏；扫描不完整，仅可预览
+                            r.TemporarilyUnavailable++;
+                            Audit.Log("rebuild", "container-busy");
+                            continue;
+                        }
                         catch (Exception)
                         {
                             r.Corrupt++;
@@ -137,6 +303,12 @@ internal sealed partial class VaultService
                     ContainerReadResult read;
                     try { read = ContainerMeta.ReadBest(entry.Path, EncKey, MacKey, ct); }
                     catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) when (IsTransientReadFailure(ex))
+                    {
+                        r.TemporarilyUnavailable++;
+                        Audit.Log("rebuild", "protected-busy");
+                        continue;
+                    }
                     catch (Exception)
                     {
                         r.Corrupt++;
@@ -168,14 +340,35 @@ internal sealed partial class VaultService
                 }
             }
 
-            // I04：只要有目录未能完整枚举，本次扫描结果就不是全量——绝不落盘，也保留 IndexMissing。
-            if (r.UnreadableDirectories > 0)
+            bool offlineNow = HasOfflineKnownVolumes(cfg, out var offline);
+            int knownMissing = Items.Count(it => !string.IsNullOrWhiteSpace(it.ContainerPath) &&
+                                                 !File.Exists(it.ContainerPath) && !foundById.ContainsKey(it.Id));
+            if (knownMissing > r.OfflineKnownItems) r.OfflineKnownItems = knownMissing;
+
+            // I04 + Q05：任何目录/容器未能完整读取或已知文件离线缺失 → 结果不完整，绝不落盘、绝不清除缺失标记。
+            bool incomplete = r.UnreadableDirectories > 0 || r.TemporarilyUnavailable > 0 || r.OfflineKnownItems > 0 ||
+                              r.MissingProtected > 0 || offlineNow;
+            if (incomplete)
             {
+                r.Incomplete = true;
                 r.Persisted = false;
                 result = r;
-                throw new InvalidOperationException(
-                    "有 " + r.UnreadableDirectories + " 个保险箱目录因权限、占用或磁盘 I/O 错误无法读取，扫描结果不完整。" +
-                    "已保留原索引状态（未清空缺失标记、未写入部分结果）。请检查目录权限或接回磁盘后重试。");
+                var reasons = new List<string>();
+                if (r.UnreadableDirectories > 0) reasons.Add(r.UnreadableDirectories + " 个保险箱目录无法读取");
+                if (r.TemporarilyUnavailable > 0) reasons.Add(r.TemporarilyUnavailable + " 个容器被占用或暂时无权限（不等于损坏）");
+                if (r.OfflineKnownItems > 0) reasons.Add(r.OfflineKnownItems + " 个已登记容器当前找不到");
+                if (r.MissingProtected > 0) reasons.Add(r.MissingProtected + " 个 .fvlock 找不到");
+                if (offlineNow) reasons.Add("曾用磁盘当前离线：" + string.Join("、", offline));
+                string detail = string.Join("；", reasons);
+                if (IndexMissing || IndexDamaged)
+                {
+                    throw new InvalidOperationException(
+                        "本次扫描不完整（" + detail + "），没有足够依据完成全量重建。\n" +
+                        "已保留原索引状态（未清空缺失标记、未写入部分结果）。请解除占用、接回磁盘或恢复访问后重试；" +
+                        "如确有文件永久丢失，请先确认其内容后再决定如何处理对应登记。");
+                }
+                Audit.Log("rebuild", "incomplete-preview");
+                return; // 只产生预览计数，不改索引、不清缺失标志
             }
 
             // 在副本列表上合并结果：全部确认无误后一次原子提交，取消/失败不会在会话里留幽灵记录。
@@ -192,40 +385,61 @@ internal sealed partial class VaultService
             {
                 ct.ThrowIfCancellationRequested();
                 var candidates = kv.Value;
+                candidates.Sort((a, b) =>
+                {
+                    int pa = RebuildPathPriority(a.Path), pb = RebuildPathPriority(b.Path);
+                    return pa != pb ? pa.CompareTo(pb) : StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path);
+                });
+                bool identical = AllCandidatesIdentical(candidates);
+                var chosen = candidates[0];
+
                 if (!workById.TryGetValue(kv.Key, out var existing))
                 {
-                    var first = candidates[0];
+                    if (candidates.Count > 1 && !identical)
+                    {
+                        // Q06：索引缺失时同 ID 多位置副本内容不一致 → 不擅自选址，全部保留并报告待人工选择
+                        r.AmbiguousPaths++;
+                        r.AmbiguousIds.Add(kv.Key);
+                        r.Skipped += candidates.Count;
+                        continue;
+                    }
+                    var meta = chosen.Read.Meta!;
                     var item = new VaultItem
                     {
-                        Id = first.Read.Meta!.Id,
-                        Name = first.Read.Meta.Name,
-                        OriginalPath = first.Read.Meta.OriginalPath,
-                        IsDirectory = first.Read.Meta.IsDirectory,
-                        Size = first.Read.Meta.Size,
-                        HiddenAt = first.Read.Meta.HiddenAt,
-                        ContainerPath = first.Path,
-                        Sha256 = Convert.ToBase64String(first.Read.FullHash),
-                        PayloadSha256 = first.Read.PayloadHash.Length == 32 ? Convert.ToBase64String(first.Read.PayloadHash) : "",
-                        ManifestHash = first.Read.Meta.ManifestHash,
-                        Protected = first.Protected || first.Path.EndsWith(".fvlock", StringComparison.OrdinalIgnoreCase),
+                        Id = meta.Id,
+                        Name = meta.Name,
+                        OriginalPath = meta.OriginalPath,
+                        IsDirectory = meta.IsDirectory,
+                        Size = meta.Size,
+                        HiddenAt = meta.HiddenAt,
+                        ContainerPath = chosen.Path,
+                        Sha256 = Convert.ToBase64String(chosen.Read.FullHash),
+                        PayloadSha256 = chosen.Read.PayloadHash.Length == 32 ? Convert.ToBase64String(chosen.Read.PayloadHash) : "",
+                        ManifestHash = meta.ManifestHash,
+                        Protected = chosen.Protected || chosen.Path.EndsWith(".fvlock", StringComparison.OrdinalIgnoreCase),
                         PendingPath = ""
                     };
                     working.Add(item);
                     workById[item.Id] = item;
                     r.Added++;
-                    if (candidates.Count > 1) r.Skipped += candidates.Count - 1;
+                    if (candidates.Count > 1)
+                    {
+                        r.Skipped += candidates.Count - 1;
+                        r.ConfirmedDuplicates += candidates.Count - 1; // 内容完全一致，按确定优先级选址并报告
+                    }
                 }
                 else if (!File.Exists(existing.ContainerPath) && !string.IsNullOrEmpty(existing.ContainerPath))
                 {
-                    // I06：已存在 ID 的旧路径失效，只在唯一新位置已核实时修正路径；备注原样保留。
+                    // I06：已存在 ID 的旧路径失效，只在唯一新位置已核实时修正路径；多候选一律交人工（保持既有保守规则）
                     if (candidates.Count == 1)
                     {
-                        existing.ContainerPath = candidates[0].Path;
+                        existing.ContainerPath = chosen.Path;
                         r.PathCorrected++;
                     }
                     else
                     {
                         r.AmbiguousPaths++;
+                        r.AmbiguousIds.Add(kv.Key);
                         r.Skipped += candidates.Count;
                     }
                 }
@@ -241,18 +455,34 @@ internal sealed partial class VaultService
                 catch (Exception) { Audit.Log("protected", "ledger-save-fail"); }
             }
 
-            bool offlineNow = HasOfflineKnownVolumes(cfg, out var offline);
-            if (IndexMissing && r.Added == 0 && r.PathCorrected == 0 && (r.MissingProtected > 0 || offlineNow || r.AmbiguousPaths > 0))
+            // Q06：存在待人工选择的冲突时不得宣告完整重建/落盘覆盖
+            if (r.AmbiguousPaths > 0 && (IndexMissing || IndexDamaged))
             {
                 r.Persisted = false;
                 result = r;
-                string extra = offlineNow
-                    ? "以下曾用过的磁盘当前离线：" + string.Join("、", offline)
-                    : r.AmbiguousPaths > 0 ? "存在同 ID 多个候选位置的记录需人工选择。"
-                    : "台账中有 " + r.MissingProtected + " 个 .fvlock 当前找不到。";
                 throw new InvalidOperationException(
-                    "没有足够依据完成全量重建。" + extra +
-                    "\n索引保持缺失状态，请接回磁盘/找回文件或确认多副本后重试，以免旧记录被不完整索引覆盖。");
+                    "有 " + r.AmbiguousPaths + " 条记录存在内容不一致的多个同 ID 副本，保留全部文件待人工选择。" +
+                    "\n索引保持缺失状态，请核对文件后移除重复副本或逐条确认归属再重试。");
+            }
+
+            // Q07：提交前核对磁盘索引基线，若其他实例已更新（例如保存了备注或完成修复）则中止，绝不整份覆盖
+            if (baselineReadable)
+            {
+                List<VaultItem> freshDisk;
+                try { freshDisk = Store.LoadIndex(EncKey, MacKey); }
+                catch (Exception ex)
+                {
+                    r.Persisted = false;
+                    result = r;
+                    throw new InvalidOperationException("提交前无法重新读取磁盘索引，已中止重建并保留原样，请刷新后重试：" + ex.Message, ex);
+                }
+                if (!string.Equals(IndexSignature(freshDisk), baselineSignature, StringComparison.Ordinal))
+                {
+                    r.Persisted = false;
+                    result = r;
+                    throw new InvalidOperationException(
+                        "重建期间索引已被其他 FolderVault 窗口更新（例如保存了备注或完成修复）。已中止本次提交以免覆盖新数据，请刷新列表后重新执行重建。");
+                }
             }
 
             if (r.Added > 0 || r.PathCorrected > 0 || IndexMissing || IndexDamaged || _forceIndexRewrite)
@@ -271,9 +501,58 @@ internal sealed partial class VaultService
             result = r;
             Audit.Log("rebuild", "scanned=" + r.Scanned + "|added=" + r.Added +
                                  "|corrected=" + r.PathCorrected + "|corrupt=" + r.Corrupt + "|foreign=" + r.Foreign +
-                                 "|missing-protected=" + r.MissingProtected);
+                                 "|missing-protected=" + r.MissingProtected + "|ambiguous=" + r.AmbiguousPaths +
+                                 "|duplicates=" + r.ConfirmedDuplicates);
         });
         return result!;
+    }
+
+    private sealed class RebuildCandidate
+    {
+        public string Path { get; }
+        public ContainerReadResult Read { get; }
+        public bool Protected { get; }
+        public RebuildCandidate(string path, ContainerReadResult read, bool protectedItem)
+        {
+            Path = path;
+            Read = read;
+            Protected = protectedItem;
+        }
+    }
+
+    /// <summary>Q06：同 ID 多处副本的确定选址优先级（与枚举顺序无关）：优先当前账户专用目录，其次按路径排序。</summary>
+    private static int RebuildPathPriority(string path)
+    {
+        try
+        {
+            string parent = Path.GetFileName(Path.GetDirectoryName(path) ?? "");
+            return string.Equals(parent, AppPaths.UserVaultDirName, StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+        }
+        catch (Exception) { return 2; }
+    }
+
+    private static bool AllCandidatesIdentical(List<RebuildCandidate> candidates)
+    {
+        var first = candidates[0];
+        for (int i = 1; i < candidates.Count; i++)
+        {
+            var c = candidates[i];
+            if (!c.Read.FullHash.AsSpan().SequenceEqual(first.Read.FullHash)) return false;
+            if (!c.Read.PayloadHash.AsSpan().SequenceEqual(first.Read.PayloadHash)) return false;
+        }
+        return true;
+    }
+
+    private static string IndexSignature(IEnumerable<VaultItem> items)
+    {
+        var sb = new StringBuilder();
+        foreach (var it in items.OrderBy(x => x.Id, StringComparer.OrdinalIgnoreCase))
+        {
+            sb.Append(it.Id).Append('|').Append(it.ContainerPath).Append('|').Append(it.Note).Append('|')
+              .Append(it.OriginalPath).Append('|').Append(it.Name).Append('|').Append(it.Size).Append('|')
+              .Append(it.PendingPath).Append('|').Append(it.HiddenAt.Ticks).Append('\n');
+        }
+        return sb.ToString();
     }
 
     private static VaultItem CloneItem(VaultItem x) => new()
