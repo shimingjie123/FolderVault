@@ -212,10 +212,12 @@ internal static class AppPaths
         {
             // 仅供自动化测试重定向数据目录；正式构建不含此分支，环境变量无法劫持
 #if FOLDERVAULT_TESTHOOK
-            string? custom = Environment.GetEnvironmentVariable("FOLDERVAULT_DATA");
-            if (!string.IsNullOrWhiteSpace(custom)) return custom!;
-#endif
+            // V02：测试构建禁止回退到真实用户数据目录，且数据目录必须位于已批准的隔离根内
+            return TestIsolation.RequireAllowedPath(
+                Environment.GetEnvironmentVariable("FOLDERVAULT_DATA") ?? "", "数据目录(FOLDERVAULT_DATA)");
+#else
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FolderVault");
+#endif
         }
     }
 
@@ -236,7 +238,19 @@ internal static class AppPaths
     public static string UpdateKeyFile => Path.Combine(Root, "update.pub");
     public static string GlobalLockFile => Path.Combine(Root, ".lock");
     public static string IndexLockFile => Path.Combine(Root, ".index.lock");
-    public static string TempRoot => Path.Combine(Path.GetTempPath(), "FolderVault");
+    public static string TempRoot
+    {
+        get
+        {
+#if FOLDERVAULT_TESTHOOK
+            // V02：测试构建的临时明文/保留标记必须落在已批准的隔离临时目录内（TEMP/TMP 重定向）
+            return TestIsolation.RequireAllowedPath(
+                Path.Combine(Path.GetTempPath(), "FolderVault"), "临时目录(TEMP/TMP)");
+#else
+            return Path.Combine(Path.GetTempPath(), "FolderVault");
+#endif
+        }
+    }
     /// <summary>保留标记目录；放在 work 目录之外，避免用户的 keep-open.txt 被误当成标记。</summary>
     public static string KeepDir => Path.Combine(TempRoot, "kept");
     public static string PendingFile => Path.Combine(TempRoot, "pending.json");
@@ -247,13 +261,12 @@ internal static class AppPaths
         if (_customRoot.Length > 0)
             return Path.Combine(_customRoot, UserVaultDirName);
 #if FOLDERVAULT_TESTHOOK
-        // 测试时把所有容器收进隔离目录，避免污染真实磁盘根目录
-        string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
-        if (!string.IsNullOrWhiteSpace(testRoot))
-            return Path.Combine(testRoot!, "vault", UserVaultDirName);
-#endif
+        // V02：测试构建禁止按真实源路径回落到真实磁盘根，必须显式配置隔离保险箱根
+        return Path.Combine(TestVaultRootRequired(), "vault", UserVaultDirName);
+#else
         string root = Path.GetPathRoot(fullPath) ?? throw new IOException("无法识别磁盘根目录。");
         return Path.Combine(root, UserVaultDirName);
+#endif
     }
 
     /// <summary>A-04：2.5.0 及更早版本使用的共用路径；只读兼容，不再写入新容器。</summary>
@@ -262,12 +275,19 @@ internal static class AppPaths
         if (_customRoot.Length > 0)
             return Path.Combine(_customRoot, VaultDirName);
 #if FOLDERVAULT_TESTHOOK
-        string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
-        if (!string.IsNullOrWhiteSpace(testRoot)) return Path.Combine(testRoot!, "vault");
-#endif
+        return Path.Combine(TestVaultRootRequired(), "vault");
+#else
         string root = Path.GetPathRoot(fullPath) ?? throw new IOException("无法识别磁盘根目录。");
         return Path.Combine(root, VaultDirName);
+#endif
     }
+
+#if FOLDERVAULT_TESTHOOK
+    /// <summary>V02：测试构建下必须显式配置并位于隔离根内的测试保险箱根。</summary>
+    private static string TestVaultRootRequired() =>
+        TestIsolation.RequireAllowedPath(
+            Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT") ?? "", "测试保险箱根(FOLDERVAULT_VAULTROOT)");
+#endif
 
     /// <summary>
     /// 可能与某个源路径相关的保险箱目录：自定义根（若配置）、本卷新布局、本卷旧共用目录。
@@ -296,22 +316,21 @@ internal static class AppPaths
     private static string VolumeVaultDirFor(string fullPath)
     {
 #if FOLDERVAULT_TESTHOOK
-        string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
-        if (!string.IsNullOrWhiteSpace(testRoot))
-            return Path.Combine(testRoot!, "vault", UserVaultDirName);
-#endif
+        return Path.Combine(TestVaultRootRequired(), "vault", UserVaultDirName);
+#else
         string root = Path.GetPathRoot(fullPath) ?? throw new IOException("无法识别磁盘根目录。");
         return Path.Combine(root, UserVaultDirName);
+#endif
     }
 
     private static string VolumeLegacyVaultDirFor(string fullPath)
     {
 #if FOLDERVAULT_TESTHOOK
-        string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
-        if (!string.IsNullOrWhiteSpace(testRoot)) return Path.Combine(testRoot!, "vault");
-#endif
+        return Path.Combine(TestVaultRootRequired(), "vault");
+#else
         string root = Path.GetPathRoot(fullPath) ?? throw new IOException("无法识别磁盘根目录。");
         return Path.Combine(root, VaultDirName);
+#endif
     }
 
     /// <summary>某个目录是否是当前账户的保险箱目录（自定义根、新布局或旧共用目录）。</summary>
@@ -992,6 +1011,28 @@ internal static class Store
         catch (Exception) { return -1; }
     }
 
+    /// <summary>
+    /// S2/S3：当前磁盘有效索引代际（主备头部代际取较新者，再与 WAL 末条代际取最大；旧格式读不到头时为 -1）。
+    /// 只读 54 字节头与 WAL 尾，成本低，可用于刷新应用前的"是否仍是最新"核对与提交后记录本会话已应用代际。
+    /// </summary>
+    public static long ReadEffectiveIndexGeneration(byte[] encKey, byte[] macKey)
+    {
+        try
+        {
+            long g;
+            if (TryReadHeader(AppPaths.IndexFile, macKey, out var hm)) g = hm!.Generation;
+            else if (!File.Exists(AppPaths.IndexFile) && File.Exists(AppPaths.IndexBackup)) g = -1;
+            else g = ReadLegacyIndex(AppPaths.IndexFile, encKey, macKey).Generation;
+
+            long gb = PeekGeneration(AppPaths.IndexBackup, macKey);
+            if (gb > g) g = gb;
+            long gw = PeekWalLastGeneration(macKey);
+            if (gw > g) g = gw;
+            return g;
+        }
+        catch (Exception) { return -1; }
+    }
+
     /// <summary>A-05：只读明文头（含头 MAC 校验），不触碰 payload。测试与健康检查用。</summary>
     public static bool TryReadIndexHeader(string path, byte[] macKey, out long generation, out int itemCount,
         out int payloadLength)
@@ -1416,6 +1457,11 @@ internal static class Store
     /// </summary>
     public static void SaveIndexSnapshot(List<VaultItem> items, byte[] encKey, byte[] macKey)
     {
+#if FOLDERVAULT_TESTHOOK
+        // 与 SaveIndexInternal 一致：测试构建的写故障注入同样覆盖“整份快照”保存路径
+        if (IndexSaveFaultHook != null && IndexSaveFaultHook())
+            throw new IOException("模拟索引写入失败（故障注入）");
+#endif
         AppPaths.EnsureRoot();
         long generation = PeekMaxGeneration(macKey) + 1;
         WriteSnapshot(items, generation, encKey, macKey);

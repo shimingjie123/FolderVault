@@ -330,7 +330,7 @@ internal sealed partial class VaultService
         int totalPending = list.Count;
         for (int idx = 0; idx < totalPending; idx++)
         {
-            if (ct.IsCancellationRequested) throw new OperationCanceledException(ct);
+            if (ct.IsCancellationRequested) ct.ThrowIfCancellationRequested();
             var e = list[idx];
             if (idx % 10 == 0)
                 progress?.Report("正在核对临时副本 " + (idx + 1) + "/" + totalPending + "…");
@@ -354,33 +354,70 @@ internal sealed partial class VaultService
                 continue;
             }
 
-            if (!IsUnchangedWithCompleteBaseline(e, out string reason))
+            if (!IsUnchangedWithCompleteBaseline(e, out string reason, out string quickState))
             {
                 failed++;
                 Audit.Log("cleanup", "keep-unconfirmed|" + Audit.Mask(e.Path));
                 continue;
             }
 
-            // P-E 提交前复核：路径、活动属主或保留意愿在哈希期间变化，一律不删并保留登记
-            if (!IsInsideTemp(e.Path) || IsActiveOwner(e.OwnerPid, e.OwnerStartTicks, e.Path) || IsKept(e.Path))
-                continue;
-            if (!Directory.Exists(e.Path))
+#if FOLDERVAULT_TESTHOOK
+            TempWorkspacePreDeleteHook?.Invoke(e.Path); // T1 测试：指纹算完后、删除前模拟“刷新登记/重新打开”
+#endif
+            // T1：耗时哈希已在锁外完成。删除前在短索引锁内重新读取最新登记，逐项核对
+            // 记录版本（归属进程/时间/基线字段）、路径范围、是否保留、内容状态（轻量状态指纹与
+            // 哈希前一致）后才删除；整个“复核+删除”在索引锁内完成，新登记无法与之并发插入。
+            bool skipLocked = false;
+            Store.WithIndexLock(() =>
             {
-                removedRecords.Add(e.Path);
-                continue;
-            }
-
-            try
-            {
-                ClearReadOnly(e.Path);
-                Directory.Delete(e.Path, true);
-                removedRecords.Add(e.Path);
-            }
-            catch (Exception)
-            {
-                failed++;
-                Audit.Log("cleanup", "fail|" + Audit.Mask(e.Path));
-            }
+                var latest = ReadPending();
+                if (latest == null)
+                {
+                    skipLocked = true;
+                    failed++;
+                    Audit.Log("cleanup", "skip-locked|pending-unreadable|" + Audit.Mask(e.Path));
+                    return;
+                }
+                var rec = latest.FirstOrDefault(x => string.Equals(x.Path, e.Path, StringComparison.OrdinalIgnoreCase));
+                if (rec == null || !processed.TryGetValue(e.Path, out var snap) || !SamePendingRecord(rec, snap))
+                {
+                    skipLocked = true; // 登记已被刷新/替换/移除：本轮不删，交给新一轮清理重新核对
+                    Audit.Log("cleanup", "skip-locked|record-changed|" + Audit.Mask(e.Path));
+                    return;
+                }
+                if (!IsInsideTemp(e.Path) || IsActiveOwner(rec.OwnerPid, rec.OwnerStartTicks, e.Path) || IsKept(e.Path))
+                {
+                    skipLocked = true;
+                    Audit.Log("cleanup", "skip-locked|owner-or-keep-changed|" + Audit.Mask(e.Path));
+                    return;
+                }
+                if (!Directory.Exists(e.Path))
+                {
+                    removedRecords.Add(e.Path);
+                    skipLocked = true;
+                    return;
+                }
+                string nowQuick = ComputeDirectoryQuickState(e.Path, out bool quickOk);
+                if (!quickOk || !string.Equals(nowQuick, quickState, StringComparison.OrdinalIgnoreCase))
+                {
+                    skipLocked = true;
+                    failed++;
+                    Audit.Log("cleanup", "skip-locked|content-changed|" + Audit.Mask(e.Path));
+                    return;
+                }
+                try
+                {
+                    ClearReadOnly(e.Path);
+                    Directory.Delete(e.Path, true);
+                    removedRecords.Add(e.Path);
+                }
+                catch (Exception)
+                {
+                    failed++;
+                    Audit.Log("cleanup", "fail|" + Audit.Mask(e.Path));
+                }
+            });
+            _ = skipLocked;
         }
 
         // Q19：写回前在 IndexLock 内以“最新登记”为主：只应用已核实且版本未变的删除；
@@ -419,12 +456,21 @@ internal sealed partial class VaultService
         return failed;
     }
 
-    private static bool IsUnchangedWithCompleteBaseline(PendingEntry e, out string reason)
+    private static bool IsUnchangedWithCompleteBaseline(PendingEntry e, out string reason, out string quickState)
     {
         reason = "";
+        quickState = "";
         if (!e.BaselineComplete || string.IsNullOrEmpty(e.BaselineHash))
         {
             reason = "缺少完整解密基线";
+            return false;
+        }
+        // T1：先取哈希前的轻量内容状态（路径+大小+修改时间，不读文件内容），
+        // 删除前在锁内重算并与它比较；哈希期间内容被改写则状态不一致而跳过。
+        quickState = ComputeDirectoryQuickState(e.Path, out bool quickComplete);
+        if (!quickComplete)
+        {
+            reason = "目录状态扫描不完整或文件正被占用";
             return false;
         }
         string now = ComputeDirectoryBaseline(e.Path, out bool complete);
@@ -439,6 +485,43 @@ internal sealed partial class VaultService
             return false;
         }
         return true;
+    }
+
+    /// <summary>T1：目录轻量状态（相对路径 + 大小 + 最后写入时间），不读取文件内容，用于删除前锁内快速确认内容未被改写。</summary>
+    private static string ComputeDirectoryQuickState(string dir, out bool complete)
+    {
+        complete = false;
+        try
+        {
+            var lines = new List<string>();
+            var opts = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = false,
+                AttributesToSkip = 0
+            };
+            int count = 0;
+            foreach (string d in Directory.EnumerateDirectories(dir, "*", opts))
+            {
+                if (++count > 200_000) return "";
+                lines.Add("D|" + Path.GetRelativePath(dir, d));
+            }
+            foreach (string f in Directory.EnumerateFiles(dir, "*", opts))
+            {
+                if (++count > 200_000) return "";
+                long len = new FileInfo(f).Length;
+                long ticks = File.GetLastWriteTimeUtc(f).Ticks;
+                lines.Add("F|" + Path.GetRelativePath(dir, f) + "|" + len + "|" + ticks);
+            }
+            lines.Sort(StringComparer.Ordinal);
+            byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", lines)));
+            complete = true;
+            return Convert.ToHexString(digest);
+        }
+        catch (Exception)
+        {
+            return "";
+        }
     }
 
     /// <summary>无基线的未跟踪目录只清理“确认为空目录且非活动/未保留”的外壳；有内容的保留给用户核对。</summary>

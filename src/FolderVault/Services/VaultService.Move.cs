@@ -31,7 +31,14 @@ internal sealed class MovePreview
     public int Containers { get; init; }
     public int Orphans { get; set; }
     public int SkippedOrphans { get; init; }
+    /// <summary>兼容旧字段：跨卷需要实际复制的字节数（= CopyBytes）。</summary>
     public long Bytes { get; init; }
+    /// <summary>M2：本次要搬的全部容器数据量（同卷改名 + 跨卷复制，均计入）。</summary>
+    public long TotalBytes { get; init; }
+    /// <summary>M2：其中需要读取并复制一遍的跨卷字节数（同卷改名不计）。</summary>
+    public long CopyBytes { get; init; }
+    /// <summary>M2：分卷余量说明（目标卷、需用空间含临时余量、当前剩余）。</summary>
+    public IReadOnlyList<string> VolumeHeadroom { get; init; } = Array.Empty<string>();
     public long FreeBytes { get; init; }
     public bool SameVolume { get; init; }
     public bool SameAsCurrent { get; init; }
@@ -39,6 +46,8 @@ internal sealed class MovePreview
     public List<string> Blockers { get; init; } = new();
     public bool CanProceed => Ok && Blockers.Count == 0;
     public bool NothingToDo => CanProceed && Containers == 0 && Orphans == 0 && SameAsCurrent;
+    /// <summary>M2：空箱（没有任何容器/孤儿）——只更新位置设置，不复制也不改名文件。</summary>
+    public bool EmptyVault => Ok && Containers == 0 && Orphans == 0;
 
     public string Describe()
     {
@@ -48,15 +57,28 @@ internal sealed class MovePreview
                 ? "当前就在默认位置（每个磁盘各一个），没有需要搬迁的容器。"
                 : "当前就放在这个位置，没有需要搬迁的容器。";
         string where = ToDefault ? "默认位置（每个磁盘各一个）" : NewRoot;
-        string text = "搬到 " + where + "：容器 " + Containers + " 个（约 " + ProgressInfo.FormatBytes(Bytes) + "）";
+        if (EmptyVault)
+            return "把数据位置改为 " + where + "：当前没有需要搬迁的容器，只更新位置设置，不复制或移动任何文件。";
+
+        // M2：总量与复制量分开说明；同卷改名不读取源文件内容，跨卷/混合才按复制量计算耗时与空间
+        string text = "搬到 " + where + "：容器 " + Containers + " 个（总数据约 " + ProgressInfo.FormatBytes(TotalBytes);
+        if (CopyBytes > 0 && CopyBytes < TotalBytes)
+            text += "，其中约 " + ProgressInfo.FormatBytes(CopyBytes) + " 需要跨盘复制";
+        text += "）";
         if (Orphans > 0) text += "，另有 " + Orphans + " 个未入索引的容器一起搬";
         if (SkippedOrphans > 0) text += "；" + SkippedOrphans + " 个没有原路径的未入索引容器会留在原处";
-        text += SameVolume ? "\n同一块磁盘，改名即可，通常几秒完成。" : "\n跨磁盘搬运，需要按数据量复制一遍，请留出时间。";
-        if (FreeBytes > 0)
+        if (SameVolume || CopyBytes == 0)
+            text += "\n同一块磁盘，改名即可，不复制文件内容，通常几秒完成。";
+        else if (CopyBytes < TotalBytes)
+            text += "\n部分容器需要跨磁盘复制（约 " + ProgressInfo.FormatBytes(CopyBytes) + "），其余同盘改名，请留出时间。";
+        else
+            text += "\n跨磁盘搬运，约 " + ProgressInfo.FormatBytes(CopyBytes) + " 需要完整读取并复制一遍，请留出时间。";
+        if (FreeBytes > 0 || VolumeHeadroom.Count > 0)
         {
-            text += "\n目标盘剩余 " + ProgressInfo.FormatBytes(FreeBytes);
-            if (Bytes >= 1024 * 1024)
-                text += "，跨盘复制约需 " + ProgressInfo.FormatBytes(Bytes + Bytes / 50 + SpaceGuard.OverheadBytes) +
+            if (FreeBytes > 0) text += "\n目标盘剩余空间：" + ProgressInfo.FormatBytes(FreeBytes);
+            foreach (string line in VolumeHeadroom) text += "\n· " + line;
+            if (CopyBytes >= 1024 * 1024)
+                text += "\n跨盘复制需预留约 " + ProgressInfo.FormatBytes(CopyBytes + CopyBytes / 50 + SpaceGuard.OverheadBytes) +
                         "（含临时文件余量）";
             text += "。";
         }
@@ -77,6 +99,10 @@ internal sealed class MoveResult
     public bool Cancelled { get; init; }
     /// <summary>索引与根配置是否已经在磁盘上提交到新位置（供界面给出准确状态说明）。</summary>
     public bool Committed { get; init; }
+    /// <summary>U3：以冲突/现场保留结束（未提交且回退未完全确认，或已提交但收尾发现归属不明/目标未核实）。</summary>
+    public bool Conflict { get; init; }
+    /// <summary>U3：未提交但已确认回退完成——所有源容器核对在原位、本次产生的副本/改名均已清理，可安全重试。</summary>
+    public bool SafeToRetry { get; init; }
 }
 
 internal enum MoveCommitState
@@ -103,6 +129,8 @@ internal sealed partial class VaultService
     public static bool MoveForceCrossVolume = false;
     public static bool MoveCorruptNextCopy = false;
     public static Func<string, long?>? MoveFreeSpaceOverride = null;
+    /// <summary>M1 测试钩子：按路径模拟目标卷在线/离线（null=真实探测）。</summary>
+    public static Func<string, bool>? MoveVolumeOnlineOverride = null;
     public static int MoveEntryCollectionCount;
     private static void InvokeMoveFault(string point, MoveEntry? entry = null) => MoveFaultHook?.Invoke(point, entry);
 #else
@@ -214,23 +242,35 @@ internal sealed partial class VaultService
 
         long copyBytesTotal = copyBytesByVolume.Values.Sum();
         long freeDisplay = freeByVolume.Values.Where(v => v.HasValue).Select(v => v!.Value).DefaultIfEmpty(0L).Min();
+        // M2：分卷余量说明（每个目标卷一行：需用空间含临时余量 / 当前剩余）
+        var volumeHeadroom = new List<string>();
         foreach (var kv in copyBytesByVolume)
         {
+            long need = kv.Value > 0
+                ? kv.Value + kv.Value / 50 + SpaceGuard.OverheadBytes
+                : 1L << 20; // 同卷改名不占目标数据空间，仅保留少量目录项余量
+            if (freeByVolume[kv.Key].HasValue)
+            {
+                long headroomFree = freeByVolume[kv.Key]!.Value;
+                volumeHeadroom.Add("卷 " + kv.Key + "：" + (kv.Value > 0
+                    ? "需复制约 " + ProgressInfo.FormatBytes(kv.Value) + "，预留约 " + ProgressInfo.FormatBytes(need)
+                    : "仅同盘改名，不复制数据，预留少量目录项空间") +
+                    "，当前剩余 " + ProgressInfo.FormatBytes(headroomFree));
+            }
             if (!freeByVolume[kv.Key].HasValue)
             {
                 blockers.Add("无法确认目标磁盘剩余空间（卷：" + kv.Key + "），为避免写满磁盘已暂缓迁移。");
                 continue;
             }
-            long need = kv.Value > 0
-                ? kv.Value + kv.Value / 50 + SpaceGuard.OverheadBytes
-                : 1L << 20; // 同卷改名不占目标数据空间，仅保留少量目录项余量
             long free = freeByVolume[kv.Key]!.Value;
             if (free < need)
                 blockers.Add("目标盘空间不足（卷 " + kv.Key + "）：需要约 " + ProgressInfo.FormatBytes(need) +
                              "，当前只剩 " + ProgressInfo.FormatBytes(free) + "。");
         }
+        volumeHeadroom.Sort(StringComparer.OrdinalIgnoreCase);
 
-        bool sameVolume = entries.Count > 0 && entries.All(e => SameVolumeForMove(e.From, e.To));
+        // M2：同卷判定以“确实没有任何字节需要复制”为准（含测试强制的跨卷路径：有复制量就不能说只是改名）
+        bool sameVolume = entries.Count > 0 && entries.All(e => SameVolumeForMove(e.From, e.To)) && copyBytesTotal == 0;
         bool sameAsCurrent = toDefault
             ? currentRoot.Length == 0
             : string.Equals(normalized, currentRoot, StringComparison.OrdinalIgnoreCase);
@@ -250,7 +290,11 @@ internal sealed partial class VaultService
             Containers = entries.Count(e => !e.Orphan),
             Orphans = entries.Count(e => e.Orphan),
             SkippedOrphans = skippedOrphans,
+            // M2：Bytes 仅为跨卷复制量；总待搬数据量见 TotalBytes，预览与确认框统一按 TotalBytes/CopyBytes 说明
             Bytes = entries.Where(e => !SameVolumeForMove(e.From, e.To)).Sum(e => e.Size),
+            CopyBytes = copyBytesTotal,
+            TotalBytes = entries.Sum(e => e.Size),
+            VolumeHeadroom = volumeHeadroom,
             FreeBytes = freeDisplay,
             SameVolume = sameVolume,
             SameAsCurrent = sameAsCurrent,
@@ -279,7 +323,7 @@ internal sealed partial class VaultService
         if (!toDefault)
         {
             var (ok, error) = VaultRootPolicy.Validate(newRoot, forMigration: true);
-            if (!ok) return new MoveResult { Ok = false, Message = error };
+            if (!ok) return new MoveResult { Ok = false, Message = error, SafeToRetry = true };
             normalized = VaultRootPolicy.Normalize(newRoot);
         }
 
@@ -291,9 +335,20 @@ internal sealed partial class VaultService
 
         var (planInfo, entries) = EvaluateMove(toDefault ? "" : normalized, Items, currentRoot);
         if (!planInfo.Ok)
-            return new MoveResult { Ok = false, Message = planInfo.Error };
+            return new MoveResult { Ok = false, Message = planInfo.Error, SafeToRetry = true };
         if (planInfo.Blockers.Count > 0)
-            return new MoveResult { Ok = false, Message = string.Join("\n", planInfo.Blockers) };
+            return new MoveResult { Ok = false, Message = string.Join("\n", planInfo.Blockers), SafeToRetry = true };
+        // F1：尚未做任何准备（未建目录、未写计划、未读任何容器）就收到取消：立即返回，不扫描不清点不读文件
+        if (ct.IsCancellationRequested)
+        {
+            return new MoveResult
+            {
+                Ok = false,
+                Cancelled = true,
+                SafeToRetry = true,
+                Message = "已取消搬迁：尚未开始任何文件操作，所有容器仍在原位置。"
+            };
+        }
 
         var warnings = new List<string>();
         if (entries.Count == 0 && string.Equals(currentRoot, normalized, StringComparison.OrdinalIgnoreCase))
@@ -319,7 +374,7 @@ internal sealed partial class VaultService
         }
         catch (Exception ex)
         {
-            return new MoveResult { Ok = false, Message = "无法创建目标目录，尚未移动任何文件：" + ex.Message };
+            return new MoveResult { Ok = false, Message = "无法创建目标目录，尚未移动任何文件：" + ex.Message, SafeToRetry = true };
         }
 
         var journal = new MovePlan
@@ -463,6 +518,12 @@ internal sealed partial class VaultService
 
             // P-A：提交段开始后不可再响应取消，进度文案明确告知用户原因
             progress?.Report(new ProgressInfo(totalBytes, totalBytes, "提交索引与配置", "正在写入，此阶段不可取消", total, total));
+            // M1：清计划前逐条核实新位置的唯一落点（真实存在且与计划记录的身份一致）；
+            // 目标暂时离线/缺失/读取失败/内容不符时保留计划并报告待处理，绝不把未完成的搬迁报告为成功。
+            var targetsNow = VerifyCommittedTargets(journal);
+            if (!targetsNow.AllVerified)
+                return PendingUnverifiedTargets(journal, targetsNow, warnings);
+
             // ---------- 阶段 3：清理旧文件（向前收尾，不可取消） ----------
             progress?.Report(new ProgressInfo(totalBytes, totalBytes, "清理旧文件", "正在核对并清理旧副本，此阶段不可取消", total, total));
             var cleanup = CleanupCommittedMoveSources(journal, progress);
@@ -532,6 +593,7 @@ internal sealed partial class VaultService
             {
                 Ok = false,
                 Cancelled = canceled,
+                Conflict = true,
                 Message = "迁移提交状态不一致：部分索引或配置可能已指向新位置。已保留全部新旧文件与迁移日志，请使用「健康检查」核对，不要删除任何容器。"
             };
             mixed.Warnings.AddRange(warnings.Distinct());
@@ -546,6 +608,25 @@ internal sealed partial class VaultService
                            "迁移索引已提交，后续收尾遇到异常已自动继续处理：" + (error?.Message ?? ""));
         }
 
+        // F1：没有任何项写入过“动作意图”事件（计划仍为初始阶段，或 copying 阶段但尚未追加任何意图）时，
+        // 不可能动过任何源/目标文件：直接清计划返回，不再逐项整文件读哈希“确认未动过”。
+        // 意图帧在每次触碰源文件之前落盘（见 MoveCore 的 AppendEvent("intent")），因此这里不会漏掉已开始的项。
+        bool noItemTouched = journal.Phase == MoveJournal.PhasePlanned ||
+                             (journal.Phase == MoveJournal.PhaseCopying && !File.Exists(MoveJournal.EventsPath));
+        if (noItemTouched && MoveJournal.Clear())
+        {
+            Audit.Log("move", canceled ? "canceled-untouched" : "fail-untouched");
+            return new MoveResult
+            {
+                Ok = false,
+                Cancelled = canceled,
+                SafeToRetry = true,
+                Message = canceled
+                    ? "已取消搬迁：尚未开始任何文件操作（未触碰源容器，也未复制数据），所有容器仍在原位置。"
+                    : "迁移尚未开始任何文件操作即中止，所有容器仍在原位置。原因：" + error?.Message
+            };
+        }
+
         bool rolledBack = TryRollbackMove(journal, warnings);
         if (rolledBack && MoveJournal.Clear())
         {
@@ -555,6 +636,7 @@ internal sealed partial class VaultService
             {
                 Ok = false,
                 Cancelled = canceled,
+                SafeToRetry = true,
                 Message = (canceled ? "已取消搬迁：所有源容器均已核对在原位置，本次产生的副本/改名已回退。" :
                     "迁移没有完成：所有源容器均已核对在原位置，本次产生的副本/改名已回退。原因：" + error?.Message)
             };
@@ -567,8 +649,9 @@ internal sealed partial class VaultService
         {
             Ok = false,
             Cancelled = canceled,
+            Conflict = true,
             Message = rolledBack
-                ? "操作未完成，源容器已回到原位，但迁移日志暂时删不掉；已保留待办记录，下次启动会继续收尾。"
+                ? "操作未完成，源容器已回到原位，但迁移日志暂时删不掉；已保留待办记录，下次启动会继续收尾。" + (error != null ? "\n原因：" + error.Message : "")
                 : "操作未完成，且部分现场无法自动确认归属。已保留全部文件、暂存与迁移日志（journal/move.plan），请勿手工删除新旧目录中的容器，请在「健康检查」或重启报告中查看冲突明细。"
         };
         conflict.Warnings.AddRange(warnings.Distinct());
@@ -586,6 +669,12 @@ internal sealed partial class VaultService
 
         var fresh = Store.LoadIndex(EncKey, MacKey);
         ApplyItemsInPlace(fresh);
+
+        // M1：源路径不在不代表搬迁一定成功。清计划/删旧副本之前，必须逐条确认目标真实存在且符合预期：
+        // 目标盘暂时离线、目标缺失、读取失败或内容不一致时保留计划与全部现场，报告待处理。
+        var targets = VerifyCommittedTargets(journal);
+        if (!targets.AllVerified)
+            return PendingUnverifiedTargets(journal, targets, warnings);
 
         var cleanup = CleanupCommittedMoveSources(journal, null);
         warnings.AddRange(cleanup.Warnings);
@@ -611,6 +700,7 @@ internal sealed partial class VaultService
         {
             Ok = true,
             Committed = true,
+            Conflict = cleanup.Conflict > 0,
             Message = cleanup.Conflict > 0 ? "数据位置与索引已更新，但旧位置存在归属不明的文件，已保留现场并报告冲突。" : message,
             Moved = journal.Items.Count(e => !e.Orphan),
             Orphans = journal.Items.Count(e => e.Orphan),
@@ -637,6 +727,120 @@ internal sealed partial class VaultService
     /// Q02：只有本批明确做过跨卷复制、且源与目标双方都与计划记录的密文 SHA-256 完全一致的旧路径文件才允许清理。
     /// 同卷改名后旧名再次出现，无论内容是否相同，都不是本批留下的副本（可能是用户从备份还原），只保留并报告冲突。
     /// </summary>
+    private sealed class MoveTargetCheck
+    {
+        public int Verified;
+        /// <summary>目标所在磁盘当前不可用（暂时离线），待接回后重试。</summary>
+        public int Offline;
+        /// <summary>目标盘在线但目标文件不存在。</summary>
+        public int Missing;
+        /// <summary>目标存在但读取/校验时抛异常（占用、权限、IO）。</summary>
+        public int Unreadable;
+        /// <summary>目标存在但内容与计划记录不一致。</summary>
+        public int Mismatch;
+        public List<string> Details { get; } = new();
+        public bool AllVerified => Offline == 0 && Missing == 0 && Unreadable == 0 && Mismatch == 0;
+        public int Unverified => Offline + Missing + Unreadable + Mismatch;
+        public string Summary()
+        {
+            var parts = new List<string>();
+            if (Offline > 0) parts.Add("目标盘暂时离线 " + Offline);
+            if (Missing > 0) parts.Add("目标缺失 " + Missing);
+            if (Unreadable > 0) parts.Add("目标读取失败 " + Unreadable);
+            if (Mismatch > 0) parts.Add("内容不一致 " + Mismatch);
+            return string.Join("、", parts);
+        }
+    }
+
+    private static bool IsMoveVolumeReady(string path)
+    {
+#if FOLDERVAULT_TESTHOOK
+        if (MoveVolumeOnlineOverride != null) return MoveVolumeOnlineOverride(path);
+#endif
+        return IsVolumeReady(path);
+    }
+
+    /// <summary>
+    /// M1：逐条核实已提交搬迁的唯一落点。同卷改名与跨卷复制使用同一套身份判定：
+    /// 计划记录了密文 SHA-256 时按密文哈希逐字节核对；旧版计划没有哈希时按容器解密与元数据归属核对。
+    /// 区分：目标暂时离线、目标缺失、目标读取失败、目标不一致与目标完整存在。只读操作，可重复执行。
+    /// </summary>
+    private MoveTargetCheck VerifyCommittedTargets(MovePlan plan)
+    {
+        var check = new MoveTargetCheck();
+        var details = new List<string>();
+        foreach (var e in plan.Items)
+        {
+            if (!IsMoveVolumeReady(e.To))
+            {
+                check.Offline++;
+                details.Add("目标盘暂时离线：" + e.To);
+                continue;
+            }
+            if (!File.Exists(e.To))
+            {
+                check.Missing++;
+                details.Add("目标容器缺失（旧位置也没有该文件时即无法确认数据落点）：" + e.To);
+                continue;
+            }
+            try
+            {
+                bool owned;
+                if (e.CipherSha256.Length > 0)
+                {
+                    owned = string.Equals(ComputeFileSha256(e.To, CancellationToken.None), e.CipherSha256,
+                        StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    owned = IsOwnedCopy(e, e.To);
+                }
+                if (owned) check.Verified++;
+                else
+                {
+                    check.Mismatch++;
+                    details.Add("目标容器内容与迁移计划记录的不一致：" + e.To);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                check.Unreadable++;
+                details.Add("目标容器暂时无法读取（可能被占用或权限不足）：" + e.To + "（" + ex.Message + "）");
+            }
+            catch (Exception ex)
+            {
+                check.Unreadable++;
+                details.Add("目标容器校验失败：" + e.To + "（" + ex.Message + "）");
+            }
+        }
+        check.Details.AddRange(details);
+        return check;
+    }
+
+    /// <summary>M1：目标未全部核实时：保留迁移计划与全部新旧文件，返回待处理结果（不算成功，也不删任何东西）。</summary>
+    private MoveResult PendingUnverifiedTargets(MovePlan journal, MoveTargetCheck targets, List<string> warnings)
+    {
+        if (targets.Mismatch > 0) journal.Phase = MoveJournal.PhaseConflict;
+        TrySaveMoveCheckpoint(journal, warnings);
+        warnings.InsertRange(0, targets.Details.Take(5));
+        warnings.Add("有 " + targets.Unverified + " 个目标容器当前无法核实（" + targets.Summary() +
+                     "）。已保留迁移计划与新旧位置的容器，未清理旧文件；目标恢复可访问后重新启动或再次执行恢复会自动继续核对。");
+        Audit.Log("move", "targets-unverified|" + targets.Summary());
+        var pending = new MoveResult
+        {
+            Ok = false,
+            Committed = true,
+            Conflict = true,
+            Message = "搬迁已提交到新位置，但有 " + targets.Unverified + " 个目标容器当前无法核实（" + targets.Summary() +
+                      "）。待目标恢复访问后会自动继续收尾；若确认文件已永久丢失，请勿手工删除迁移日志。",
+            Moved = journal.Items.Count(e => !e.Orphan),
+            Orphans = journal.Items.Count(e => e.Orphan),
+            Bytes = journal.Items.Sum(e => e.Size)
+        };
+        pending.Warnings.AddRange(warnings.Distinct());
+        return pending;
+    }
+
     private MoveCleanupResult CleanupCommittedMoveSources(MovePlan journal, IProgress<ProgressInfo>? progress)
     {
         var res = new MoveCleanupResult();
@@ -1213,23 +1417,26 @@ internal sealed partial class VaultService
 
     private void ResumeMoveIfAny(RecoveryReport report)
     {
-        if (!MoveJournal.Exists) return;
-
-        MovePlan? plan;
-        try { plan = MoveJournal.LoadEffective(EncKey, MacKey); }
-        catch (Exception ex)
+        // T3：四态读取。只有确定缺失才直接返回；不可读取/损坏时保留 move.plan 原样并报告待核对，
+// 绝不隔离/删除唯一现场，也绝不据此认定“没有搬迁计划”。
+        var inspection = MoveJournal.Inspect(EncKey, MacKey);
+        if (inspection.State == MoveJournalState.Missing) return;
+        if (inspection.State == MoveJournalState.Unreadable)
         {
-            report.AddConflict("读取数据迁移日志事件流失败（可能暂时被占用），已保留全部容器与现场：" + ex.Message);
+            report.AddConflict("数据位置搬迁计划当前无法读取（可能被占用或权限不足）：" + inspection.Error +
+                               "。已保留迁移日志、全部容器与现场，未做任何自动处理；请解除占用后重启。");
+            Audit.Log("move", "plan-unreadable");
             return;
         }
-        if (plan == null)
+        if (inspection.State == MoveJournalState.Corrupt)
         {
-            if (MoveJournal.Quarantine())
-                report.AddConflict("检测到无法解析的数据迁移日志，已隔离日志（未改动任何容器）。请检查新旧数据目录确认数据完整。");
-            else
-                report.AddConflict("检测到无法解析的数据迁移日志，且隔离失败；已保留全部容器现场：" + MoveJournal.FilePath);
+            report.AddConflict("数据位置搬迁计划文件存在但无法解析或校验失败：" + inspection.Error +
+                               "。已原样保留 move.plan、全部新旧容器与现场，未做任何自动清理；请核对数据位置后再处理。");
+            Audit.Log("move", "plan-corrupt");
             return;
         }
+        MovePlan? plan = inspection.Plan;
+        if (plan == null) return;
 
         if (MoveJournal.IsLive(plan))
         {
@@ -1283,10 +1490,11 @@ internal sealed partial class VaultService
             // 已提交：补根配置、按核实后的新副本清理旧文件
             var w = new List<string>();
             var result = FinishCommittedMove(plan, w, "已继续完成上次数据迁移的收尾。");
-            if (result.Warnings.Count > 0 || w.Count > 0)
-                report.AddConflict("上次更换数据位置已提交到新位置，但还有收尾告警：" + string.Join("；", w.DefaultIfEmpty(result.Message)));
+            if (!result.Ok || result.Warnings.Count > 0 || w.Count > 0)
+                report.AddConflict("上次更换数据位置已提交到新位置，但还有待处理/收尾告警：" +
+                                   string.Join("；", w.Concat(result.Warnings).DefaultIfEmpty(result.Message).Take(6)));
             else
-                report.RecoveredOne("已完成上次未收尾的数据迁移（根配置与索引均已指向新位置）。");
+                report.RecoveredOne("已完成上次未收尾的数据迁移（根配置、索引与全部目标容器均已核实指向新位置）。");
             Audit.Log("move", "resume|finished");
         }
         catch (Exception ex)

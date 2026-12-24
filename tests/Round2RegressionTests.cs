@@ -855,8 +855,9 @@ internal static class Round2RegressionTests
             int failed = VaultService.CleanupLeftovers(mergeProgress);
             var after = JsonNode.Parse(File.ReadAllBytes(AppPaths.PendingFile))!.AsArray()
                 .Select(n => n!["Path"]!.GetValue<string>()).ToList();
-            check("Q19 清理期间被更新的登记保留（不删/不回写旧值）、被移除的登记不复活、新登记保留",
-                injected && failed == 0 && !Directory.Exists(d1) && !Directory.Exists(d2) &&
+            // T1：登记在核对期间被更新/移除时，旧清理任务必须跳过删除（不删、不回写旧值），新登记保留
+            check("Q19/T1 清理期间被更新或移除的登记跳过删除（旧任务不删、不回写旧值）、新登记保留",
+                injected && failed == 0 && Directory.Exists(d1) && Directory.Exists(d2) &&
                 after.Contains(d1) && !after.Contains(d2) && after.Contains(d3));
 
             // 二次读取失败：放弃写回并计入待处理，pending.json 原样保留

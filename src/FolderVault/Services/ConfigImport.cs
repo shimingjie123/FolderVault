@@ -46,6 +46,30 @@ internal sealed partial class VaultService
         CryptographicOperations.ZeroMemory(dataKey);
         try
         {
+            // C2：在采样开始之前，于短全局锁内记录当前配置基线（主/备内容指纹与存在性）和事务标识
+            // （是否有未完成的改密 rotate.json / 搬迁 move.plan）。之后提交锁内必须还是同一基线。
+            ImportBaseline baseline;
+            try
+            {
+                ImportBaseline? captured = null;
+                Store.WithGlobalLock(() => captured = CaptureImportBaselineLocked());
+                baseline = captured!;
+            }
+            catch (Exception ex)
+            {
+                return new ImportConfigResult { Message = "无法读取当前配置与事务状态，已取消导入且未改动任何配置：" + ex.Message };
+            }
+            if (baseline.Rotating || baseline.MovePending)
+            {
+                return new ImportConfigResult
+                {
+                    Message = "当前存在未完成的主密码修改（rotate.json）或数据位置搬迁（move.plan），已取消导入且未改动配置。" +
+                              "请先用原主密码重启完成收尾或处理完搬迁后再导入。"
+                };
+            }
+#if FOLDERVAULT_TESTHOOK
+            ConfigImportFaultHook?.Invoke("before-sampling"); // C2 测试：基线记录后、采样前允许模拟另一实例更新位置
+#endif
             var (rawCandidates, expectedHintCount, offlineRoots) = CollectImportCandidates(cfg, enc, mac);
             // Q14：额外候选与内部收集统一统计——不可访问的额外候选同样是“应有但当前找不到”的线索，
             // 绝不能被当成不存在而误判为“确为空保险箱”。
@@ -121,20 +145,31 @@ internal sealed partial class VaultService
                            Guid.NewGuid().ToString("N")[..8];
             string backup = AppPaths.ConfigFile + ".imported-" + stamp + ".bak";
             string backupOfBackup = backup + ".bak";
-            string fingerprintAtValidation = ConfigFingerprint();
 #if FOLDERVAULT_TESTHOOK
-            ConfigImportFaultHook?.Invoke("after-validation"); // Q15 测试：验证后、拿锁前允许模拟另一实例改写配置
+            ConfigImportFaultHook?.Invoke("after-validation"); // Q15/C2 测试：验证后、拿锁前允许模拟另一实例改写配置
 #endif
             string? fail = null;
             bool restoredConfirmed = false;
+            bool saveStarted = false;
             string rollbackProblem = "";
             Store.WithGlobalLock(() =>
             {
+                // C1：在任何写入之前记录完整原始状态：主/备是否存在、原始字节、运行时数据位置与历史
+                bool origMainExists = File.Exists(AppPaths.ConfigFile);
+                bool origBakExists = File.Exists(AppPaths.ConfigBackup);
+                byte[]? origMainBytes = origMainExists ? File.ReadAllBytes(AppPaths.ConfigFile) : null;
+                byte[]? origBakBytes = origBakExists ? File.ReadAllBytes(AppPaths.ConfigBackup) : null;
+                string origCustomRoot = AppPaths.CustomRoot;
+                var origRootHistory = AppPaths.RootHistory.ToList();
                 try
                 {
-                    // 锁内重新核对代际：验证样本期间若其他实例改写了配置，不能把旧验证结果套用到新配置上
-                    if (!string.Equals(ConfigFingerprint(), fingerprintAtValidation, StringComparison.Ordinal))
-                        throw new IOException("验证期间配置已被其他 FolderVault 实例更新，已取消导入且未改动配置。");
+                    // C2：锁内重新核对基线（配置主备指纹/存在性）及事务状态：采样期间或验证之后若有其他实例更新
+                    // 配置或数据位置、或出现了未完成的改密/搬迁事务，旧验证结果一律不能套用。
+                    var now = CaptureImportBaselineLocked();
+                    if (now.Rotating || now.MovePending)
+                        throw new IOException("检测到未完成的主密码修改或数据位置搬迁事务，已取消导入且未改动配置。请先完成收尾后再导入。");
+                    if (!now.SameAs(baseline))
+                        throw new IOException("验证期间配置或数据位置已被其他 FolderVault 实例更新，已取消导入且未改动配置，请重新导入。");
                     if (File.Exists(AppPaths.ConfigFile))
                         File.Copy(AppPaths.ConfigFile, backup, overwrite: false); // 已存在即失败，绝不覆盖旧备份
                     if (File.Exists(AppPaths.ConfigBackup))
@@ -149,6 +184,7 @@ internal sealed partial class VaultService
 #if FOLDERVAULT_TESTHOOK
                     ConfigImportFaultHook?.Invoke("before-save");
 #endif
+                    saveStarted = true; // 从这一刻起磁盘配置可能已被部分写入
                     Store.SaveConfig(cfg);
 #if FOLDERVAULT_TESTHOOK
                     ConfigImportFaultHook?.Invoke("after-save");
@@ -169,25 +205,39 @@ internal sealed partial class VaultService
 
                 if (fail != null)
                 {
-                    // 写失败：仍在同一把锁内还原并回读核对；只有确认两份文件与备份逐字节一致才算“已还原”
+                    // 写失败：仍在同一把锁内恢复到导入前的完整原始状态并回读核对：
+                    // 原本存在的主/备恢复成原字节；原本不存在的必须保持缺失；运行时数据位置与历史一并还原。
                     try
                     {
 #if FOLDERVAULT_TESTHOOK
                         ConfigImportFaultHook?.Invoke("before-restore");
 #endif
-                        bool both = true;
-                        if (File.Exists(backup))
+                        if (!saveStarted)
                         {
-                            File.Copy(backup, AppPaths.ConfigFile, overwrite: true);
-                            both &= FilesEqual(backup, AppPaths.ConfigFile);
+                            // 尚未写入配置：核对当前文件与运行时位置确实仍是原始状态即可
+                            bool untouched = FileMatchesState(AppPaths.ConfigFile, origMainExists, origMainBytes) &&
+                                             FileMatchesState(AppPaths.ConfigBackup, origBakExists, origBakBytes) &&
+                                             string.Equals(AppPaths.CustomRoot, AppPaths.NormalizeRootPublic(origCustomRoot),
+                                                 StringComparison.OrdinalIgnoreCase);
+                            if (untouched)
+                            {
+                                restoredConfirmed = true;
+                            }
+                            else
+                            {
+                                var r0 = RestoreImportOriginals(origMainExists, origMainBytes, origBakExists, origBakBytes,
+                                    origCustomRoot, origRootHistory);
+                                restoredConfirmed = r0.Confirmed;
+                                if (!r0.Confirmed) rollbackProblem = r0.Problem;
+                            }
                         }
-                        if (File.Exists(backupOfBackup))
+                        else
                         {
-                            File.Copy(backupOfBackup, AppPaths.ConfigBackup, overwrite: true);
-                            both &= FilesEqual(backupOfBackup, AppPaths.ConfigBackup);
+                            var r = RestoreImportOriginals(origMainExists, origMainBytes, origBakExists, origBakBytes,
+                                origCustomRoot, origRootHistory);
+                            restoredConfirmed = r.Confirmed;
+                            if (!r.Confirmed) rollbackProblem = r.Problem;
                         }
-                        restoredConfirmed = both;
-                        if (!both) rollbackProblem = "还原后回读与备份不一致";
                     }
                     catch (Exception rex)
                     {
@@ -201,11 +251,18 @@ internal sealed partial class VaultService
             {
                 Audit.Log("config", "import|failed|" + (restoredConfirmed ? "restored" : "rollback-unconfirmed"));
                 if (restoredConfirmed)
-                    return new ImportConfigResult { Message = "写入配置失败，已还原原配置并回读核对一致：" + fail };
+                {
+                    return new ImportConfigResult
+                    {
+                        Message = !saveStarted
+                            ? "写入配置前失败，原配置、存在性与运行时数据位置均未改动，已核对一致：" + fail
+                            : "写入配置失败，已还原原配置（含主备存在性、内容与运行时数据位置）并回读核对一致：" + fail
+                    };
+                }
                 return new ImportConfigResult
                 {
                     Message = "写入配置失败，且自动还原未能确认（" + rollbackProblem + "）。" +
-                              "原配置备份保留在：" + backup +
+                              "在核实前请停止任何写入操作。原配置备份保留在：" + backup +
                               (File.Exists(backupOfBackup) ? " 与 " + backupOfBackup : "") +
                               "\n请勿继续写入，可手工将备份文件复制回 " + AppPaths.ConfigFile + " 后再启动。原始错误：" + fail
                 };
@@ -228,6 +285,91 @@ internal sealed partial class VaultService
             CryptographicOperations.ZeroMemory(enc);
             CryptographicOperations.ZeroMemory(mac);
         }
+    }
+
+    /// <summary>C2：配置导入的并发基线（在全局锁内捕获并核对）。</summary>
+    private sealed class ImportBaseline
+    {
+        public bool MainExists;
+        public bool BackupExists;
+        public string MainSha = "";
+        public string BackupSha = "";
+        public bool Rotating;
+        public bool MovePending;
+
+        public bool SameAs(ImportBaseline other) =>
+            MainExists == other.MainExists && BackupExists == other.BackupExists &&
+            string.Equals(MainSha, other.MainSha, StringComparison.Ordinal) &&
+            string.Equals(BackupSha, other.BackupSha, StringComparison.Ordinal) &&
+            Rotating == other.Rotating && MovePending == other.MovePending;
+    }
+
+    private static ImportBaseline CaptureImportBaselineLocked()
+    {
+        var b = new ImportBaseline();
+        b.MainExists = File.Exists(AppPaths.ConfigFile);
+        if (b.MainExists) b.MainSha = ComputeFileSha256(AppPaths.ConfigFile, CancellationToken.None);
+        b.BackupExists = File.Exists(AppPaths.ConfigBackup);
+        if (b.BackupExists) b.BackupSha = ComputeFileSha256(AppPaths.ConfigBackup, CancellationToken.None);
+        try { b.Rotating = File.Exists(RotationManifest.FilePath); } catch (Exception) { b.Rotating = true; }
+        try { b.MovePending = File.Exists(MoveJournal.FilePath); } catch (Exception) { b.MovePending = true; }
+        return b;
+    }
+
+    private static bool FileMatchesState(string path, bool shouldExist, byte[]? expected)
+    {
+        if (!shouldExist) return !File.Exists(path);
+        if (!File.Exists(path)) return false;
+        try { return File.ReadAllBytes(path).AsSpan().SequenceEqual(expected); }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>
+    /// C1：把磁盘与运行时状态恢复到导入前的完整原始状态并逐项回读确认。
+    /// 原本存在的主/备恢复成原字节；原本不存在的主/备必须保持缺失（清除本次新增的文件）；
+    /// 运行时数据位置（CustomRoot）与历史根一并还原，避免“文件还原了但运行时仍指向导入位置”。
+    /// </summary>
+    private static (bool Confirmed, string Problem) RestoreImportOriginals(
+        bool mainExisted, byte[]? mainBytes, bool bakExisted, byte[]? bakBytes,
+        string oldCustomRoot, List<string> oldRootHistory)
+    {
+        var problems = new List<string>();
+        try
+        {
+            if (mainExisted)
+            {
+                if (!FileMatchesState(AppPaths.ConfigFile, true, mainBytes))
+                    Store.WriteAtomic(AppPaths.ConfigFile, mainBytes!);
+                if (!FileMatchesState(AppPaths.ConfigFile, true, mainBytes)) problems.Add("主配置回读与原始内容不一致");
+            }
+            else
+            {
+                if (File.Exists(AppPaths.ConfigFile)) File.Delete(AppPaths.ConfigFile);
+                if (File.Exists(AppPaths.ConfigFile)) problems.Add("原本不存在的主配置未能移除");
+            }
+
+            if (bakExisted)
+            {
+                if (!FileMatchesState(AppPaths.ConfigBackup, true, bakBytes))
+                    Store.WriteAtomic(AppPaths.ConfigBackup, bakBytes!);
+                if (!FileMatchesState(AppPaths.ConfigBackup, true, bakBytes)) problems.Add("备份配置回读与原始内容不一致");
+            }
+            else
+            {
+                if (File.Exists(AppPaths.ConfigBackup)) File.Delete(AppPaths.ConfigBackup);
+                if (File.Exists(AppPaths.ConfigBackup)) problems.Add("原本不存在的备份配置未能移除");
+            }
+
+            AppPaths.SetCustomRoot(oldCustomRoot, oldRootHistory);
+            string expectRoot = AppPaths.NormalizeRootPublic(oldCustomRoot);
+            if (!string.Equals(AppPaths.CustomRoot, expectRoot, StringComparison.OrdinalIgnoreCase))
+                problems.Add("运行时数据位置未恢复为导入前的值");
+        }
+        catch (Exception ex)
+        {
+            problems.Add(ex.Message);
+        }
+        return problems.Count == 0 ? (true, "") : (false, string.Join("；", problems));
     }
 
     private static byte[] UnwrapDataKey(VaultConfig cfg, string password)
@@ -307,6 +449,9 @@ internal sealed partial class VaultService
                 catch { }
             }
 
+            #if FOLDERVAULT_TESTHOOK
+            ConfigImportFaultHook?.Invoke("during-sampling"); // C2 测试：样本枚举中途允许模拟另一实例更新位置
+#endif
             foreach (var dir in dirs)
             {
                 if (!Directory.Exists(dir)) continue;
@@ -323,19 +468,6 @@ internal sealed partial class VaultService
         catch (Exception) { expectedHints++; }
 
         return (list.Distinct(StringComparer.OrdinalIgnoreCase).ToList(), expectedHints, offlineRoots.ToList());
-    }
-
-    private static string ConfigFingerprint()
-    {
-        try
-        {
-            if (!File.Exists(AppPaths.ConfigFile)) return "missing";
-            return Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(AppPaths.ConfigFile)));
-        }
-        catch (Exception ex)
-        {
-            return "unreadable:" + ex.GetType().Name;
-        }
     }
 
     private static bool ConfigMatches(VaultConfig? actual, VaultConfig expected) =>

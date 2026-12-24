@@ -189,27 +189,32 @@ internal sealed class UninstallForm : Form
              doShortcuts = _chkShortcuts.Checked, doTemp = _chkTemp.Checked;
         var svc = _svc;
 
-        // P-C：恢复收尾、批量解除锁、清理残留都需要拿全局锁并做磁盘读写，统一放到后台可取消任务。
+        // T2：取消语义贯穿所有阶段——每个阶段开始前、每个耗时/外呼操作返回后（含最后一个操作）都统一抛出
+        // OperationCanceledException；BusyForm 捕获后返回 false，界面不会进入密码确认或数据删除计划。
+        void CheckCancel(CancellationToken token) => token.ThrowIfCancellationRequested();
         try
         {
             cancelled = !await BusyForm.RunCancellableAsync(this, "正在执行清理步骤…", (ct, progress) =>
             {
+                CheckCancel(ct);
                 if (doJournals && journalsCount > 0)
                 {
                     progress.Report("正在收尾恢复记录…");
                     try
                     {
-                        var r = svc.RecoverAll();
+                        var r = svc.RecoverAll(); // 该接口暂不支持中途取消：返回后立刻复查取消状态
+                        CheckCancel(ct);
                         stepLines.Add("• 恢复记录：收尾 " + r.Recovered + " 项，冲突 " + r.Conflicts + " 项" +
                                       (r.Uncleaned.Count > 0 ? $"（{r.Uncleaned.Count} 个日志删不掉，稍后可重试）" : ""));
                     }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
                         Interlocked.Increment(ref failed);
                         stepLines.Add("• 恢复记录：失败 —— " + ex.Message);
                     }
                 }
-                if (ct.IsCancellationRequested) { stepLines.Add("• 后续清理步骤：已取消（未开始）。"); return; }
+                CheckCancel(ct);
 
                 if (doLocks && stateLocks > 0)
                 {
@@ -217,16 +222,18 @@ internal sealed class UninstallForm : Form
                     try
                     {
                         int ok = svc.UnlockAllLocked(out int fail, progress, ct);
+                        CheckCancel(ct); // 即使部分已解除，取消后也停止后续阶段并要求用户重新核对
                         Interlocked.Add(ref failed, fail);
                         stepLines.Add($"• 防误删锁：已解除 {ok} 个" + (fail > 0 ? $"，{fail} 个失败/未处理" : "") + "。");
                     }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
                         Interlocked.Increment(ref failed);
                         stepLines.Add("• 防误删锁：失败 —— " + ex.Message);
                     }
                 }
-                if (ct.IsCancellationRequested) { stepLines.Add("• 后续清理步骤：已取消（未开始）。"); return; }
+                CheckCancel(ct);
 
                 if (doMenu)
                 {
@@ -234,14 +241,17 @@ internal sealed class UninstallForm : Form
                     try
                     {
                         ShellMenu.Unregister();
+                        CheckCancel(ct);
                         stepLines.Add("• 右键菜单与 .fvlock 关联：已注销。");
                     }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
                         Interlocked.Increment(ref failed);
                         stepLines.Add("• 右键菜单：注销失败 —— " + ex.Message);
                     }
                 }
+                CheckCancel(ct);
 
                 if (doShortcuts)
                 {
@@ -249,23 +259,31 @@ internal sealed class UninstallForm : Form
                     int removed = 0, bad = 0;
                     foreach (string link in new[] { Shortcuts.DesktopLink, Shortcuts.StartMenuLink })
                     {
+                        CheckCancel(ct);
                         if (!Shortcuts.Exists(link)) continue;
                         if (Shortcuts.Remove(link, out _)) removed++;
                         else bad++;
+                        CheckCancel(ct); // 删除每个快捷方式后复查取消
                     }
                     Interlocked.Add(ref failed, bad);
                     stepLines.Add("• 快捷方式：已删除 " + removed + " 个" + (bad > 0 ? "，" + bad + " 个失败" : "") + "。");
                 }
-
-                if (ct.IsCancellationRequested) { stepLines.Add("• 临时残留：已取消（未开始）。"); return; }
+                CheckCancel(ct);
 
                 if (doTemp)
                 {
                     progress.Report("正在清理临时残留…");
-                    int left = VaultService.CleanupLeftovers(progress);
+                    int left = VaultService.CleanupLeftovers(progress, ct); // 传入取消令牌，清理循环内每个目录前响应取消
+                    CheckCancel(ct);
                     stepLines.Add("• 临时残留：" + (left == 0 ? "已清理。" : "还有 " + left + " 个正在使用，稍后会自动清理。"));
                 }
+                // 最后一个操作之后再次复查取消：保证“取消”不会因恰好发生在末尾而被当作执行完成
+                CheckCancel(ct);
             });
+        }
+        catch (OperationCanceledException)
+        {
+            cancelled = true;
         }
         catch (Exception ex)
         {
@@ -276,11 +294,11 @@ internal sealed class UninstallForm : Form
         if (cancelled)
         {
             failed++;
-            report.AppendLine("• 清理步骤：已取消，未进入数据删除阶段。");
+            report.AppendLine("• 清理步骤：已取消，未进入数据删除阶段。已完成步骤的结果见上，可重新打开向导核对后继续。");
         }
 
         DataRemovalApproved = false;
-        if (_chkData.Checked)
+        if (_chkData.Checked && !cancelled)
         {
             // Q20：验密前先复核“所有未收尾项已清除且此前步骤无失败”，任何不满足都阻止删除数据并展示逐项报告
             var after = Uninstall.Inspect(_svc);

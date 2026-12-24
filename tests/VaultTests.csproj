@@ -15,6 +15,7 @@
   <ItemGroup>
     <Compile Include="..\src\FolderVault\Core\Crypto.cs" />
     <Compile Include="..\src\FolderVault\UI\ErrorGuide.cs" />
+    <Compile Include="..\src\FolderVault\Core\TestIsolation.cs" />
     <Compile Include="..\src\FolderVault\Core\Store.cs" />
     <Compile Include="..\src\FolderVault\Core\Journal.cs" />
     <Compile Include="..\src\FolderVault\Core\Container.cs" />
@@ -49,6 +50,7 @@
     <Compile Include="Program.cs" />
     <Compile Include="ReviewRegressionTests.cs" />
     <Compile Include="Round2RegressionTests.cs" />
+    <Compile Include="FinalRegressionTests.cs" />
   </ItemGroup>
 
 </Project>

@@ -15,16 +15,29 @@ internal sealed partial class VaultService
     public PendingOpsInfo InspectPendingOperations()
     {
         var info = new PendingOpsInfo();
+        // T3：四态读取搬迁计划——只有“确定缺失”才算没有计划；不可读取/损坏都必须按待核对待处理
         try
         {
-            var plan = MoveJournal.LoadEffective(EncKey, MacKey);
-            if (plan != null)
+            var insp = MoveJournal.Inspect(EncKey, MacKey);
+            if (insp.State == MoveJournalState.Valid && insp.Plan != null)
             {
                 info.MovePending = true;
-                info.MovePhase = plan.Phase;
-                info.MoveItems = plan.Items.Count;
-                info.Issues.Add("未完成的数据位置搬迁（阶段：" + plan.Phase + "，条目：" + plan.Items.Count +
+                info.MovePhase = insp.Plan.Phase;
+                info.MoveItems = insp.Plan.Items.Count;
+                info.Issues.Add("未完成的数据位置搬迁（阶段：" + insp.Plan.Phase + "，条目：" + insp.Plan.Items.Count +
                                 "），请先重启程序让搬家收尾或按迁移日志人工核对");
+            }
+            else if (insp.State == MoveJournalState.Unreadable)
+            {
+                info.MovePending = true;
+                info.CheckFailed = true;
+                info.Issues.Add("数据位置搬迁计划当前无法读取（被占用或无权限，状态未核实，不能视为无计划）：" + insp.Error);
+            }
+            else if (insp.State == MoveJournalState.Corrupt)
+            {
+                info.MovePending = true;
+                info.CheckFailed = true;
+                info.Issues.Add("数据位置搬迁计划文件存在但无法解析/校验（状态未核实，不能视为无计划）：" + insp.Error);
             }
         }
         catch (Exception ex)

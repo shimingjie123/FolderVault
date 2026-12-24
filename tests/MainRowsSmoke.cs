@@ -241,9 +241,10 @@ internal static class MainRowsSmoke
             check("恢复锁定前置：解锁后不再锁定", !FileLock.IsLocked(unfinished));
 
             var relockWarnings = new List<string>();
-            var relocked = (List<string>)typeof(MainForm)
+            var relockOutcome = typeof(MainForm)
                 .GetMethod("RelockUnfinishedTargets", Flag)!
-                .Invoke(form, new object[] { new[] { unfinished }, relockWarnings })!;
+                .Invoke(form, new object?[] { new[] { unfinished }, relockWarnings, null })!; // U2：第三参数为可选原始属性表
+            var relocked = (List<string>)relockOutcome.GetType().GetProperty("Relocked")!.GetValue(relockOutcome)!;
             check("转换中断恢复：仍在原处的项目被重新锁定",
                 relocked.Count == 1 && FileLock.IsLocked(unfinished));
             check("转换中断恢复：重新登记进锁台账且无告警",

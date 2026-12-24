@@ -14,14 +14,31 @@ internal static class UiSmoke
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+
+        // V02：测试环境隔离——独立临时目录、数据目录、测试保险箱根与自定义根，未配置即停止。
+        string work = Path.Combine(AppContext.BaseDirectory, "_uidata", Guid.NewGuid().ToString("N")[..6]);
+        string temp = Path.Combine(work, "tmp");
+        Directory.CreateDirectory(work);
+        Directory.CreateDirectory(temp);
+        string repoRootForTests = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\.."));
+        string customRootForTests = Path.Combine(repoRootForTests, ".screenshots");
+        Environment.SetEnvironmentVariable("TMP", temp);
+        Environment.SetEnvironmentVariable("TEMP", temp);
+        Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", Path.Combine(work, "appdata"));
+        Environment.SetEnvironmentVariable("FOLDERVAULT_VAULTROOT", Path.Combine(work, "vaultroot"));
+        Environment.SetEnvironmentVariable("FOLDERVAULT_TEST_ROOTS",
+            work + ";" + Path.Combine(AppContext.BaseDirectory, "_shotdata") + ";" + customRootForTests);
+        TestIsolation.Configure(work, Path.Combine(AppContext.BaseDirectory, "_shotdata"), customRootForTests);
+
         if (cliArgs.Length > 0 && cliArgs[0] == "--shots-empty") { UiShots.Run(empty: true); return 0; }
         if (cliArgs.Length > 0 && cliArgs[0] == "--shots") { UiShots.Run(empty: false); return 0; }
 
-        string data = Path.Combine(AppContext.BaseDirectory, "_uidata", Guid.NewGuid().ToString("N")[..6]);
-        string vaultRoot = Path.Combine(AppContext.BaseDirectory, "_uidata", "vault_" + Guid.NewGuid().ToString("N")[..6]);
+        // V02：数据目录/保险箱根/样本源都必须位于已批准的隔离根（work）内，不能另建未批准的 _uidata 子目录
+        string data = Path.Combine(work, "appdata");
+        string vaultRoot = Path.Combine(work, "vaultroot");
         Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", data);
         Environment.SetEnvironmentVariable("FOLDERVAULT_VAULTROOT", vaultRoot);
-        string src = Path.Combine(AppContext.BaseDirectory, "_uidata", "uisrc_" + Guid.NewGuid().ToString("N")[..6]);
+        string src = Path.Combine(work, "uisrc");
         Directory.CreateDirectory(data);
         Directory.CreateDirectory(vaultRoot);
         Directory.CreateDirectory(src);
@@ -144,7 +161,7 @@ internal static class UiSmoke
                     typeof(MoveVaultForm).GetMethod("ShowMoveFailure", BindingFlags.NonPublic | BindingFlags.Instance)!
                         .Invoke(move, new object[]
                         {
-                            new MoveResult { Ok = false, Cancelled = true, Message = "已取消：数据仍在原来的位置。" }
+                            new MoveResult { Ok = false, Cancelled = true, SafeToRetry = true, Message = "已取消：数据仍在原来的位置。" }
                         });
                 }
                 finally

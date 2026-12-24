@@ -269,11 +269,9 @@ internal sealed partial class VaultService
                 SetHealthFix(item, "从容器扫描重建索引", cancel =>
                 {
                     var r = RebuildFromContainers(null, cancel);
-                    if (!r.Persisted) throw new InvalidOperationException("重建未完成落盘，索引状态未改变。");
-                    return "重建完成：扫描 " + r.Scanned + "，补回 " + r.Added + "，修正路径 " + r.PathCorrected +
-                           "，跳过 " + r.Skipped +
-                           (r.AmbiguousPaths > 0 ? "，多位置待人工选择 " + r.AmbiguousPaths : "") +
-                           (r.Corrupt > 0 ? "，损坏 " + r.Corrupt : "") + "。";
+                    // U1：预览/冲突/写入失败都不是“已修复”；抛出统一文案，提示不能宣称完成
+                    if (!IsRebuildFixSucceeded(r)) throw new InvalidOperationException(FormatRebuildResult(r));
+                    return FormatRebuildResult(r);
                 });
             }
             else if (!hasMain || !hasBackup || genMain < 0 || genBackup < 0)
@@ -286,8 +284,15 @@ internal sealed partial class VaultService
                     {
                         EnsureCurrentConfig(); // Q13：未完成改密/旧代际会话不得重写索引
                         EnsureIndexUsable();
+                        _mutationSeq++; // S3：修复动作写入索引，旧刷新快照随即失效
                         MergeDiskIndexForRewrite();
                         Store.WithIndexLock(() => Store.SaveIndexSnapshot(Items, EncKey, MacKey));
+                        try
+                        {
+                            _appliedIndexGeneration = Math.Max(_appliedIndexGeneration,
+                                Store.ReadEffectiveIndexGeneration(EncKey, MacKey));
+                        }
+                        catch (Exception) { }
                     });
                     return "已按磁盘最新索引补齐主备快照。";
                 });
@@ -341,7 +346,8 @@ internal sealed partial class VaultService
                 SetHealthFix(item, "按磁盘重建索引", cancel =>
                 {
                     var r = RebuildFromContainers(null, cancel);
-                    return "重建完成：扫描 " + r.Scanned + "，补回 " + r.Added + "，修正路径 " + r.PathCorrected + "。";
+                    if (!IsRebuildFixSucceeded(r)) throw new InvalidOperationException(FormatRebuildResult(r));
+                    return FormatRebuildResult(r);
                 });
             }
         }
@@ -407,9 +413,10 @@ internal sealed partial class VaultService
                         if (removed > 0 || added) SaveConfigSealed(cfg);
                     });
                     var rb = RebuildFromContainers(null, cancel); // 补回未进索引的 .fvlock 并保留台账线索
+                    if (!IsRebuildFixSucceeded(rb)) throw new InvalidOperationException(FormatRebuildResult(rb));
                     return "已清理 " + removed + " 条确认缺失的登记" +
                            (protectedKeptOffline > 0 ? "，保留 " + protectedKeptOffline + " 条离线卷登记" : "") +
-                           "；补登记并重建核对完成（索引补回 " + rb.Added + " 项）。";
+                           "。\n" + FormatRebuildResult(rb);
                 });
             }
         }

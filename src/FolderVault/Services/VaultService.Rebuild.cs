@@ -98,6 +98,11 @@ internal sealed partial class VaultService
         Add(cfg?.VaultRoot);
         if (cfg?.VaultRoots != null) foreach (var h in cfg.VaultRoots) Add(h);
         if (cfg?.KnownVolumes != null) foreach (var v in cfg.KnownVolumes) Add(v);
+#if FOLDERVAULT_TESTHOOK
+        // V02：测试构建禁止枚举真实驱动器；只把显式批准且位于隔离根内的合成目录当作"卷根"。
+        // 未配置隔离根时 TestIsolation 会直接抛异常停止，不会回退到生产默认位置。
+        foreach (var r in TestIsolation.ApprovedVolumeRoots()) Add(r);
+#else
         // 所有就绪的本地卷（与枚举范围一致）：未使用的空卷目录不存在属于“确认不存在”，不会误报
         try
         {
@@ -113,6 +118,7 @@ internal sealed partial class VaultService
             }
         }
         catch (Exception) { }
+#endif
         return roots;
     }
     // ---------- 重建 ----------
@@ -352,6 +358,7 @@ internal sealed partial class VaultService
             {
                 r.Incomplete = true;
                 r.Persisted = false;
+                r.Outcome = RebuildOutcome.Preview;
                 result = r;
                 var reasons = new List<string>();
                 if (r.UnreadableDirectories > 0) reasons.Add(r.UnreadableDirectories + " 个保险箱目录无法读取");
@@ -459,6 +466,7 @@ internal sealed partial class VaultService
             if (r.AmbiguousPaths > 0 && (IndexMissing || IndexDamaged))
             {
                 r.Persisted = false;
+                r.Outcome = RebuildOutcome.Conflict;
                 result = r;
                 throw new InvalidOperationException(
                     "有 " + r.AmbiguousPaths + " 条记录存在内容不一致的多个同 ID 副本，保留全部文件待人工选择。" +
@@ -473,12 +481,14 @@ internal sealed partial class VaultService
                 catch (Exception ex)
                 {
                     r.Persisted = false;
+                    r.Outcome = RebuildOutcome.Conflict;
                     result = r;
                     throw new InvalidOperationException("提交前无法重新读取磁盘索引，已中止重建并保留原样，请刷新后重试：" + ex.Message, ex);
                 }
                 if (!string.Equals(IndexSignature(freshDisk), baselineSignature, StringComparison.Ordinal))
                 {
                     r.Persisted = false;
+                    r.Outcome = RebuildOutcome.Conflict;
                     result = r;
                     throw new InvalidOperationException(
                         "重建期间索引已被其他 FolderVault 窗口更新（例如保存了备注或完成修复）。已中止本次提交以免覆盖新数据，请刷新列表后重新执行重建。");
@@ -487,7 +497,20 @@ internal sealed partial class VaultService
 
             if (r.Added > 0 || r.PathCorrected > 0 || IndexMissing || IndexDamaged || _forceIndexRewrite)
             {
-                Store.WithIndexLock(() => Store.SaveIndexSnapshot(working, EncKey, MacKey));
+                try
+                {
+                    Store.WithIndexLock(() => Store.SaveIndexSnapshot(working, EncKey, MacKey));
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    // U1：扫描、合并都已完成但写盘失败：明确返回“写入失败”，不抛成通用错误，也不改内存/磁盘状态
+                    r.Persisted = false;
+                    r.Outcome = RebuildOutcome.WriteFailed;
+                    result = r;
+                    Audit.Log("rebuild", "write-failed|" + ex.GetType().Name);
+                    return;
+                }
                 Items.Clear();
                 Items.AddRange(working);
                 _dirty.Clear();
@@ -496,8 +519,18 @@ internal sealed partial class VaultService
                 IndexMissing = false;
                 IndexDamaged = false;
                 IndexUnreadable = false;
+                _mutationSeq++; // S3：重建落盘也是一次本地写入，旧刷新快照随即失效
+                try
+                {
+                    _appliedIndexGeneration = Math.Max(_appliedIndexGeneration,
+                        Store.ReadEffectiveIndexGeneration(EncKey, MacKey));
+                }
+                catch (Exception) { }
             }
 
+            // U1：落盘成功即为 Committed；“部分完成”（有容器被跳过/损坏/冲突/他人容器未纳入）由统一格式化
+            // 依据计数判定并明确告知，绝不笼统说成“重建完成/已修复”。
+            r.Outcome = RebuildOutcome.Committed;
             result = r;
             Audit.Log("rebuild", "scanned=" + r.Scanned + "|added=" + r.Added +
                                  "|corrected=" + r.PathCorrected + "|corrupt=" + r.Corrupt + "|foreign=" + r.Foreign +
@@ -505,6 +538,60 @@ internal sealed partial class VaultService
                                  "|duplicates=" + r.ConfirmedDuplicates);
         });
         return result!;
+    }
+
+    /// <summary>U1：供健康修复与主界面共用的状态判定与格式化，四类入口口径一致。</summary>
+    internal static bool IsRebuildFixSucceeded(RebuildResult r) =>
+        r.Persisted && !r.Incomplete && r.Outcome == RebuildOutcome.Committed;
+
+    internal static bool IsRebuildPartial(RebuildResult r) =>
+        r.Persisted && r.Outcome == RebuildOutcome.Committed &&
+        (r.Corrupt > 0 || r.AmbiguousPaths > 0 || r.ConfirmedDuplicates > 0 ||
+         r.TemporarilyUnavailable > 0 || r.OfflineKnownItems > 0 || r.UnreadableDirectories > 0 ||
+         r.MissingProtected > 0);
+
+    /// <summary>U1：一句话状态标题（预览 / 冲突 / 写入失败 / 部分完成 / 确已提交）。</summary>
+    internal static string RebuildOutcomeTitle(RebuildResult r)
+    {
+        if (r.Incomplete || r.Outcome == RebuildOutcome.Preview) return "仅预览（扫描不完整，未写入索引）";
+        switch (r.Outcome)
+        {
+            case RebuildOutcome.Conflict: return "存在冲突（未写入索引，原状态保留）";
+            case RebuildOutcome.WriteFailed: return "写入失败（索引未更新）";
+        }
+        if (!r.Persisted) return "未写入索引";
+        if (IsRebuildPartial(r)) return "部分完成（已写入已确认的部分，其余需处理）";
+        if (r.Added == 0 && r.PathCorrected == 0) return "已核对（索引已是最新，无需改动）";
+        return "已提交（索引已更新）";
+    }
+
+    /// <summary>U1：完整结果文本。健康修复返回值/异常信息与主界面提示都来自这里。</summary>
+    internal static string FormatRebuildResult(RebuildResult r)
+    {
+        var sb = new StringBuilder();
+        sb.Append("重建结果：").Append(RebuildOutcomeTitle(r)).Append("。\n");
+        sb.Append("扫描 ").Append(r.Scanned).Append(" 个容器：补回 ").Append(r.Added).Append(" 条，修正路径 ")
+          .Append(r.PathCorrected).Append(" 条，跳过 ").Append(r.Skipped).Append(" 个。");
+        if (r.ConfirmedDuplicates > 0)
+            sb.Append("\n内容完全一致并按确定优先级选址的重复副本：").Append(r.ConfirmedDuplicates).Append(" 个（保留全部文件，仅选址一条）。");
+        if (r.AmbiguousPaths > 0)
+            sb.Append("\n需要人工选择的冲突：").Append(r.AmbiguousPaths).Append(" 组（同 ID 副本内容不一致或旧记录对应多处，全部文件已保留）。");
+        if (r.TemporarilyUnavailable > 0) sb.Append("\n暂时被占用/无权限读取（不等于损坏）：").Append(r.TemporarilyUnavailable).Append(" 个。");
+        if (r.OfflineKnownItems > 0) sb.Append("\n当前找不到的已登记容器：").Append(r.OfflineKnownItems).Append(" 个。");
+        if (r.UnreadableDirectories > 0) sb.Append("\n无法读取的目录：").Append(r.UnreadableDirectories).Append(" 个。");
+        if (r.Corrupt > 0) sb.Append("\n损坏或元数据非法、已跳过：").Append(r.Corrupt).Append(" 个。");
+        if (r.MissingProtected > 0) sb.Append("\n台账中有 ").Append(r.MissingProtected).Append(" 个 .fvlock 当前找不到，未加入列表。");
+        if (r.Foreign > 0) sb.Append("\n属于本机其他 Windows 账户的容器：").Append(r.Foreign).Append(" 个（已跳过，不会被计入损坏）。");
+
+        if (r.Incomplete || r.Outcome == RebuildOutcome.Preview)
+            sb.Append("\n\n本次只是预览：没有写入索引，也没有清除“索引缺失/损坏”标记。请解除占用、接回磁盘或恢复访问后重新执行。");
+        else if (r.Outcome == RebuildOutcome.Conflict)
+            sb.Append("\n\n本次没有写入索引。请先处理上述冲突（移除内容不一致的重复副本或逐条确认归属），刷新后重新执行。");
+        else if (r.Outcome == RebuildOutcome.WriteFailed)
+            sb.Append("\n\n扫描与合并已完成，但索引写盘失败，磁盘索引保持原样。请检查磁盘空间与权限后重试。");
+        else if (IsRebuildPartial(r))
+            sb.Append("\n\n已写入可确认的部分；上面列出的跳过/冲突/损坏项尚未纳入索引，请处理后重新核对。");
+        return sb.ToString();
     }
 
     private sealed class RebuildCandidate
@@ -735,17 +822,17 @@ internal sealed partial class VaultService
         }
 
 #if FOLDERVAULT_TESTHOOK
-        string? testRoot = Environment.GetEnvironmentVariable("FOLDERVAULT_VAULTROOT");
-        if (!string.IsNullOrWhiteSpace(testRoot))
+        // V02：测试构建只扫描已批准的合成保险箱目录（FOLDERVAULT_VAULTROOT），绝不枚举真实驱动器；
+        // 未配置隔离根时 TestIsolation 直接抛异常停止。
+        foreach (var (scopePath, legacy) in TestIsolation.VaultDirScopes())
         {
-            string baseDir = Path.Combine(testRoot!, "vault");
-            string userDir = Path.Combine(baseDir, AppPaths.UserVaultDirName);
-            if (Directory.Exists(userDir) && seen.Add(userDir)) yield return new VaultDirScope(userDir, false);
-            if (Directory.Exists(baseDir) && seen.Add(baseDir)) yield return new VaultDirScope(baseDir, true);
-            yield break;
+            bool exists;
+            try { exists = Directory.Exists(scopePath); }
+            catch (Exception) { exists = false; }
+            if (exists && seen.Add(scopePath)) yield return new VaultDirScope(scopePath, legacy);
         }
-#endif
-
+        yield break;
+#else
         DriveInfo[] drives;
         try { drives = DriveInfo.GetDrives(); }
         catch (Exception) { yield break; }
@@ -782,6 +869,7 @@ internal sealed partial class VaultService
                 if (exists && seen.Add(scope.Path)) yield return scope;
             }
         }
+#endif
     }
 
     /// <summary>某个根目录下属于本工具的两种目录：按账户隔离的新布局与 2.5.0 的旧共用布局。</summary>

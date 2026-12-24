@@ -266,6 +266,14 @@ internal sealed class RotationManifest
         byte[] json = Crypto.DecryptBytes(Convert.FromBase64String(ProgressEncrypted), encKey, macKey);
         return JsonSerializer.Deserialize<ProgressSet>(json) ?? new ProgressSet();
     }
+
+    /// <summary>
+    /// C3：清单是否携带“固定的应处理集合”。旧版（极早期）清单完全没有 ProgressEncrypted 字段，只能重新清点；
+    /// 新版即使保险箱为空也会持久化一个明确的空集合（ProgressEncrypted 非空、Required.Count == 0）。
+    /// 续做前的覆盖检查与实际执行阶段必须使用这同一个判断，绝不能把明确的空集合当成缺省格式跳过检查。
+    /// </summary>
+    public static bool HasFixedContainerSet(RotationManifest manifest) =>
+        !string.IsNullOrEmpty(manifest.ProgressEncrypted);
 }
 
 /// <summary>Q-02：改密预检结果（只读，不改动任何数据）。</summary>
@@ -302,6 +310,8 @@ internal sealed partial class VaultService
 #if FOLDERVAULT_TESTHOOK
     /// <summary>测试钩子：每个容器轮换成功后调用（参数为容器路径）。</summary>
     public static Action<string>? RotationContainerDone = null;
+    /// <summary>测试钩子：改密清单落盘后、轮换开始前调用（参数为已保存的清单）。</summary>
+    public static Action<RotationManifest>? RotationManifestSaved = null;
 #endif
 
     /// <summary>
@@ -467,6 +477,10 @@ internal sealed partial class VaultService
 
         try
         {
+#if FOLDERVAULT_TESTHOOK
+            // C3 回归：清单落盘后、开始轮换前的注入点（可在此模拟取消/断电，空集合也会经过这里）
+            RotationManifestSaved?.Invoke(manifest);
+#endif
             var rotateWarnings = RotateAllContainers(manifest, oldEnc, oldMac, newEnc, newMac, progress, ct);
 
             // 容器全部轮换并核验后，同步用新密钥重封锁台账，再用新密钥写主备一致的全量索引快照
@@ -708,7 +722,10 @@ internal sealed partial class VaultService
         byte[] newEnc, byte[] newMac)
     {
         var set = manifest.GetProgress(newEnc, newMac);
-        if (set.Required.Count == 0) return; // 极早期没有固定集合的清单，沿用原来的重新收集逻辑
+        // C3：只有旧版“缺省无集合”的清单才回退到重新清点（保持历史兼容）；
+        // 新版明确记录的空集合同样必须经过完整的当前状态检查：中断期间只要出现原计划未包含的数据，
+        // 一律不得宣布完成或切换配置（否则这些仍用旧密钥的容器会在改密完成后无法验证/取回）。
+        if (!RotationManifest.HasFixedContainerSet(manifest)) return;
 
         static string Full(string p)
         {
@@ -761,9 +778,11 @@ internal sealed partial class VaultService
     {
         var warnings = new List<string>();
         var set = manifest.GetProgress(newEnc, newMac);
-        var containers = set.Required.Count > 0 || manifest.ProgressEncrypted.Length > 0
+        // C3：与续做覆盖检查共用同一个清单判断规则：只有真正缺省的旧格式才重新清点，
+        // 新版明确的空集合就是“应处理 0 项”，不能因为为空就退回去重新收集当前目录。
+        var containers = RotationManifest.HasFixedContainerSet(manifest)
             ? set.Required
-            : CollectRotationContainers(warnings); // 仅兼容极早期无集合字段的清单
+            : CollectRotationContainers(warnings);
         var abandonedSet = new HashSet<string>(set.Abandoned, StringComparer.OrdinalIgnoreCase);
 
         // 预检之后、动手之前再确认清单非空时全部容器可定位（已用新密钥完成的除外）
@@ -802,6 +821,8 @@ internal sealed partial class VaultService
             }
         }
 
+        // C3：即使应处理集合为空，取消请求也必须在切换配置之前生效（保留清单，交给下次原密码续做）
+        ct.ThrowIfCancellationRequested();
         return warnings;
     }
 

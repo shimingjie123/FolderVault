@@ -11,15 +11,27 @@ namespace FolderVault.Bench;
 internal static class Bench
 {
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = false };
+    private static string _root = "";
 
     private static void Main(string[] args)
     {
         var sizes = args.Length > 0 ? args.Select(int.Parse).ToArray() : new[] { 500, 5000 };
 
-        string root = Path.Combine(Path.GetTempPath(), "fvb_" + Guid.NewGuid().ToString("N")[..8]);
-        Directory.CreateDirectory(root);
-        Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", root);
-        Environment.SetEnvironmentVariable("FOLDERVAULT_VAULTROOT", Path.Combine(root, "vaultroot"));
+        string root = Path.Combine(AppContext.BaseDirectory, "_benchtmp", Guid.NewGuid().ToString("N")[..8]);
+        _root = root;
+        string temp = Path.Combine(root, "tmp");
+        string data = Path.Combine(root, "data");
+        string vaultRoot = Path.Combine(root, "vaultroot");
+        Directory.CreateDirectory(temp);
+        Directory.CreateDirectory(data);
+        Directory.CreateDirectory(vaultRoot);
+        // V02：基准进程同样启用测试隔离闸门（独立 TEMP、数据目录、测试保险箱根），绝不枚举真实驱动器
+        Environment.SetEnvironmentVariable("TMP", temp);
+        Environment.SetEnvironmentVariable("TEMP", temp);
+        Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", data);
+        Environment.SetEnvironmentVariable("FOLDERVAULT_VAULTROOT", vaultRoot);
+        Environment.SetEnvironmentVariable("FOLDERVAULT_TEST_ROOTS", root);
+        TestIsolation.Configure(root);
 
         Console.WriteLine("# FolderVault 索引 IO 基准（" + Environment.MachineName + "）");
         Console.WriteLine("- 运行时：" + Environment.Version + " / " + Environment.OSVersion.VersionString);
@@ -46,7 +58,7 @@ internal static class Bench
     private static void RunScale(int size, byte[] enc, byte[] mac)
     {
         var items = Generate(size);
-        string dir = Path.Combine(Path.GetTempPath(), "fvb_" + Guid.NewGuid().ToString("N")[..8]);
+        string dir = Path.Combine(_root, "scale_" + size);
         Directory.CreateDirectory(dir);
         Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", dir);
 

@@ -21,11 +21,21 @@ internal static class TestProgram
         string work = Path.Combine(AppContext.BaseDirectory, "_testtmp", Guid.NewGuid().ToString("N")[..8]);
         string data = Path.Combine(work, "appdata");
         string vaultRoot = Path.Combine(work, "vaultroot");
+        string temp = Path.Combine(work, "tmp");
         Directory.CreateDirectory(work);
         Directory.CreateDirectory(data);
         Directory.CreateDirectory(vaultRoot);
+        Directory.CreateDirectory(temp);
+        // V02：先完成测试环境隔离（临时目录、数据目录、测试保险箱根、自定义根），再跑任何业务用例。
+        Environment.SetEnvironmentVariable("TMP", temp);
+        Environment.SetEnvironmentVariable("TEMP", temp);
         Environment.SetEnvironmentVariable("FOLDERVAULT_DATA", data);
         Environment.SetEnvironmentVariable("FOLDERVAULT_VAULTROOT", vaultRoot);
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\.."));
+        string customRoot = Path.Combine(repoRoot, ".screenshots");
+        Environment.SetEnvironmentVariable("FOLDERVAULT_TEST_ROOTS", work + ";" + customRoot);
+        TestIsolation.Configure(work, customRoot);
+        Console.WriteLine("[V02] 测试隔离已启用：" + TestIsolation.Describe());
 
         try
         {
@@ -64,6 +74,7 @@ internal static class TestProgram
 
     private static void RunTests(string work)
     {
+        FinalRegressionTests.Run(work, Check);
         TestParallelInitialization(work);
         TestRecoveryKey(work);
         TestIndexFormat(work);

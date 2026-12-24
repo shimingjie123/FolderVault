@@ -173,6 +173,21 @@ internal sealed class RebuildResult{
     public int ConfirmedDuplicates { get; set; }
     /// <summary>Q06：同 ID 多处副本内容不一致，保留全部文件待人工选择。</summary>
     public List<string> AmbiguousIds { get; set; } = new();
+    /// <summary>U1：重建的真实结果状态（界面与健康修复统一据此判断，不再把预览/冲突/写入失败说成已完成）。</summary>
+    public RebuildOutcome Outcome { get; set; } = RebuildOutcome.Committed;
+}
+
+/// <summary>U1：一次重建/修复尝试的五种真实结局。</summary>
+internal enum RebuildOutcome
+{
+    /// <summary>扫描完整、结果已写入磁盘索引（可能含被跳过/损坏/冲突条目 → 部分完成）。</summary>
+    Committed,
+    /// <summary>扫描不完整，只生成预览：未写入索引、未清除缺失/损坏标记。</summary>
+    Preview,
+    /// <summary>存在需人工处理的冲突（多位置不一致副本、并发修改或基线不可读）：未写入。</summary>
+    Conflict,
+    /// <summary>扫描与合并完成但写盘失败：磁盘索引保持原样。</summary>
+    WriteFailed
 }
 
 internal sealed partial class VaultService : IVaultService
@@ -184,6 +199,10 @@ internal sealed partial class VaultService : IVaultService
     public static Action<string>? AfterIndexCommit = null;
     /// <summary>测试钩子：恢复到最终目标之前调用（参数为计划目标路径）。</summary>
     public static Action<string>? BeforeCommitMove = null;
+    /// <summary>S3 回归：Persist 已宣告本地写入（_mutationSeq 递增）但尚未拿到索引锁时的同步点。</summary>
+    public static Action? PersistMutationStarted = null;
+    /// <summary>T1 回归：临时副本指纹已核对、删除前（索引锁外）的同步点；参数为待删目录。</summary>
+    public static Action<string>? TempWorkspacePreDeleteHook = null;
 #endif
 
     public byte[] EncKey { get; private set; }
@@ -304,6 +323,10 @@ internal sealed partial class VaultService : IVaultService
     private string _sessionVaultRoot = "";
     private readonly Dictionary<string, VaultItem> _dirty = new();
     private readonly HashSet<string> _removed = new();
+    /// <summary>S3：本地写入开始即递增；刷新快照携带捕获时的序号，写入开始后旧快照一律失效。</summary>
+    private long _mutationSeq;
+    /// <summary>S2/S3：本会话最近一次成功应用或写入的最大索引代际（-1=未知）；旧代际快照不得回退覆盖。</summary>
+    private long _appliedIndexGeneration = -1;
 
     private VaultService(byte[] encKey, byte[] macKey, List<VaultItem> items)
     {

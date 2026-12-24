@@ -443,6 +443,7 @@ internal sealed partial class VaultService
     {
         string trimmed = (note ?? "").Trim();
         if (trimmed.Length > 200) throw new InvalidOperationException("备注最多 200 个字符。");
+        _mutationSeq++; // S3：直接写索引的路径同样宣告本地写入，旧刷新快照随即失效
 
         // I03：在全局锁内读取最新磁盘索引，只改 Note 字段：
         // 1) 不基于旧会话对象整条 upsert，绝不回写 B 迁移后的旧路径或复活 B 已删除的项；
@@ -463,6 +464,12 @@ internal sealed partial class VaultService
                 // 写盘成功后再同步本会话内存对象，不无条件重读一次索引
                 var local = Items.FirstOrDefault(i => string.Equals(i.Id, latest.Id, StringComparison.OrdinalIgnoreCase));
                 if (local != null) local.Note = trimmed;
+                try
+                {
+                    _appliedIndexGeneration = Math.Max(_appliedIndexGeneration,
+                        Store.ReadEffectiveIndexGeneration(EncKey, MacKey));
+                }
+                catch (Exception) { }
             });
         });
         Audit.Log("item", "note|" + item.Id[..8] + "|" + (trimmed.Length == 0 ? "clear" : "set"));
@@ -512,6 +519,10 @@ internal sealed partial class VaultService
         if (IndexUnreadable)
             throw new InvalidOperationException(
                 "索引文件当前无法读取（权限不足或被占用），已拒绝写入以免覆盖既有记录。");
+        _mutationSeq++; // S3：写入一开始，此前发起的刷新快照即失效
+#if FOLDERVAULT_TESTHOOK
+        PersistMutationStarted?.Invoke();
+#endif
         Store.WithIndexLock(() =>
         {
             bool filesMissing = !File.Exists(AppPaths.IndexFile) && !File.Exists(AppPaths.IndexBackup);
@@ -524,12 +535,24 @@ internal sealed partial class VaultService
                     "索引文件缺失或当前不可写。请使用「工具 → 从容器重建索引」完整扫描恢复后再试。");
             }
 
-            var state = _forceIndexRewrite
-                ? new Store.IndexLoadState { Items = new List<VaultItem>() }
-                : Store.LoadIndexState(EncKey, MacKey);
+            // S2：普通写入不能因为历史遗留的强制重写标志，就用空基线覆盖有效索引。
+            // 先尝试读取磁盘上的最新索引状态；只有磁盘确实读不出来（本会话因索引损坏进入待重写状态）才允许空基线。
+            Store.IndexLoadState? state = null;
+            string readFailure = "";
+            try { state = Store.LoadIndexState(EncKey, MacKey); }
+            catch (Exception ex) { readFailure = ex.Message; }
+            bool forcedEmpty = false;
+            if (state == null)
+            {
+                if (!_forceIndexRewrite || filesMissing)
+                    throw new InvalidOperationException(
+                        "索引或增量日志当前无法完整读取，已拒绝写入以免覆盖既有记录：" + readFailure, new IOException(readFailure));
+                state = new Store.IndexLoadState { Items = new List<VaultItem>() };
+                forcedEmpty = true;
+            }
             var merged = MergeWithDisk(state.Items);
             // A-05：解锁/修复需要把主备写成同代际，强制走全量快照；普通操作走增量 WAL
-            if (forceSnapshot || _forceIndexRewrite) Store.SaveIndexSnapshot(merged, EncKey, MacKey);
+            if (forceSnapshot || forcedEmpty || _forceIndexRewrite) Store.SaveIndexSnapshot(merged, EncKey, MacKey);
             // Q-22：复用锁内已读取的磁盘与 WAL 回放状态，省掉二次读取；残尾时自动落快照
             else Store.SaveIndexWithState(merged, state, EncKey, MacKey);
 
@@ -540,6 +563,13 @@ internal sealed partial class VaultService
             _forceIndexRewrite = false;
             IndexMissing = false;
             IndexDamaged = false;
+            IndexUnreadable = false;
+            try
+            {
+                _appliedIndexGeneration = Math.Max(_appliedIndexGeneration,
+                    Store.ReadEffectiveIndexGeneration(EncKey, MacKey));
+            }
+            catch (Exception) { }
         });
     }
 
@@ -655,6 +685,10 @@ internal sealed partial class VaultService
         public string VaultRoot { get; set; } = "";
         public List<string> VaultRoots { get; set; } = new();
         public long IndexGeneration { get; set; }
+        /// <summary>S3：捕获该快照的服务实例；只有同一实例捕获的快照才需要核对本地写入序号（其他实例的快照按其自身代际核对）。</summary>
+        public VaultService? Owner { get; set; }
+        /// <summary>S3：捕获时服务的本地写入序号；应用时不一致说明捕获后已有本地写入开始，旧快照失效。</summary>
+        public long MutationSeq { get; set; }
         public List<VaultItem> Items { get; set; } = new();
         public List<LockEntry> Locks { get; set; } = new();
         public bool LockFailed { get; set; }
@@ -666,27 +700,37 @@ internal sealed partial class VaultService
         var snap = new VaultRefreshSnapshot();
         try
         {
-            var cfg = Store.LoadConfig(out _);
-            if (cfg == null) throw new InvalidOperationException("配置文件已丢失，无法刷新。");
-            snap.ConfigId = cfg.ConfigId ?? "";
-            snap.VaultRoot = cfg.VaultRoot ?? "";
-            snap.VaultRoots = new List<string>(cfg.VaultRoots ?? new List<string>());
-            if (!string.Equals(snap.ConfigId, ConfigId, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("主密码已在另一个 FolderVault 实例中修改，请重新启动并解锁。");
-            Store.WithIndexLock(TimeSpan.FromSeconds(3), () =>
+            // S3：按 全局锁 → 索引锁 的顺序，在同一时点取得一致的配置/根位置/索引与代际/锁台账快照；
+            // 全程只读，不修改会话或任何共享状态，也不触碰 UI 正在使用的列表。
+            Store.WithGlobalLock(() =>
             {
-                if (!File.Exists(AppPaths.IndexFile) && !File.Exists(AppPaths.IndexBackup))
-                    throw new InvalidOperationException("索引文件已被删除。请使用「工具 → 从容器重建索引」恢复列表。");
-                snap.Items = Store.LoadIndex(EncKey, MacKey); // 全新反序列化对象，后台持有安全
-                try { snap.IndexGeneration = Store.ReadIndexGeneration(AppPaths.IndexFile, EncKey, MacKey); }
-                catch (Exception) { snap.IndexGeneration = -1; }
+                var cfg = Store.LoadConfig(out _);
+                if (cfg == null) throw new InvalidOperationException("配置文件已丢失，无法刷新。");
+                snap.ConfigId = cfg.ConfigId ?? "";
+                snap.VaultRoot = cfg.VaultRoot ?? "";
+                snap.VaultRoots = new List<string>(cfg.VaultRoots ?? new List<string>());
+                if (!string.Equals(snap.ConfigId, ConfigId, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("主密码已在另一个 FolderVault 实例中修改，请重新启动并解锁。");
+                snap.Owner = this;
+                snap.MutationSeq = Volatile.Read(ref _mutationSeq);
+                Store.WithIndexLock(TimeSpan.FromSeconds(3), () =>
+                {
+                    if (!File.Exists(AppPaths.IndexFile) && !File.Exists(AppPaths.IndexBackup))
+                        throw new InvalidOperationException("索引文件已被删除。请使用「工具 → 从容器重建索引」恢复列表。");
+                    var state = Store.LoadIndexState(EncKey, MacKey, out _);
+                    // F2：复用同一次加载得到的条目与代际；不再为“读代际”二次解密整份索引
+                    snap.Items = state.Items; // 全新反序列化对象，后台持有安全
+                    snap.IndexGeneration = Math.Max(state.BaseGeneration, state.Wal.LastGeneration);
+                    if (state.Wal.Corrupt)
+                        throw new InvalidDataException("索引增量日志存在中段损坏（" + state.Wal.CorruptReason + "），无法生成刷新快照。");
+                });
+                try { snap.Locks = LockLedger.LoadStrict(EncKey, MacKey); }
+                catch (Exception ex)
+                {
+                    snap.LockFailed = true;
+                    snap.LockError = ex.Message; // 锁台账暂不可读：保留上次成功数据，单独提示
+                }
             });
-            try { snap.Locks = LockLedger.LoadStrict(EncKey, MacKey); }
-            catch (Exception ex)
-            {
-                snap.LockFailed = true;
-                snap.LockError = ex.Message; // 锁台账暂不可读：保留上次成功数据，单独提示
-            }
             snap.Ok = true;
         }
         catch (Exception ex)
@@ -697,25 +741,64 @@ internal sealed partial class VaultService
         return snap;
     }
 
-    /// <summary>UI 线程核对会话代际与本地版本后一次应用快照；配置代际不符返回 false 且不改动任何状态。</summary>
+    /// <summary>
+    /// UI 线程核对后一次应用快照。S2/S3：只有当快照完整、可信、仍是最新，且本会话没有未提交变更、
+    /// 捕获后没有新的本地写入开始时才应用，并在应用成功后统一复位全部索引故障标志；
+    /// 任何条件不满足都返回 false 且不改动任何状态（避免过期快照覆盖最新状态或清掉写入方状态）。
+    /// </summary>
     public bool ApplyRefreshSnapshot(VaultRefreshSnapshot snap)
     {
-        if (!snap.Ok) return false;
+        if (snap == null || !snap.Ok) return false;
         if (!string.Equals(snap.ConfigId, ConfigId, StringComparison.OrdinalIgnoreCase)) return false;
+        // 同一实例捕获的快照：捕获后只要有本地写入开始（即使该写入失败），旧快照即失效
+        if (ReferenceEquals(snap.Owner, this) && snap.MutationSeq != Volatile.Read(ref _mutationSeq)) return false;
+        if (_dirty.Count > 0 || _removed.Count > 0) return false;                 // 有尚未提交的本地变更
+        if (snap.IndexGeneration >= 0 && snap.IndexGeneration < _appliedIndexGeneration) return false; // 旧代际
+
+        // 应用前核对磁盘：快照捕获后若其他实例/本实例已写入（代际变化），本快照即过期，拒绝应用
+        bool stillLatest = false;
+        try
+        {
+            Store.WithIndexLock(TimeSpan.FromSeconds(1), () =>
+            {
+                long diskGen = Store.ReadEffectiveIndexGeneration(EncKey, MacKey);
+                stillLatest = snap.IndexGeneration >= 0 ? diskGen == snap.IndexGeneration : diskGen < 0;
+                if (stillLatest && snap.IndexGeneration >= 0)
+                    stillLatest = snap.IndexGeneration >= _appliedIndexGeneration;
+            });
+        }
+        catch (Exception) { return false; }
+        if (!stillLatest) return false;
+
         AppPaths.SetCustomRoot(snap.VaultRoot, snap.VaultRoots);
         _sessionVaultRoot = snap.VaultRoot;
         ApplyIndexSnapshot(snap.Items);
-        if (!snap.LockFailed) _locks = new List<LockEntry>(snap.Locks); // 读失败保留上次成功锁清单，不显示为全部最新
+        if (!snap.LockFailed)
+        {
+            _locks = new List<LockEntry>(snap.Locks); // 读失败保留上次成功锁清单，不显示为全部最新
+            // S1：磁盘快照不含尚未并入台账的命令行待处理锁——若队列里有新登记，立即并入，绝不让刷新覆盖它们
+            if (File.Exists(LockLedger.PendingPath) || File.Exists(LockLedger.BatchPath))
+            {
+                try { DrainPendingLocks(); }
+                catch (Exception ex) { Audit.Log("lock", "refresh-drain-fail|" + ex.GetType().Name); }
+            }
+        }
+
+        // S2：完整、可信、最新的磁盘索引已成功应用 → 统一复位所有相关索引故障标志
         IndexMissing = false;
         IndexDamaged = false;
+        IndexUnreadable = false;
+        _forceIndexRewrite = false;
+        if (snap.IndexGeneration >= 0)
+            _appliedIndexGeneration = Math.Max(_appliedIndexGeneration, snap.IndexGeneration);
         return true;
     }
 
-    /// <summary>刷新按钮：在索引锁内重新读盘，能看到其他进程刚提交的记录。</summary>
+    /// <summary>刷新按钮（同步路径）：在索引锁内重新读盘，能看到其他进程刚提交的记录。</summary>
     public bool RefreshFromDisk()
     {
         EnsureCurrentConfig();
-        EnsureIndexUsable();
+        // S2：刷新是只读修复入口——即使当前会话因暂时占用/损坏处于不可用状态，也要允许重新读盘并复位故障标志
         // UI 线程上同步执行：锁等待上限压到 3 秒，宁可提示"稍后重试"也别假死十几秒
         Store.WithIndexLock(TimeSpan.FromSeconds(3), () =>
         {
@@ -726,9 +809,19 @@ internal sealed partial class VaultService
                     "索引文件已被删除。请使用「工具 → 从容器重建索引」恢复列表。");
             }
 
-            var merged = MergeWithDisk(Store.LoadIndex(EncKey, MacKey));
+            var state = Store.LoadIndexState(EncKey, MacKey, out _);
+            if (state.Wal.Corrupt)
+                throw new InvalidDataException("索引增量日志存在中段损坏（" + state.Wal.CorruptReason + "），已暂停刷新。");
+            var merged = MergeWithDisk(state.Items);
             Items.Clear();
             Items.AddRange(merged);
+            // S2：刚从磁盘完整读出的最新索引已成功应用，统一复位故障标志并记录已应用代际
+            IndexMissing = false;
+            IndexDamaged = false;
+            IndexUnreadable = false;
+            _forceIndexRewrite = false;
+            long gen = Math.Max(state.BaseGeneration, state.Wal.LastGeneration);
+            if (gen >= 0) _appliedIndexGeneration = Math.Max(_appliedIndexGeneration, gen);
         });
         return true;
     }

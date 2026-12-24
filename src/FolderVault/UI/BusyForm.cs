@@ -170,7 +170,7 @@ internal sealed class BusyForm : Form
         };
 
         dlg.ShowDialog(owner);
-        return Finish(task);
+        return Finish(task, dlg._cts.Token);
     }
 
     // ---------- A-06 第二步：异步版本（不再用 ShowDialog 阻塞调用线程） ----------
@@ -218,6 +218,9 @@ internal sealed class BusyForm : Form
             dlg.Show(owner);
             shown = true;
             await Task.Run(() => work(dlg._cts.Token, textProgress, byteProgress)).ConfigureAwait(true);
+            // 完成后再复查一次取消：即使工作恰好跑完或忘了在末尾检查，用户点了取消也一律按“已取消”返回 false，
+            // 由调用方走取消分支，不把半完成结果当成成功。
+            if (dlg._cts.IsCancellationRequested) return false;
             return true;
         }
         catch (OperationCanceledException)
@@ -251,7 +254,7 @@ internal sealed class BusyForm : Form
         };
 
         dlg.ShowDialog(owner);
-        return Finish(task);
+        return Finish(task, dlg._cts.Token);
     }
 
     private static void CloseWhenDone(BusyForm dlg)
@@ -281,13 +284,14 @@ internal sealed class BusyForm : Form
         base.OnFormClosing(e);
     }
 
-    private static bool Finish(Task? task)
+    private static bool Finish(Task? task, CancellationToken token = default)
     {
-        if (task == null) return true;
+        if (task == null) return !token.IsCancellationRequested;
         try
         {
             task.GetAwaiter().GetResult();
-            return true;
+            // 操作跑完后再复查一次：取消信号已发出时一律按取消处理
+            return !token.IsCancellationRequested;
         }
         catch (OperationCanceledException)
         {

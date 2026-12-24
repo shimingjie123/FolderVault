@@ -104,10 +104,11 @@ internal static class EnvironmentCheck
     private static string DescribeVolumeFormats()
     {
         var parts = new List<string>();
-        foreach (var drive in SafeDrives())
+        foreach (string root in SafeVolumeRoots())
         {
             try
             {
+                var drive = new DriveInfo(root);
                 if (drive.DriveType != DriveType.Fixed || !drive.IsReady) continue;
                 parts.Add(drive.Name.TrimEnd('\\') + " " + drive.DriveFormat);
             }
@@ -116,12 +117,26 @@ internal static class EnvironmentCheck
         return parts.Count == 0 ? "未发现固定磁盘" : "磁盘：" + string.Join("、", parts.Take(6));
     }
 
-    private static IEnumerable<DriveInfo> SafeDrives()
+    /// <summary>
+    /// V02：卷枚举入口。正式构建枚举真实驱动器；测试构建只返回已批准的合成隔离根（未配置即抛异常停止），
+    /// 绝不枚举真实驱动器或真实卷根。
+    /// </summary>
+    private static IEnumerable<string> SafeVolumeRoots()
     {
+#if FOLDERVAULT_TESTHOOK
+        foreach (string r in TestIsolation.ApprovedVolumeRoots()) yield return r;
+        yield break;
+#else
         DriveInfo[] drives;
         try { drives = DriveInfo.GetDrives(); }
         catch (Exception) { yield break; }
-        foreach (var d in drives) yield return d;
+        foreach (var d in drives)
+        {
+            string? root = null;
+            try { root = d.RootDirectory.FullName; } catch (Exception) { }
+            if (!string.IsNullOrEmpty(root)) yield return root!;
+        }
+#endif
     }
 
     private static void CheckVolumes(EnvironmentReport report)
@@ -132,10 +147,11 @@ internal static class EnvironmentCheck
         try { roots.Add(Path.GetPathRoot(AppPaths.Root) ?? "C:\\"); }
         catch (Exception) { }
 
-        foreach (var d in SafeDrives())
+        foreach (string root in SafeVolumeRoots())
         {
             try
             {
+                var d = new DriveInfo(root);
                 if (d.DriveType != DriveType.Fixed || !d.IsReady) continue;
                 roots.Add(d.RootDirectory.FullName);
             }

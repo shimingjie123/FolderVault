@@ -1097,7 +1097,7 @@ internal static class ReviewRegressionTests
             check("I06 健康检查修复后主备快照恢复、记录回来、IndexMissing 清除",
                 restored.Count == 1 && restored[0].Id == expectedId &&
                 !missingSvc.IndexMissing && File.Exists(AppPaths.IndexFile) && File.Exists(AppPaths.IndexBackup) &&
-                fixResult.Contains("重建完成", StringComparison.Ordinal));
+                fixResult.Contains("重建结果：已提交", StringComparison.Ordinal));
 
             // I06：同 ID 旧路径失效、存在唯一新位置时修正路径并保留备注；多位置不擅自选
             string root1Dir = Path.Combine(s.Root1, AppPaths.UserVaultDirName);

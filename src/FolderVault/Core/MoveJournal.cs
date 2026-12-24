@@ -44,6 +44,26 @@ internal sealed class MovePlan
     public DateTime UpdatedAt { get; set; } = DateTime.Now;
 }
 
+/// <summary>
+/// T3：搬迁计划读取的四态结果。只有确定“不存在”才等于“没有搬迁计划”；
+/// 被占用/无权限属 Unreadable，内容不完整或校验失败属 Corrupt，后两者都必须按“待核对/不可清理”处理。
+/// </summary>
+internal enum MoveJournalState
+{
+    Missing,
+    Valid,
+    Unreadable,
+    Corrupt
+}
+
+internal sealed class MoveJournalInspection
+{
+    public MoveJournalState State { get; init; }
+    public MovePlan? Plan { get; init; }
+    public string Error { get; init; } = "";
+    public bool NeedsAttention => State is MoveJournalState.Unreadable or MoveJournalState.Corrupt;
+}
+
 internal static class MoveJournal
 {
     public const string PhasePlanned = "planned";
@@ -223,6 +243,76 @@ internal static class MoveJournal
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// T3：按四态读取搬迁计划（缺失 / 有效 / 不可读取 / 损坏），绝不把后两者当成“没有计划”。
+    /// 只做读取与校验，不修改、不删除任何文件。
+    /// </summary>
+    public static MoveJournalInspection Inspect(byte[] encKey, byte[] macKey)
+    {
+        try
+        {
+            if (!File.Exists(FilePath))
+            {
+                // 确定缺失：计划文件确实不存在
+                return new MoveJournalInspection { State = MoveJournalState.Missing };
+            }
+        }
+        catch (Exception ex)
+        {
+            return new MoveJournalInspection { State = MoveJournalState.Unreadable, Error = ex.Message };
+        }
+
+        byte[] raw;
+        try
+        {
+            raw = Store.ReadAllBytesWithRetry(FilePath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return new MoveJournalInspection { State = MoveJournalState.Unreadable, Error = "文件被占用或无权限读取：" + ex.Message };
+        }
+        catch (Exception ex)
+        {
+            return new MoveJournalInspection { State = MoveJournalState.Unreadable, Error = "读取失败：" + ex.Message };
+        }
+
+        MovePlan? plan;
+        try
+        {
+            byte[] plain = Crypto.DecryptBytes(raw, encKey, macKey);
+            plan = JsonSerializer.Deserialize<MovePlan>(plain, Opts);
+        }
+        catch (Exception ex)
+        {
+            return new MoveJournalInspection { State = MoveJournalState.Corrupt, Error = "内容不完整或校验失败：" + ex.Message };
+        }
+        if (plan == null)
+            return new MoveJournalInspection { State = MoveJournalState.Corrupt, Error = "搬迁计划内容为空。" };
+        if (!IsValid(plan, out string error))
+            return new MoveJournalInspection { State = MoveJournalState.Corrupt, Error = "搬迁计划字段非法：" + error };
+
+        // 叠加已完成的事件帧；事件文件读取失败同样不能当“没有计划”
+        if (File.Exists(EventsPath))
+        {
+            try
+            {
+                var effective = LoadEffective(encKey, macKey);
+                if (effective == null)
+                    return new MoveJournalInspection { State = MoveJournalState.Corrupt, Error = "搬迁事件日志无法与应用的计划合并。" };
+                plan = effective;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                return new MoveJournalInspection { State = MoveJournalState.Unreadable, Error = "搬迁事件日志被占用或无权限读取：" + ex.Message };
+            }
+            catch (Exception ex)
+            {
+                return new MoveJournalInspection { State = MoveJournalState.Corrupt, Error = "搬迁事件日志不完整或校验失败：" + ex.Message };
+            }
+        }
+        return new MoveJournalInspection { State = MoveJournalState.Valid, Plan = plan };
     }
 
     public static bool Clear()

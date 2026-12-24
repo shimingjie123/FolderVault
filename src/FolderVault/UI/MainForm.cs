@@ -903,8 +903,8 @@ internal sealed class MainForm : Form
 
             // P-C + Q08：逐项解除放到后台并显示进度/响应取消；只有文件状态与台账状态都确认一致才允许进入转换。
             var svcForUnlock = _svc;
-            var unlockedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var unlockProblems = new List<string>();
+            // U2：按项记录解除结果（文件锁是否真的解除、台账是否同步），取消后逐项补偿并核对，不再笼统提示“已全部恢复”
+            var unlockAttempts = new List<UnlockAttempt>();
             bool unlockCompleted = await RunBusyCancellableAsync("正在解除防误删锁定…", (ct, progress) =>
             {
                 int done = 0;
@@ -913,7 +913,8 @@ internal sealed class MainForm : Form
                     ct.ThrowIfCancellationRequested();
                     progress.Report($"正在解除防误删锁定 {++done}/{lockedTargets.Count}：{LeafNameOf(path)}");
                     string label = LeafNameOf(path);
-                    bool unlocked;
+                    bool fileUnlocked;
+                    bool ledgerSynced;
                     string why = "";
                     try
                     {
@@ -922,50 +923,101 @@ internal sealed class MainForm : Form
                             if (svcForUnlock is VaultService vs)
                             {
                                 var outcome = vs.UnlockEntryDetailed(entry);
-                                unlocked = outcome.Success && outcome.LedgerSynced;
+                                fileUnlocked = outcome.Success;
+                                ledgerSynced = outcome.Success && outcome.LedgerSynced;
                                 why = outcome.Message;
                             }
                             else
                             {
-                                unlocked = svcForUnlock.UnlockEntry(entry);
-                                if (!unlocked) why = (svcForUnlock as VaultService)?.LastLockOperationMessage ?? "解除未完成";
+                                fileUnlocked = svcForUnlock.UnlockEntry(entry);
+                                ledgerSynced = fileUnlocked;
+                                if (!fileUnlocked) why = (svcForUnlock as VaultService)?.LastLockOperationMessage ?? "解除未完成";
                             }
                         }
                         else
                         {
                             FileLockResult ur = FileLock.Unlock(path);
-                            unlocked = ur.Ok;
-                            if (!unlocked) why = ur.Message.Length > 0 ? ur.Message : "该锁定不是由本程序添加，无法自动解除。";
+                            fileUnlocked = ur.Ok;
+                            ledgerSynced = ur.Ok;
+                            if (!fileUnlocked) why = ur.Message.Length > 0 ? ur.Message : "该锁定不是由本程序添加，无法自动解除。";
                         }
                     }
                     catch (Exception ex)
                     {
-                        unlocked = false;
+                        fileUnlocked = false;
+                        ledgerSynced = false;
                         why = ex.Message;
                     }
-                    lock (unlockedPaths)
+                    lock (unlockAttempts)
                     {
-                        if (unlocked) unlockedPaths.Add(path);
-                        else unlockProblems.Add(label + " —— " + why);
+                        unlockAttempts.Add(new UnlockAttempt
+                        {
+                            Path = path, FileUnlocked = fileUnlocked, LedgerSynced = ledgerSynced, Note = why
+                        });
                     }
                 }
             });
-            unlockedTargets.AddRange(unlockedPaths);
+            var unlockedNow = unlockAttempts.Where(x => x.FileUnlocked)
+                .Select(x => x.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            unlockedTargets.AddRange(unlockedNow); // 供转换结束后的统一补偿恢复使用（跨外层作用域）
+            var origAttr = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (path, entry) in lockedTargets)
+                origAttr[path] = entry?.OriginalAttributes ?? 0;
 
             if (!unlockCompleted)
             {
-                // 用户在解除锁定阶段取消：未开始的项不再处理，已解除的项必须恢复原锁定，避免保护被悄悄拿掉
-                if (unlockedTargets.Count > 0)
-                    await RelockTargetsInBackgroundAsync(unlockedTargets, new List<string>());
+                // 用户在解除锁定阶段取消：未开始的项不再处理；已解除（或已动文件）的项逐项恢复原锁定并核对
+                int attempted = unlockAttempts.Count;
+                int changed = unlockedNow.Count;
+                List<string> cancelWarnings = new();
+                RelockOutcome comp = new();
+                if (changed > 0)
+                    comp = await RelockWithRetryAsync(unlockedNow, origAttr, cancelWarnings);
+                unlockedTargets.Clear(); // 已在取消分支内完成补偿/报告，不再进入后续转换的补偿
                 RefreshAfterDataChange();
-                _statusLabel.Text = "已取消：未开始转换，已解除的防误删锁定已恢复。";
+                var summary = new List<string>
+                {
+                    "已取消：本次没有开始转换。",
+                    "解除阶段共处理 " + attempted + "/" + lockedTargets.Count + " 项，其中 " + changed + " 项的文件锁被解除。"
+                };
+                foreach (var a in unlockAttempts.Where(x => x.FileUnlocked && !x.LedgerSynced))
+                    summary.Add("· 「" + LeafNameOf(a.Path) + "」文件锁已解除但台账当时未同步" +
+                                (a.Note.Length > 0 ? "：" + a.Note : "") + "；补偿时已按原状态重新登记核对。");
+                if (changed == 0)
+                {
+                    _statusLabel.Text = "已取消：未开始转换，未改动任何防误删锁定。";
+                    summary.Add("没有防误删锁定被解除，无需恢复。");
+                }
+                else if (comp.Failed.Count == 0)
+                {
+                    _statusLabel.Text = "已取消：未开始转换，" + comp.Relocked.Count + " 项防误删锁定已逐项恢复并核对。";
+                    summary.Add("已逐项恢复并核对：" + comp.Relocked.Count + " 项防误删锁定（文件锁与台账均已确认）。");
+                    if (cancelWarnings.Count > 0) summary.Add("注意：\n" + string.Join("\n", cancelWarnings.Distinct().Take(5)));
+                }
+                else
+                {
+                    _statusLabel.Text = "已取消：有 " + comp.Failed.Count + " 项防误删锁定未能恢复，请查看清单。";
+                    summary.Add("以下 " + comp.Failed.Count + " 项未能恢复原来的防误删锁定（文件锁或台账登记未确认）：");
+                    summary.Add(string.Join("\n", comp.Failed.Take(12).Select(x => "  · " + x)));
+                    summary.Add("请点击「重试恢复」；若仍失败，请在「工具 → 防误删锁管理」中对这些项目重新加锁。");
+                    if (cancelWarnings.Count > 0) summary.Add("注意：\n" + string.Join("\n", cancelWarnings.Distinct().Take(5)));
+                }
+                var icon = comp.Failed.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information;
+                MessageBox.Show(string.Join("\n", summary), "已取消", MessageBoxButtons.OK, icon);
                 return;
             }
 
+            // 逐项解除阶段结束：未完全解除（文件锁或台账任一未确认）的项列出并排除出后续转换
+            var unlockProblems = unlockAttempts
+                .Where(x => !x.FileUnlocked || !x.LedgerSynced)
+                .Select(x => LeafNameOf(x.Path) + " —— " +
+                             (x.Note.Length > 0 ? x.Note : (!x.FileUnlocked ? "解除未完成" : "台账未同步")))
+                .ToList();
+            var unlockedPaths = unlockedNow.ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (unlockProblems.Count > 0)
             {
                 MessageBox.Show(
-                    $"以下 {unlockProblems.Count} 项未能解除防误删锁定，本次不会处理：\n\n" +
+                    $"以下 {unlockProblems.Count} 项未能完成解除防误删锁定（文件锁或台账未确认），本次不会处理：\n\n" +
                     string.Join("\n", unlockProblems.Distinct().Take(6)) +
                     "\n\n可稍后重试，或在「工具 → 防误删锁管理」中查看。",
                     "先解除防误删锁定", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -981,8 +1033,16 @@ internal sealed class MainForm : Form
                 RefreshAfterDataChange();
                 if (targets.Count == 0)
                 {
-                    if (unlockedTargets.Count > 0)
-                        await RelockTargetsInBackgroundAsync(unlockedTargets, new List<string>());
+                    if (unlockedNow.Count > 0)
+                    {
+                        var leftover = await RelockWithRetryAsync(unlockedNow, origAttr, null);
+                        unlockedTargets.Clear();
+                        if (leftover.Failed.Count > 0)
+                            MessageBox.Show("另有 " + leftover.Failed.Count + " 项已解除的防误删锁定未能恢复：\n" +
+                                            string.Join("\n", leftover.Failed.Take(8).Select(x => "  · " + x)) +
+                                            "\n\n请在「工具 → 防误删锁管理」中重新加锁。",
+                                "防误删锁定恢复未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
                     return;
                 }
             }
@@ -1001,16 +1061,20 @@ internal sealed class MainForm : Form
         // 不能让一次取消/失败就把保护永久拿掉。
         if (unlockedTargets.Count > 0)
         {
-            var relocked = await RelockTargetsInBackgroundAsync(unlockedTargets, warnings);
-            if (relocked.Count > 0)
+            // U2：补偿恢复同样逐项核对结果；失败项保留在 warnings 并提示可重试/到锁管理页处理，不静默吞掉
+            var relockResult = await RelockWithRetryAsync(unlockedTargets, null, warnings);
+            if (relockResult.Relocked.Count > 0)
             {
-                if (relockOnFailure != null && relocked.Any(p => SamePath(p, relockOnFailure)))
+                if (relockOnFailure != null && relockResult.Relocked.Any(p => SamePath(p, relockOnFailure)))
                     warnings.Add("转入保险箱未完成，已恢复该项目原来的防误删锁定。");
                 else
                     warnings.Add("未完成转换的项目已恢复原来的防误删锁定：" +
-                                 string.Join("、", relocked.Take(5).Select(LeafNameOf)));
+                                 string.Join("、", relockResult.Relocked.Take(5).Select(LeafNameOf)));
                 RefreshAfterDataChange();
             }
+            if (relockResult.Failed.Count > 0)
+                warnings.Add("有 " + relockResult.Failed.Count + " 项未能恢复原来的防误删锁定，请在「工具 → 防误删锁管理」中重试加锁：" +
+                             string.Join("；", relockResult.Failed.Take(5)));
         }
 
         var lines = new List<string>();
@@ -1036,38 +1100,119 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>P-C：把补偿性重新锁定放到后台执行，返回实际恢复锁定的路径，警告合并回调用方列表。</summary>
-    private async Task<List<string>> RelockTargetsInBackgroundAsync(IEnumerable<string> unlockedPaths, List<string> warnings)
+    private sealed class UnlockAttempt
+    {
+        public string Path = "";
+        public bool FileUnlocked;
+        public bool LedgerSynced;
+        public string Note = "";
+    }
+
+    /// <summary>U2：补偿性重新锁定的逐项结果（恢复成功、仍未恢复、需要重试的项）。</summary>
+    private sealed class RelockOutcome
+    {
+        public List<string> Relocked { get; } = new();
+        public List<string> Failed { get; } = new();
+        public List<string> FailedPaths { get; } = new();
+    }
+
+    /// <summary>P-C：把补偿性重新锁定放到后台执行，返回逐项结果，警告合并回调用方列表。</summary>
+    private async Task<RelockOutcome> RelockTargetsInBackgroundAsync(IEnumerable<string> unlockedPaths, List<string>? warnings,
+        Dictionary<string, int>? originalAttributes = null)
     {
         var paths = unlockedPaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var localWarnings = new List<string>();
-        List<string> relocked = new List<string>();
+        RelockOutcome result = new();
         await RunBusyAsync("正在恢复未完成项目的防误删锁定…", () =>
         {
-            relocked = RelockUnfinishedTargets(paths, localWarnings);
+            result = RelockUnfinishedTargets(paths, null, originalAttributes);
         });
-        if (warnings != null) warnings.AddRange(localWarnings);
-        return relocked;
+        if (warnings != null)
+            warnings.AddRange(result.Failed);
+        return result;
+    }
+
+    /// <summary>
+    /// U2：补偿性恢复并逐项核对；失败项询问用户是否重试（最多 3 轮），最终仍未恢复的项进入返回的 Failed 清单，
+    /// 绝不把“结果未知/部分失败”报告成“已全部恢复”。
+    /// </summary>
+    private async Task<RelockOutcome> RelockWithRetryAsync(IEnumerable<string> unlockedPaths,
+        Dictionary<string, int>? originalAttributes, List<string>? warnings)
+    {
+        var remaining = unlockedPaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var total = new RelockOutcome();
+        var last = new RelockOutcome();
+        for (int attempt = 1; attempt <= 3 && remaining.Count > 0; attempt++)
+        {
+            last = await RelockTargetsInBackgroundAsync(remaining, null, originalAttributes);
+            total.Relocked.AddRange(last.Relocked);
+            foreach (var f in last.Failed) total.Failed.Add(f);
+            if (last.Failed.Count == 0) break;
+            remaining = last.FailedPaths.ToList();
+            if (attempt >= 3) break;
+
+            var detail = string.Join("\n", last.Failed.Take(8).Select(x => "  · " + x));
+            if (last.Failed.Count > 8) detail += "\n  …共 " + last.Failed.Count + " 项";
+            var answer = MessageBox.Show(this,
+                "以下 " + last.Failed.Count + " 项未能恢复原来的防误删锁定（文件锁或台账登记未确认）：\n\n" + detail +
+                "\n\n是否立即重试？\n选择「否」后，可在「工具 → 防误删锁管理」中手动重新加锁。",
+                "防误删锁定未完全恢复", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button1);
+            if (answer != DialogResult.Yes) break;
+        }
+        if (last.Failed.Count > 0)
+        {
+            total.Failed.Clear();
+            total.Failed.AddRange(last.Failed);
+        }
+        if (warnings != null && last.Failed.Count > 0)
+            warnings.Add("有 " + last.Failed.Count + " 项防误删锁定未能恢复：" + string.Join("；", last.Failed.Take(5)));
+        return total;
     }
 
     /// <summary>
     /// 转换流程中为解除防误删锁定而临时解锁的项目：转换结束后如果仍留在原处，就恢复原来的锁定并重新登记台账。
-    /// 返回已恢复锁定的路径；恢复失败的写入 warnings，绝不静默吞掉。只在后台任务中调用，不访问界面控件。
+    /// 返回逐项结果（已恢复 / 失败原因）；失败项绝不静默吞掉。只在后台任务中调用，不访问界面控件。
     /// </summary>
-    private List<string> RelockUnfinishedTargets(IEnumerable<string> unlockedPaths, List<string> warnings)
+    private RelockOutcome RelockUnfinishedTargets(IEnumerable<string> unlockedPaths, List<string>? warnings,
+        Dictionary<string, int>? originalAttributes = null)
     {
-        var relocked = new List<string>();
+        var result = new RelockOutcome();
         foreach (string path in unlockedPaths.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             string leaf = LeafNameOf(path);
             try
             {
                 bool stillThere = File.Exists(path) || Directory.Exists(path);
-                if (!stillThere || FileLock.IsLocked(path)) continue;
+                if (!stillThere) continue; // 已成功转入保险箱/已加密，不再恢复锁定
+
+                if (FileLock.IsLocked(path))
+                {
+                    // 已处于锁定状态：可能是上一轮补偿已恢复文件锁但台账登记失败，或别处已加锁。
+                    // 核对台账：缺少登记时只补登记（可重试），已有登记才算真正恢复完成。
+                    if (_svc.LockedPaths.Any(e => SamePath(e.Path, path)))
+                    {
+                        result.Relocked.Add(path);
+                        continue;
+                    }
+                    try
+                    {
+                        int attr = originalAttributes != null && originalAttributes.TryGetValue(path, out var oa) ? oa : 0;
+                        _svc.RegisterLock(path, Directory.Exists(path), attr);
+                    }
+                    catch (Exception ex)
+                    {
+                        result.Failed.Add("「" + leaf + "」文件锁已在位，但台账登记仍失败：" + ex.Message);
+                        result.FailedPaths.Add(path);
+                        continue;
+                    }
+                    result.Relocked.Add(path);
+                    continue;
+                }
 
                 FileLockResult lr = FileLock.Lock(path);
                 if (!lr.Ok)
                 {
-                    warnings.Add("未能恢复「" + leaf + "」原来的防误删锁定：" + lr.Message);
+                    result.Failed.Add(leaf + " —— " + lr.Message);
+                    result.FailedPaths.Add(path);
                     continue;
                 }
                 if (!lr.InheritedOnly)
@@ -1075,17 +1220,22 @@ internal sealed class MainForm : Form
                     try { _svc.RegisterLock(path, Directory.Exists(path), lr.OriginalAttributes); }
                     catch (Exception ex)
                     {
-                        warnings.Add("已恢复「" + leaf + "」的锁定，但没能记入台账（可在锁管理页解除）：" + ex.Message);
+                        // 文件锁已恢复但台账登记失败：列入失败清单，重试时只需补登记（见下方已锁定分支）
+                        result.Failed.Add("「" + leaf + "」文件锁已恢复，但没能记入台账（可在锁管理页解除/重新加锁）：" + ex.Message);
+                        result.FailedPaths.Add(path);
+                        continue;
                     }
                 }
-                relocked.Add(path);
+                result.Relocked.Add(path);
             }
             catch (Exception ex)
             {
-                warnings.Add("未能恢复「" + leaf + "」原来的防误删锁定：" + ex.Message);
+                result.Failed.Add(leaf + " —— " + ex.Message);
+                result.FailedPaths.Add(path);
             }
         }
-        return relocked;
+        if (warnings != null) warnings.AddRange(result.Failed);
+        return result;
     }
 
     /// <summary>执行添加（不含任何对话框），UI 与自动化测试共用。</summary>
@@ -1427,13 +1577,9 @@ private void BuildStatus()
 
         // 确认真的要退出后才停探测：上面选了「取消」时后台状态探测必须继续可用
         try { _presenceCts?.Cancel(); } catch { }
-        // P-E：退出收尾不阻塞界面关闭；明确提示正在处理副本，未完成的清理由下次启动继续
-        if (!IsDisposed && !Disposing && !_lockedOut) _statusLabel.Text = "正在处理副本…";
-        var exitProgress = new Progress<string>(msg =>
-        {
-            if (!IsDisposed && !Disposing && !_lockedOut) _statusLabel.Text = msg;
-        });
-        _ = Task.Run(() => VaultService.CleanupLeftovers(exitProgress));
+        // F4：退出回调里不再启动“发后不管”的后台清扫——进程退出后线程池不会继续运行，结果不可知。
+        // 未完成（含被保留/占用）的临时副本登记仍在 pending.json 中（清理本身可重入且幂等），
+        // 下次启动的后台清理会按最新登记重新核对并继续；需要立即删除的路径已在上面同步等待结果。
     }
 
     /// <summary>P-E：启动清理在后台运行，状态栏实时显示进度；失败时保留现场并提示。</summary>
@@ -1958,7 +2104,15 @@ private void BuildStatus()
         if (notifyOnError) _statusLabel.Text = "正在后台从磁盘刷新…";
         try
         {
-            var snapshot = await Task.Run(() => svc.CaptureRefreshSnapshot());
+            // S1：后台读盘前先把命令行（--lock/--unlock）登记的待处理锁并入台账，再取同一时点快照，
+            // 这样刷新既能看到命令行新登记，也不会用缺少 pending 的旧台账覆盖它们。
+            string drainError = "";
+            var snapshot = await Task.Run(() =>
+            {
+                try { svc.DrainPendingLocks(); }
+                catch (Exception ex) { drainError = ex.Message; }
+                return svc.CaptureRefreshSnapshot();
+            });
             bool hasRk = await Task.Run(VaultService.TryGetRecoveryKeyConfigured);
             if (IsDisposed || Disposing || !ReferenceEquals(_svc, svc) || requestId != _refreshRequestSeq) return;
 
@@ -1981,9 +2135,21 @@ private void BuildStatus()
 
             if (!svc.ApplyRefreshSnapshot(snapshot))
             {
-                const string msg = "解锁会话已过期（配置代际已变化），请重新启动并解锁。已保留当前列表。";
-                _statusLabel.Text = "刷新未完成：" + msg;
-                if (notifyOnError && Visible) Error("刷新未完成：" + msg);
+                // S3：服务层拒绝说明快照已过期（捕获后已有本地写入开始/已有更新代际/磁盘已被改写）。
+                // 旧请求被拒绝属于正常并发，不弹过期错误；只有配置代际真的变了才提示重新解锁。
+                if (!ReferenceEquals(_svc, svc)) return;
+                if (!string.Equals(snapshot.ConfigId, svc.ConfigId, StringComparison.OrdinalIgnoreCase))
+                {
+                    const string msg = "解锁会话已过期（配置代际已变化），请重新启动并解锁。已保留当前列表。";
+                    _statusLabel.Text = "刷新未完成：" + msg;
+                    if (notifyOnError && Visible) Error("刷新未完成：" + msg);
+                }
+                else
+                {
+                    // 过期快照被丢弃：保留当前（更新的）列表，按本地状态重新渲染；磁盘上的更新会在下一次刷新时读到
+                    RefreshAfterDataChange();
+                    _statusLabel.Text = "刷新未完成：刷新期间数据已更新，已保留最新列表，请稍后重试。";
+                }
                 return;
             }
             _hasRecoveryKey = hasRk;
@@ -1991,7 +2157,8 @@ private void BuildStatus()
             _rowsCacheRevision = -1;
             _renderedRevision = -1;
             RefreshList(false);
-            if (snapshot.LockFailed) ApplyLockRefreshNotice(snapshot.LockError, notifyOnError);
+            if (!string.IsNullOrEmpty(drainError)) ApplyLockRefreshNotice(drainError, notifyOnError);
+            else if (snapshot.LockFailed) ApplyLockRefreshNotice(snapshot.LockError, notifyOnError);
             ScheduleContainerPresenceProbe();
         }
         catch (Exception ex)
@@ -3139,24 +3306,8 @@ private void BuildStatus()
                 return;
             }
 
-            string msg = $"扫描 {result!.Scanned} 个容器，恢复 {result.Added} 条记录。";
-            if (result.PathCorrected > 0) msg += $"\n已修正位置的记录：{result.PathCorrected} 条。";
-            if (result.Skipped > 0) msg += $"\n跳过的容器：{result.Skipped} 个" +
-                (result.ConfirmedDuplicates > 0 ? $"（其中内容完全一致并按确定优先级选址的重复副本：{result.ConfirmedDuplicates} 个）" : "") + "。";
-            if (result.ConfirmedDuplicates > 0) msg += $"\n已确认内容一致的重复副本：{result.ConfirmedDuplicates} 个（保留全部文件，仅选址一条）。";
-            if (result.AmbiguousPaths > 0)
-                msg += $"\n需要人工选择的冲突：{result.AmbiguousPaths} 组（同 ID 副本内容不一致或旧记录对应多处，全部文件已保留）。";
-            if (result.TemporarilyUnavailable > 0) msg += $"\n暂时被占用/无权限读取（不等于损坏）：{result.TemporarilyUnavailable} 个。";
-            if (result.OfflineKnownItems > 0) msg += $"\n当前找不到的已登记容器：{result.OfflineKnownItems} 个。";
-            if (result.Incomplete) msg = "扫描不完整（仅预览，未写入索引、未清除缺失标记）：\n" + msg;
-            if (result.UnreadableDirectories > 0) msg += $"\n无法读取的目录：{result.UnreadableDirectories} 个。";
-            if (result.Corrupt > 0) msg += $"\n损坏或元数据非法、已跳过：{result.Corrupt} 个。";
-            if (result.MissingProtected > 0)
-                msg += $"\n台账中有 {result.MissingProtected} 个 .fvlock 当前找不到，未加入列表。";
-            if (result.Foreign > 0)
-                msg += $"\n属于本机其他 Windows 账户的容器：{result.Foreign} 个（已跳过，不会被计入损坏）。";
-            if (!result.Persisted) msg += "\n\n警告：索引持久化失败，重启后这些记录可能再次丢失，请检查磁盘。";
-            Info(msg);
+            // U1：与健康修复共用同一状态枚举/格式化（预览/冲突/写入失败/部分完成/确已提交）
+            Info(VaultService.FormatRebuildResult(result!));
         }
         catch (Exception ex)
         {

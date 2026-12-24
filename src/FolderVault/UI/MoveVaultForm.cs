@@ -570,12 +570,8 @@ internal sealed class MoveVaultForm : Form
 
         if (!SkipConfirm)
         {
-            string where = plan.ToDefault ? "默认位置（每块磁盘各一个）" : plan.NewRoot;
-            string body = "把 " + plan.Containers + " 个容器（约 " + ProgressInfo.FormatBytes(plan.Bytes) + "）搬到：\n" +
-                          where + "\n\n" +
-                          (plan.SameVolume
-                              ? "同一块磁盘，改名即可，通常几秒完成。"
-                              : "跨磁盘搬运，需要按数据量复制一遍。搬迁过程中请不要关闭程序。") +
+            // M2：确认框与预览区共用 MovePreview.Describe() 的同一套口径（总量 / 跨盘复制量 / 分卷余量 / 空箱）
+            string body = "即将更改保险箱数据位置：\n\n" + plan.Describe() +
                           "\n\n搬完旧位置会清空，主界面列表里的记录会自动指向新位置。";
             if (MessageBox.Show(this, body + "\n\n现在开始吗？", "更改保险箱数据位置",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
@@ -617,38 +613,50 @@ internal sealed class MoveVaultForm : Form
             EndBusy();
         }
 
-        // 搬迁中点了关闭：收尾完成后直接关窗，不再让用户为一次被自己中止的操作点确认
-        if (_closeAfterCancel)
+        // U3：先按服务的真实结果（提交 / 回退完成 / 冲突保留）通知主界面并更新自身记录，再决定是否关窗。
+        // 只要已经提交就必须通知 _onChanged，哪怕用户此前点了关闭；冲突时绝不静默关窗。
+        bool committed = result.Ok || result.Committed;
+        bool closeAfter = _closeAfterCancel;
+        _closeAfterCancel = false;
+        if (committed || result.Conflict)
         {
-            _closeAfterCancel = false;
-            Close();
-            return;
+            if (committed) _moved = true;
+            _onChanged?.Invoke();
         }
 
         if (result.Ok)
         {
             _moved = true;
-            _status.ForeColor = Theme.Success;
+            _status.ForeColor = result.Warnings.Count > 0 ? Theme.Warning : Theme.Success;
             _status.Text = result.Message;
             if (result.Warnings.Count > 0)
                 _status.Text += "\n" + string.Join("\n", result.Warnings.Select(w => "· " + w));
-            _onChanged?.Invoke();
-            LoadCurrent();
-            RefreshPreview();
+            // F3：成功路径直接用结果通知主窗，关闭前不再同步重复清点/预览（避免在消息线程二次扫盘）
+            if (closeAfter || SkipResultDialogs)
+            {
+                // 用户已明确关闭：提交结果已通知主界面并刷新，可直接关窗
+                DialogResult = DialogResult.OK;
+                Close();
+                return;
+            }
 
             Alert(result.Message + "\n\n" +
                   "建议现在做两件事：\n" +
                   "1. 随便打开一两个文件，确认能正常解密；\n" +
                   "2. 跑一次「工具 → 健康检查」，看「保险箱数据位置」这一项是否正常。\n\n" +
                   (result.Warnings.Count > 0 ? "另外还有需要留意的：\n· " + string.Join("\n· ", result.Warnings) : ""),
-                MessageBoxIcon.Information);
+                result.Warnings.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
             DialogResult = DialogResult.OK;
             Close();
             return;
         }
 
-        ShowMoveFailure(result);
-        RefreshPreview();
+        // 未完全成功：冲突/现场保留必须留在窗口里展示具体警告与下一步；仅“回退完成且用户只是关闭”才静默关窗
+        bool cleanRollback = result.SafeToRetry && !result.Conflict && !committed;
+        ShowMoveFailure(result); // F3：失败先展示结果，再走已有异步、可作废的预览流程，不在消息线程同步扫盘
+        if (!closeAfter || !cleanRollback) RefreshPreview();
+        if (closeAfter && cleanRollback)
+            Close();
     }
 
     /// <summary>
@@ -658,15 +666,32 @@ internal sealed class MoveVaultForm : Form
     /// </summary>
     private void ShowMoveFailure(MoveResult result)
     {
-        _status.ForeColor = result.Cancelled ? Theme.Warning : Theme.Danger;
-        _status.Text = result.Cancelled
-            ? result.Message + (result.Committed
-                ? "\n位置已提交到新路径（取消发生在提交之后），旧副本清理会由启动续跑自动完成。"
-                : "\n位置没有变化，可以重新选一个文件夹再开始。")
-            : result.Message + (result.Warnings.Count > 0 ? "\n" + string.Join("\n", result.Warnings) : "");
+        // U3：按真实的提交 / 回退 / 冲突状态给出结论、全部警告与下一步，不再一律说“可以重试”
+        bool committed = result.Committed;
+        bool conflict = result.Conflict;
+        string next;
+        if (committed)
+            next = "位置已提交到新路径（取消或异常发生在提交之后），主界面已按新位置刷新。" +
+                   "若旧副本清理或目标核验尚未完成，会在下次启动或目标恢复访问后自动续跑；请先跑一次「工具 → 健康检查」确认。";
+        else if (conflict)
+            next = "现场已保留：请不要手工删除或移动新旧目录中的容器，也不要立刻重试搬迁。\n" +
+                   "请先打开「工具 → 健康检查」查看冲突明细，按提示处理（例如接回目标盘）并确认状态后再重新搬迁。";
+        else if (result.SafeToRetry)
+            next = "位置没有变化：所有源容器均已核对在原位置，本次产生的副本/改名已回退，可以重新选择文件夹后再开始。";
+        else
+            next = "完成状态尚未完全确认：请勿手工改动新旧目录，先打开「工具 → 健康检查」核对实际状态后再决定是否重试。";
+
+        var sb = new System.Text.StringBuilder();
+        sb.Append(result.Message);
+        if (result.Warnings.Count > 0)
+            sb.Append("\n\n需要留意：\n· ").Append(string.Join("\n· ", result.Warnings));
+        sb.Append("\n\n下一步：").Append(next);
+
+        _status.ForeColor = conflict ? Theme.Danger : Theme.Warning;
+        _status.Text = sb.ToString();
         _progressShown = true;
         _progressHost.Visible = true;
-        Alert(_status.Text, result.Cancelled ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        Alert(sb.ToString(), MessageBoxIcon.Warning);
     }
 
     private void Alert(string text, MessageBoxIcon icon)
